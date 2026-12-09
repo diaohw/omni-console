@@ -1,0 +1,398 @@
+import { useEffect, useState } from "react";
+import { App, Button, Input, Segmented, Select, Tag } from "antd";
+import { Palette, Table2, Info, Monitor, Sun, Moon, Database, HardDrive } from "lucide-react";
+import {
+  getEngineSettings,
+  testEngineSettings,
+  saveEngineSettings,
+} from "../../api/settings";
+import type { EngineSettings } from "../../api/settings";
+import { useThemeStore } from "../../stores/themeStore";
+import type { ThemeMode } from "../../stores/themeStore";
+import {
+  useSettingsStore,
+  PAGE_SIZE_OPTIONS,
+  NULL_DISPLAY_OPTIONS,
+  INSERT_LIMIT_OPTIONS,
+} from "../../stores/settingsStore";
+import type { NullDisplay } from "../../stores/settingsStore";
+
+const TABS = [
+  { key: "appearance", label: "外观", icon: Palette },
+  { key: "grid", label: "数据网格", icon: Table2 },
+  { key: "storage", label: "数据存储", icon: HardDrive },
+  { key: "about", label: "关于", icon: Info },
+] as const;
+
+type TabKey = (typeof TABS)[number]["key"];
+
+export default function SettingsPage() {
+  const [tab, setTab] = useState<TabKey>("appearance");
+  const { message, modal } = App.useApp();
+
+  // 数据存储
+  const [engine, setEngine] = useState<EngineSettings | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
+
+  useEffect(() => {
+    if (tab !== "storage" || engine) return;
+    getEngineSettings()
+      .then(setEngine)
+      .catch(() => message.error("读取存储配置失败"));
+  }, [tab, engine, message]);
+
+  const patchEngine = (p: Partial<EngineSettings>) =>
+    setEngine((s) => (s ? { ...s, ...p } : s));
+
+  const doTest = () => {
+    if (!engine) return;
+    setTesting(true);
+    testEngineSettings(engine)
+      .then((r) => message.success(r.message))
+      .catch((e) => message.error(e?.response?.data?.error || "连接失败"))
+      .finally(() => setTesting(false));
+  };
+
+  const doSave = () => {
+    if (!engine) return;
+    const changingDriver = engine.driver !== engine.currentDriver;
+    const run = () => {
+      setSaving(true);
+      saveEngineSettings(engine)
+        .then((saved) => {
+          setEngine(saved);
+          if (saved.switched) {
+            message.success("已保存并切换数据源，页面即将刷新");
+            // 元数据库变了，连接/分组等全部重载
+            window.setTimeout(() => window.location.reload(), 800);
+          } else {
+            message.success("已保存");
+          }
+        })
+        .catch((e) => message.error(e?.response?.data?.error || "保存失败"))
+        .finally(() => setSaving(false));
+    };
+    if (changingDriver) {
+      modal.confirm({
+        title: "确认切换存储驱动",
+        content:
+          "切换驱动不会自动迁移已有数据（连接配置、分组、审计）。确认继续？",
+        okText: "继续保存",
+        okButtonProps: { danger: true },
+        onOk: run,
+      });
+      return;
+    }
+    run();
+  };
+
+  const mode = useThemeStore((s) => s.mode);
+  const setMode = useThemeStore((s) => s.setMode);
+
+  const pageSize = useSettingsStore((s) => s.pageSize);
+  const setPageSize = useSettingsStore((s) => s.setPageSize);
+  const nullDisplay = useSettingsStore((s) => s.nullDisplay);
+  const setNullDisplay = useSettingsStore((s) => s.setNullDisplay);
+  const copyInsertLimit = useSettingsStore((s) => s.copyInsertLimit);
+  const setCopyInsertLimit = useSettingsStore((s) => s.setCopyInsertLimit);
+
+  return (
+    <div className="flex h-full">
+      {/* 左侧分组 */}
+      <aside className="w-52 shrink-0 border-r border-line bg-surface-panel p-2">
+        <p className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-content-faint">
+          设置
+        </p>
+        {TABS.map((t) => {
+          const Icon = t.icon;
+          return (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setTab(t.key)}
+              className={`flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors ${
+                tab === t.key
+                  ? "bg-primary-subtle font-medium text-primary"
+                  : "text-content-secondary hover:bg-surface-raised hover:text-content"
+              }`}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              {t.label}
+            </button>
+          );
+        })}
+      </aside>
+
+      {/* 右侧内容 */}
+      <div className="min-h-0 flex-1 overflow-auto p-6">
+        <div className="mx-auto max-w-3xl space-y-6">
+          {tab === "appearance" && (
+            <Section title="外观" desc="选择界面的配色方案">
+              <Field label="主题">
+                <Segmented
+                  value={mode}
+                  onChange={(v) => setMode(v as ThemeMode)}
+                  options={[
+                    { label: "浅色", value: "light", icon: <Sun className="h-3.5 w-3.5" /> },
+                    { label: "深色", value: "dark", icon: <Moon className="h-3.5 w-3.5" /> },
+                    {
+                      label: "跟随系统",
+                      value: "system",
+                      icon: <Monitor className="h-3.5 w-3.5" />,
+                    },
+                  ]}
+                />
+              </Field>
+              <p className="text-xs text-content-faint">
+                选择「跟随系统」时，界面配色会随操作系统的深浅色设置自动切换。
+              </p>
+            </Section>
+          )}
+
+          {tab === "grid" && (
+            <>
+              <Section title="数据网格" desc="影响表数据浏览与导出的默认行为">
+                <Field label="每页行数">
+                  <Select
+                    value={pageSize}
+                    onChange={setPageSize}
+                    options={PAGE_SIZE_OPTIONS.map((n) => ({ label: `${n} 行`, value: n }))}
+                    style={{ width: 160 }}
+                  />
+                </Field>
+                <Field label="NULL 显示为">
+                  <Select
+                    value={nullDisplay}
+                    onChange={(v) => setNullDisplay(v as NullDisplay)}
+                    options={NULL_DISPLAY_OPTIONS.map((v) => ({ label: v || "（空）", value: v }))}
+                    style={{ width: 160 }}
+                  />
+                </Field>
+                <Field label="复制为 INSERT 上限">
+                  <Select
+                    value={copyInsertLimit}
+                    onChange={setCopyInsertLimit}
+                    options={INSERT_LIMIT_OPTIONS.map((n) => ({ label: `${n} 行`, value: n }))}
+                    style={{ width: 160 }}
+                  />
+                </Field>
+                <p className="text-xs text-content-faint">
+                  修改后立即生效（数据网格重新打开时应用新的每页行数）。
+                </p>
+              </Section>
+            </>
+          )}
+
+          {tab === "storage" && (
+            <Section title="数据存储" desc="引擎自身的元数据（连接、分组、审计）保存在哪里">
+              {!engine ? (
+                <p className="py-6 text-center text-xs text-content-faint">加载中…</p>
+              ) : (
+                <>
+                  {/* 只读摘要 */}
+                  <div className="space-y-2 rounded-md bg-surface-raised p-3">
+                    <div className="flex items-center gap-2">
+                      <span className="w-20 shrink-0 text-xs text-content-muted">当前驱动</span>
+                      <Tag color={engine.currentDriver === "postgres" ? "blue" : "default"}>
+                        {engine.currentDriver === "postgres" ? "PostgreSQL" : "SQLite"}
+                      </Tag>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <span className="w-20 shrink-0 text-xs text-content-muted">连接</span>
+                      <code className="break-all font-mono text-[11px] text-content-secondary">
+                        {engine.currentTarget}
+                      </code>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <span className="w-20 shrink-0 text-xs text-content-muted">配置文件</span>
+                      <code className="break-all font-mono text-[11px] text-content-faint">
+                        {engine.configPath}
+                      </code>
+                    </div>
+                  </div>
+
+                  {/* 高级设置开关 */}
+                  <button
+                    type="button"
+                    onClick={() => setAdvanced((v) => !v)}
+                    className="flex w-full cursor-pointer items-center justify-center gap-1 rounded-md border border-line py-1.5 text-xs text-content-secondary transition-colors hover:bg-surface-raised hover:text-content"
+                  >
+                    {advanced ? "收起高级设置" : "高级设置（修改存储配置）"}
+                  </button>
+
+                  {advanced && (
+                    <div className="space-y-3 rounded-md border border-warning/40 bg-warning/5 p-3">
+                      <p className="text-xs text-warning">
+                        保存后立即切换数据源（无需重启），页面会自动刷新。切换驱动不会自动迁移已有数据。
+                      </p>
+
+                      <Field label="存储驱动">
+                    <Segmented
+                      value={engine.driver}
+                      onChange={(v) => patchEngine({ driver: v as string })}
+                      options={[
+                        {
+                          label: "SQLite",
+                          value: "sqlite",
+                          icon: <HardDrive className="h-3.5 w-3.5" />,
+                        },
+                        {
+                          label: "PostgreSQL",
+                          value: "postgres",
+                          icon: <Database className="h-3.5 w-3.5" />,
+                        },
+                      ]}
+                    />
+                  </Field>
+
+                  {engine.driver === "sqlite" ? (
+                    <Field label="数据文件">
+                      <Input
+                        value={engine.path}
+                        onChange={(e) => patchEngine({ path: e.target.value })}
+                        placeholder="留空使用默认路径"
+                        style={{ width: 380 }}
+                      />
+                    </Field>
+                  ) : (
+                    <div className="space-y-2 rounded-md border border-line-subtle p-3">
+                      <Field label="主机">
+                        <Input
+                          value={engine.host}
+                          onChange={(e) => patchEngine({ host: e.target.value })}
+                          placeholder="127.0.0.1"
+                          style={{ width: 260 }}
+                        />
+                      </Field>
+                      <Field label="端口">
+                        <Input
+                          type="number"
+                          value={engine.port}
+                          onChange={(e) => patchEngine({ port: Number(e.target.value) })}
+                          placeholder="5432"
+                          style={{ width: 260 }}
+                        />
+                      </Field>
+                      <Field label="用户">
+                        <Input
+                          value={engine.user}
+                          onChange={(e) => patchEngine({ user: e.target.value })}
+                          placeholder="postgres"
+                          style={{ width: 260 }}
+                        />
+                      </Field>
+                      <Field label="密码">
+                        <Input.Password
+                          value={engine.password}
+                          onChange={(e) => patchEngine({ password: e.target.value })}
+                          placeholder="***"
+                          style={{ width: 260 }}
+                        />
+                      </Field>
+                      <Field label="数据库">
+                        <Input
+                          value={engine.database}
+                          onChange={(e) => patchEngine({ database: e.target.value })}
+                          placeholder="omni_console"
+                          style={{ width: 260 }}
+                        />
+                      </Field>
+                      <Field label="SSL 模式">
+                        <Select
+                          value={engine.sslMode || "disable"}
+                          onChange={(v) => patchEngine({ sslMode: v })}
+                          options={["disable", "require", "verify-ca", "verify-full"].map((v) => ({
+                            label: v,
+                            value: v,
+                          }))}
+                          style={{ width: 260 }}
+                        />
+                      </Field>
+                    </div>
+                  )}
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <Button onClick={doTest} loading={testing}>
+                          测试连接
+                        </Button>
+                        <Button type="primary" onClick={doSave} loading={saving}>
+                          保存
+                        </Button>
+                        <span className="text-xs text-content-faint">
+                          保存前会自动验证连通性，旧配置自动备份
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </Section>
+          )}
+
+          {tab === "about" && (
+            <Section title="关于" desc="Omni Console 统一运维管理工具">
+              <div className="space-y-3 text-sm">
+                <Row label="产品名称">Omni Console</Row>
+                <Row label="前端版本">
+                  <span className="font-mono text-xs">1.0.0</span>
+                </Row>
+                <Row label="技术栈">
+                  <span className="text-xs text-content-secondary">
+                    React 18 · TypeScript · Vite · Ant Design 5
+                  </span>
+                </Row>
+                <Row label="后端">
+                  <span className="text-xs text-content-secondary">
+                    Go 1.22 · SQLite / PostgreSQL（可选）
+                  </span>
+                </Row>
+                <Row label="快捷键">
+                  <Tag className="font-mono">Ctrl K</Tag>
+                  <span className="text-xs text-content-faint">全局搜索</span>
+                </Row>
+              </div>
+            </Section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Section({
+  title,
+  desc,
+  children,
+}: {
+  title: string;
+  desc?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-lg border border-line bg-surface-panel p-4">
+      <h3 className="text-sm font-semibold text-content">{title}</h3>
+      {desc && <p className="mt-0.5 text-xs text-content-faint">{desc}</p>}
+      <div className="mt-3 space-y-3">{children}</div>
+    </div>
+  );
+}
+
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <span className="text-sm text-content-secondary">{label}</span>
+      {children}
+    </div>
+  );
+}
+
+function Row({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex items-center gap-3">
+      <span className="w-24 shrink-0 text-xs text-content-muted">{label}</span>
+      <span className="flex items-center gap-2 text-content">{children}</span>
+    </div>
+  );
+}

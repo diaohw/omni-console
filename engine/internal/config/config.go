@@ -1,0 +1,305 @@
+// Package config 提供引擎的 INI 配置文件加载、默认值与落盘。
+//
+// 配置文件默认位置：<用户配置目录>/omni-console/config.ini
+// 优先级：命令行参数 > 配置文件 > 内置默认值
+//
+// 示例（SQLite）：
+//
+//	mode = standalone
+//	addr = :18000
+//
+//	[store]
+//	driver = sqlite
+//	path   =            # 留空使用默认路径
+//
+// 示例（PostgreSQL）：
+//
+//	mode = standalone
+//	addr = :18000
+//
+//	[store]
+//	driver   = postgres
+//	host     = 127.0.0.1
+//	port     = 5432
+//	user     = postgres
+//	password = postgres
+//	dbname   = omni_console
+//	sslmode  = disable
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// StoreConfig 元数据存储配置。
+type StoreConfig struct {
+	Driver string // sqlite | postgres
+
+	// SQLite
+	Path string
+
+	// PostgreSQL（分列配置，可读性更好）
+	Host     string
+	Port     int
+	User     string
+	Password string
+	Database string
+	SSLMode  string
+
+	// DSN 高级覆盖：非空时直接使用（支持连接串里带额外参数）
+	DSN string
+}
+
+// Config 引擎配置。
+type Config struct {
+	Mode  string // standalone | sidecar | cluster
+	Addr  string // HTTP 监听地址
+	// WorkerID 雪花 ID 的机器号（0–1023）。单机部署用 0 或 1；
+	// 多实例部署时必须各不相同，否则可能生成重复 ID。
+	WorkerID int64
+	Store StoreConfig
+}
+
+// Default 返回内置默认配置。
+func Default() *Config {
+	return &Config{
+		Mode: "standalone",
+		Addr: ":18000",
+		Store: StoreConfig{
+			Driver:  "sqlite",
+			Path:    DefaultDBPath(),
+			Host:    "127.0.0.1",
+			Port:    5432,
+			User:    "postgres",
+			SSLMode: "disable",
+		},
+	}
+}
+
+// DefaultDir 返回配置与数据的默认存放目录。
+func DefaultDir() string {
+	base, err := os.UserConfigDir()
+	if err != nil || base == "" {
+		base = "."
+	}
+	return filepath.Join(base, "omni-console")
+}
+
+// DefaultPath 返回默认配置文件路径。
+func DefaultPath() string {
+	return filepath.Join(DefaultDir(), "config.ini")
+}
+
+// DefaultDBPath 返回默认 SQLite 数据文件路径（与启动目录无关）。
+func DefaultDBPath() string {
+	return filepath.Join(DefaultDir(), "omni-console.db")
+}
+
+// ConnectionString 返回实际使用的连接串：
+//   - DSN 非空：直接返回
+//   - sqlite：返回数据文件路径
+//   - postgres：由分列字段拼装 libpq 连接串
+func (s StoreConfig) ConnectionString() string {
+	if strings.TrimSpace(s.DSN) != "" {
+		return strings.TrimSpace(s.DSN)
+	}
+	switch s.Driver {
+	case "postgres", "postgresql":
+		parts := []string{
+			"host=" + orDefault(s.Host, "127.0.0.1"),
+			"port=" + strconv.Itoa(orDefaultInt(s.Port, 5432)),
+			"user=" + orDefault(s.User, "postgres"),
+		}
+		if s.Password != "" {
+			parts = append(parts, "password="+s.Password)
+		}
+		parts = append(parts,
+			"dbname="+orDefault(s.Database, "omni_console"),
+			"sslmode="+orDefault(s.SSLMode, "disable"),
+		)
+		return strings.Join(parts, " ")
+	default:
+		if s.Path != "" {
+			return s.Path
+		}
+		return DefaultDBPath()
+	}
+}
+
+func orDefault(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
+}
+
+func orDefaultInt(v, def int) int {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
+// Load 读取 INI 配置文件；文件不存在时生成默认配置并落盘。
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		cfg := Default()
+		_ = Save(path, cfg)
+		return cfg, nil
+	}
+	return Parse(string(data)), nil
+}
+
+// Parse 解析 INI 文本（支持 [section]、key = value、# 与 ; 整行注释）。
+func Parse(text string) *Config {
+	cfg := Default()
+	// 重新解析前把可能残留的分列值清空，避免默认值干扰判断
+	cfg.Store.Password = ""
+	cfg.Store.Database = ""
+
+	section := ""
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			continue
+		}
+		// 只按第一个 = 分割，值里允许出现 =
+		idx := strings.Index(line, "=")
+		if idx < 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:idx]))
+		val := strings.TrimSpace(line[idx+1:])
+
+		switch section {
+		case "":
+			switch key {
+			case "mode":
+				cfg.Mode = val
+			case "worker_id":
+				if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+					cfg.WorkerID = n
+				}
+			case "addr":
+				cfg.Addr = val
+			}
+		case "store":
+			switch key {
+			case "driver":
+				cfg.Store.Driver = val
+			case "path":
+				cfg.Store.Path = val
+			case "host":
+				cfg.Store.Host = val
+			case "port":
+				if n, err := strconv.Atoi(val); err == nil {
+					cfg.Store.Port = n
+				}
+			case "user":
+				cfg.Store.User = val
+			case "password":
+				cfg.Store.Password = val
+			case "dbname", "database":
+				cfg.Store.Database = val
+			case "sslmode", "ssl_mode":
+				cfg.Store.SSLMode = val
+			case "dsn":
+				cfg.Store.DSN = val
+			}
+		}
+	}
+
+	// 补齐缺省值
+	if cfg.Mode == "" {
+		cfg.Mode = "standalone"
+	}
+	if cfg.Addr == "" {
+		cfg.Addr = ":18000"
+	}
+	if cfg.Store.Driver == "" {
+		cfg.Store.Driver = "sqlite"
+	}
+	if cfg.Store.Driver == "sqlite" && cfg.Store.Path == "" {
+		cfg.Store.Path = DefaultDBPath()
+	}
+	return cfg
+}
+
+// Render 把配置渲染为 INI 文本（带注释，便于手工编辑）。
+func Render(cfg *Config) string {
+	var b strings.Builder
+	b.WriteString("# Omni Console 引擎配置\n")
+	b.WriteString("# 优先级：命令行参数 > 本文件 > 内置默认值\n\n")
+
+	b.WriteString("# 运行模式: standalone / sidecar / cluster\n")
+	b.WriteString("mode = " + cfg.Mode + "\n\n")
+
+	b.WriteString("# HTTP 监听地址\n")
+	b.WriteString("addr = " + cfg.Addr + "\n\n")
+	b.WriteString("# 雪花 ID 机器号（0–1023）：单机用 0；多实例必须各不相同\n")
+	b.WriteString("worker_id = " + strconv.FormatInt(cfg.WorkerID, 10) + "\n\n")
+
+	b.WriteString("[store]\n")
+	b.WriteString("# 存储驱动: sqlite / postgres\n")
+	b.WriteString("driver = " + cfg.Store.Driver + "\n\n")
+
+	if cfg.Store.Driver == "postgres" || cfg.Store.Driver == "postgresql" {
+		b.WriteString("# ---- PostgreSQL 连接参数 ----\n")
+		b.WriteString("host     = " + orDefault(cfg.Store.Host, "127.0.0.1") + "\n")
+		b.WriteString("port     = " + strconv.Itoa(orDefaultInt(cfg.Store.Port, 5432)) + "\n")
+		b.WriteString("user     = " + orDefault(cfg.Store.User, "postgres") + "\n")
+		b.WriteString("password = " + cfg.Store.Password + "\n")
+		b.WriteString("dbname   = " + orDefault(cfg.Store.Database, "omni_console") + "\n")
+		b.WriteString("sslmode  = " + orDefault(cfg.Store.SSLMode, "disable") + "\n\n")
+		b.WriteString("# 高级：如需额外参数（如 connect_timeout=10），可填 dsn 覆盖上面的分列配置\n")
+		b.WriteString("# dsn = \n")
+	} else {
+		b.WriteString("# SQLite 数据文件路径（留空使用默认路径）\n")
+		b.WriteString("path = " + cfg.Store.Path + "\n")
+	}
+	return b.String()
+}
+
+// Save 写入 INI 配置文件（自动创建目录）。
+func Save(path string, cfg *Config) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(Render(cfg)), 0o644)
+}
+
+// Redacted 返回脱敏后的连接串（用于日志）。
+func (s StoreConfig) Redacted() string {
+	cs := s.ConnectionString()
+	if s.Driver == "sqlite" || !strings.Contains(cs, "password=") {
+		return cs
+	}
+	// 简单替换 password=xxx
+	parts := strings.Fields(cs)
+	for i, p := range parts {
+		if strings.HasPrefix(p, "password=") {
+			parts[i] = "password=***"
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// PostgresURL 返回解析后的主机信息（调试用）。
+func (s StoreConfig) PostgresURL() string {
+	return fmt.Sprintf("postgres://%s@%s:%d/%s",
+		url.QueryEscape(orDefault(s.User, "postgres")),
+		orDefault(s.Host, "127.0.0.1"),
+		orDefaultInt(s.Port, 5432),
+		orDefault(s.Database, "omni_console"),
+	)
+}

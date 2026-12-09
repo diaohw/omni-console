@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Omni Console — 统一运维管理工具</title>
+    <script>
+      // 首屏主题：默认亮色；若用户上次选择过主题则恢复，避免闪烁。
+      (function () {
+        try {
+          var raw = localStorage.getItem("omni-console.theme");
+          var dark = raw ? JSON.parse(raw).state.dark : false;
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+        } catch (e) {
+          document.documentElement.dataset.theme = "light";
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

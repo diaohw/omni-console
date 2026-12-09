@@ -1,0 +1,19 @@
+version: "3.8"
+
+# 可选：独立 Zookeeper（3.9）。本机若已有 Kafka 自带 ZK 占用 2181，先停掉那个再启用。
+# 用法：docker-compose -f docker-compose.yml -f docker-compose.zk.yml up -d
+
+services:
+  zookeeper:
+    image: zookeeper:3.9
+    container_name: omni-zookeeper
+    environment:
+      - ZOO_4LW_COMMANDS_WHITELIST=ruok,stat
+    ports:
+      - "2181:2181"
+    volumes:
+      - zk-data:/data
+    restart: unless-stopped
+
+volumes:
+  zk-data:

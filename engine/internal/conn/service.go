@@ -1,0 +1,379 @@
+package conn
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"omni-console/engine/internal/idgen"
+	"omni-console/engine/internal/store"
+)
+
+// Service 连接管理服务：CRUD、密码加解密、连接测试与分组标签检索。
+type Service struct {
+	store store.Store
+	test  func(ctx context.Context, cfg *ConnConfig) error
+	key   MasterKey
+}
+
+// NewService 构造连接管理服务。testFn 为连接测试分发函数（由能力域注册表提供）。
+func NewService(s store.Store, testFn func(context.Context, *ConnConfig) error, key MasterKey) *Service {
+	return &Service{store: s, test: testFn, key: key}
+}
+
+// List 返回全部连接（密码已解密为明文，仅用于内存/返回给前端）。
+func (svc *Service) List() ([]*ConnConfig, error) {
+	records, err := svc.store.ListConnections()
+	if err != nil {
+		return nil, err
+	}
+	// 批量加载数据库扩展配置，避免 N+1
+	dbMap := map[string]*store.DBConnectionRecord{}
+	if recs, err := svc.store.ListDBConnections(); err == nil {
+		for _, d := range recs {
+			dbMap[d.ConnectionID] = d
+		}
+	}
+	groupNames := map[string]string{}
+	if gs, err := svc.store.ListGroups(); err == nil {
+		for _, g := range gs {
+			groupNames[g.ID] = g.Name
+		}
+	}
+	out := make([]*ConnConfig, 0, len(records))
+	for _, r := range records {
+		cfg := svc.toConfig(r, dbMap[r.ID])
+		if name, ok := groupNames[cfg.GroupID]; ok {
+			cfg.Group = name
+		}
+		out = append(out, cfg)
+	}
+	return out, nil
+}
+
+// Get 按 ID 返回连接。
+func (svc *Service) Get(id string) (*ConnConfig, error) {
+	r, err := svc.store.GetConnection(id)
+	if err != nil {
+		return nil, err
+	}
+	var db *store.DBConnectionRecord
+	if r.Category == string(CategoryDatabase) {
+		db, _ = svc.store.GetDBConnection(id)
+	}
+	return svc.toConfig(r, db), nil
+}
+
+// Save 保存连接（新增或更新），密码加密后落库。
+// 数据库类：connection 仅存元信息（category=database），连接信息存 db_connection。
+func (svc *Service) Save(cfg *ConnConfig) error {
+	if cfg.ID == "" {
+		cfg.ID = newID()
+	}
+	if cfg.Category == "" {
+		cfg.Category = CategoryOf(cfg.Type)
+	}
+	now := time.Now().UTC()
+	if cfg.CreatedAt.IsZero() {
+		cfg.CreatedAt = now
+	}
+	cfg.UpdatedAt = now
+
+	isDB := cfg.Category == CategoryDatabase
+
+	// 分组：GroupID 优先；否则按名称查找/创建；都没有则归默认分组
+	if cfg.GroupID == "" {
+		if cfg.Group != "" {
+			if g, err := svc.store.GetGroupByName(cfg.Group); err == nil {
+				cfg.GroupID = g.ID
+			} else {
+				ng := &store.GroupRecord{
+					ID:        "g_" + newID(),
+					Name:      cfg.Group,
+					CreatedAt: now,
+					UpdatedAt: now,
+				}
+				if err := svc.store.SaveGroup(ng); err != nil {
+					return err
+				}
+				cfg.GroupID = ng.ID
+			}
+		} else {
+			cfg.GroupID = store.DefaultGroupID
+		}
+	}
+	if g, err := svc.store.GetGroup(cfg.GroupID); err == nil {
+		cfg.Group = g.Name
+	}
+
+	enc, err := EncryptPassword(svc.key, cfg.Password)
+	if err != nil {
+		return err
+	}
+	sshEnc, err := EncryptPassword(svc.key, cfg.SSHPass)
+	if err != nil {
+		return err
+	}
+	tagsJSON, _ := json.Marshal(cfg.Tags)
+	extraJSON, _ := json.Marshal(cfg.Extra)
+
+	// 数据库类的连接信息存在 db_connection，主表连接字段留空；非数据库直接存主表
+	recordType := string(cfg.Type)
+	host, port, user, passEnc, database := cfg.Host, cfg.Port, cfg.User, enc, cfg.Database
+	if isDB {
+		recordType = string(CategoryDatabase)
+		host, port, user, passEnc, database = "", 0, "", "", ""
+	}
+
+	if err := svc.store.SaveConnection(&store.ConnRecord{
+		ID:          cfg.ID,
+		Name:        cfg.Name,
+		Category:    string(cfg.Category),
+		Type:        recordType,
+		Host:        host,
+		Port:        port,
+		User:        user,
+		PasswordEnc: passEnc,
+		Database:    database,
+		GroupID:     cfg.GroupID,
+		GroupName:   cfg.Group,
+		TagsJSON:    string(tagsJSON),
+		ExtraJSON:   string(extraJSON),
+		SSHHost:     cfg.SSHHost,
+		SSHPort:     cfg.SSHPort,
+		SSHUser:     cfg.SSHUser,
+		SSHPassEnc:  sshEnc,
+		CreatedAt:   cfg.CreatedAt,
+		UpdatedAt:   cfg.UpdatedAt,
+	}); err != nil {
+		return err
+	}
+
+	if isDB {
+		return svc.store.SaveDBConnection(&store.DBConnectionRecord{
+			ConnectionID:     cfg.ID,
+			DBType:           string(cfg.Type),
+			Host:             cfg.Host,
+			Port:             cfg.Port,
+			User:             cfg.User,
+			PasswordEnc:      enc,
+			Database:         cfg.Database,
+			RememberPassword: cfg.RememberPassword,
+			ReadOnly:         cfg.ReadOnly,
+			SSLJSON:          svc.encryptJSON(cfg.SSL),
+			HTTPJSON:         svc.encryptJSON(cfg.HTTP),
+			AdvancedJSON:     marshalOrEmpty(cfg.Advanced),
+			CreatedAt:        cfg.CreatedAt,
+			UpdatedAt:        cfg.UpdatedAt,
+		})
+	}
+	// 非数据库：清理可能残留的 db_connection（类型由数据库改为其他时）
+	_ = svc.store.DeleteDBConnection(cfg.ID)
+	return nil
+}
+
+// Delete 删除连接（同时清理数据库扩展配置）。
+func (svc *Service) Delete(id string) error {
+	_ = svc.store.DeleteDBConnection(id)
+	return svc.store.DeleteConnection(id)
+}
+
+// Test 通过注入的连接测试分发函数测试连接。
+func (svc *Service) Test(ctx context.Context, cfg *ConnConfig) error {
+	return svc.test(ctx, cfg)
+}
+
+// toConfig 将持久化记录转换为带明文密码的配置对象（数据库类合并 db_connection）。
+func (svc *Service) toConfig(r *store.ConnRecord, db *store.DBConnectionRecord) *ConnConfig {
+	sshPass, _ := DecryptPassword(svc.key, r.SSHPassEnc)
+	var tags []string
+	_ = json.Unmarshal([]byte(r.TagsJSON), &tags)
+	var extra map[string]string
+	_ = json.Unmarshal([]byte(r.ExtraJSON), &extra)
+
+	cfg := &ConnConfig{
+		ID:        r.ID,
+		Name:      r.Name,
+		Category:  ConnCategory(r.Category),
+		Type:      ConnType(r.Type),
+		Host:      r.Host,
+		Port:      r.Port,
+		User:      r.User,
+		Database:  r.Database,
+		GroupID:   r.GroupID,
+		Group:     r.GroupName,
+		Tags:      tags,
+		Extra:     extra,
+		SSHHost:   r.SSHHost,
+		SSHPort:   r.SSHPort,
+		SSHUser:   r.SSHUser,
+		SSHPass:   sshPass,
+		CreatedAt: r.CreatedAt,
+		UpdatedAt: r.UpdatedAt,
+	}
+
+	if r.Category == string(CategoryDatabase) {
+		// 数据库类：从独立表合并连接信息与扩展配置
+		if db != nil {
+			cfg.Type = ConnType(db.DBType)
+			cfg.Host = db.Host
+			cfg.Port = db.Port
+			cfg.User = db.User
+			cfg.Database = db.Database
+			cfg.Password, _ = DecryptPassword(svc.key, db.PasswordEnc)
+			cfg.RememberPassword = db.RememberPassword
+			cfg.ReadOnly = db.ReadOnly
+			if db.SSLJSON != "" && db.SSLJSON != "null" {
+				var ssl SSLConfig
+				if svc.decryptJSON(db.SSLJSON, &ssl) {
+					cfg.SSL = &ssl
+				}
+			}
+			if db.HTTPJSON != "" && db.HTTPJSON != "null" {
+				var http HTTPConfig
+				if svc.decryptJSON(db.HTTPJSON, &http) {
+					cfg.HTTP = &http
+				}
+			}
+			if db.AdvancedJSON != "" && db.AdvancedJSON != "null" {
+				var adv AdvancedConfig
+				if json.Unmarshal([]byte(db.AdvancedJSON), &adv) == nil {
+					cfg.Advanced = &adv
+				}
+			}
+		}
+	} else {
+		cfg.Password, _ = DecryptPassword(svc.key, r.PasswordEnc)
+	}
+
+	// 兼容旧数据：category 为空时按 type 推导
+	if cfg.Category == "" {
+		cfg.Category = CategoryOf(cfg.Type)
+	}
+	return cfg
+}
+
+// ListGroups 返回全部分组。
+func (svc *Service) ListGroups() ([]*store.GroupRecord, error) {
+	return svc.store.ListGroups()
+}
+
+// UpdateGroup 重命名分组。
+func (svc *Service) UpdateGroup(id, name string) (*store.GroupRecord, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("分组名称不能为空")
+	}
+	g, err := svc.store.GetGroup(id)
+	if err != nil {
+		return nil, err
+	}
+	g.Name = name
+	g.UpdatedAt = time.Now().UTC()
+	if err := svc.store.SaveGroup(g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+// CreateGroup 新建分组（parentID 为空表示根级）。
+func (svc *Service) CreateGroup(name, parentID string) (*store.GroupRecord, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("分组名称不能为空")
+	}
+	now := time.Now().UTC()
+	g := &store.GroupRecord{
+		ID:        "g_" + newID(),
+		ParentID:  parentID,
+		Name:      name,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := svc.store.SaveGroup(g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+// DeleteGroup 删除分组（默认分组不可删；有子分组或连接时禁止删除）。
+func (svc *Service) DeleteGroup(id string) error {
+	if id == store.DefaultGroupID {
+		return errors.New("默认分组不可删除")
+	}
+	// 有子分组 → 禁止
+	groups, err := svc.store.ListGroups()
+	if err != nil {
+		return err
+	}
+	for _, g := range groups {
+		if g.ParentID == id {
+			return errors.New("该分组下还有子分组，请先删除子分组")
+		}
+	}
+	// 有连接 → 禁止
+	n, err := svc.store.CountConnectionsInGroup(id)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return errors.New("该分组下还有连接，请先移出连接")
+	}
+	return svc.store.DeleteGroup(id)
+}
+
+// newID 生成雪花 ID（十进制字符串，保持 API 兼容）。
+// 生成失败时回退到随机 hex，保证业务不中断。
+func newID() string {
+	if id, err := idgen.Next(); err == nil {
+		return strconv.FormatInt(id, 10)
+	}
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// marshalOrEmpty 序列化为 JSON；nil 时返回 "{}"。
+func marshalOrEmpty(v any) string {
+	if v == nil {
+		return "{}"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// encryptJSON 序列化并 AES-GCM 加密（用于含私钥/密码的 SSL、HTTP 配置）；nil 返回 "{}"。
+func (svc *Service) encryptJSON(v any) string {
+	if v == nil {
+		return "{}"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	enc, err := EncryptPassword(svc.key, string(b))
+	if err != nil {
+		return "{}"
+	}
+	return enc
+}
+
+// decryptJSON 解密并反序列化；兼容旧版明文 JSON。
+func (svc *Service) decryptJSON(raw string, out any) bool {
+	if raw == "" || raw == "null" {
+		return false
+	}
+	plain := raw
+	if dec, err := DecryptPassword(svc.key, raw); err == nil {
+		plain = dec
+	}
+	return json.Unmarshal([]byte(plain), out) == nil
+}

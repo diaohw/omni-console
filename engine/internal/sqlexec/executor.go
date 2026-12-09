@@ -1,0 +1,438 @@
+// Package sqlexec 提供数据库 SQL 执行引擎：结果集查询、DML 执行与元数据浏览。
+package sqlexec
+
+import (
+	"context"
+	"database/sql"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/dialect"
+)
+
+// Column 结果集列信息。
+type Column struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// ResultSet 查询结果集。
+type ResultSet struct {
+	Columns   []Column `json:"columns"`
+	Rows      [][]any  `json:"rows"`
+	RowCount  int      `json:"rowCount"`
+	ElapsedMs int64    `json:"elapsedMs"`
+}
+
+// ExecResult 非查询语句执行结果。
+type ExecResult struct {
+	Affected  int64 `json:"affected"`
+	ElapsedMs int64 `json:"elapsedMs"`
+}
+
+// Executor SQL 执行引擎，按连接 ID 缓存底层连接池。
+// 引擎是单例、被多个 HTTP 请求并发调用，因此缓存表必须加锁。
+type Executor struct {
+	mu       sync.RWMutex
+	dbs      map[string]*sql.DB
+	dialects map[string]dialect.Dialect
+	tunnel   func(cfg *conn.ConnConfig, target string) (string, error)
+	streams  *streamRegistry
+}
+
+// NewExecutor 构造执行引擎。tunnel 为可选 SSH 隧道函数。
+func NewExecutor(tunnel func(cfg *conn.ConnConfig, target string) (string, error)) *Executor {
+	e := &Executor{
+		dbs:      map[string]*sql.DB{},
+		dialects: map[string]dialect.Dialect{},
+		tunnel:   tunnel,
+		streams:  newStreamRegistry(),
+	}
+	go e.streams.reapLoop()
+	return e
+}
+
+// GetDB 获取（或建立并缓存）指定连接的 *sql.DB。ID 为空时直接建立、不缓存。
+func (e *Executor) GetDB(cfg *conn.ConnConfig) (*sql.DB, error) {
+	if cfg.ID != "" {
+		e.mu.RLock()
+		db, ok := e.dbs[cfg.ID]
+		e.mu.RUnlock()
+		if ok {
+			return db, nil
+		}
+	}
+	openCfg, err := e.resolveConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	d, err := dialect.MustGet(cfg.Type)
+	if err != nil {
+		return nil, err
+	}
+	db, err := d.Open(openCfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ID == "" {
+		return db, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// 并发首连时可能已被其它请求写入，复用已存在的池，关掉本次多余连接
+	if cached, ok := e.dbs[cfg.ID]; ok {
+		_ = db.Close()
+		return cached, nil
+	}
+	e.dbs[cfg.ID] = db
+	e.dialects[cfg.ID] = d
+	return db, nil
+}
+
+// resolveConfig 若配置了 SSH 跳板机，则建立隧道并返回指向隧道本地端口的配置副本。
+func (e *Executor) resolveConfig(cfg *conn.ConnConfig) (*conn.ConnConfig, error) {
+	if cfg.SSHHost == "" || e.tunnel == nil {
+		return cfg, nil
+	}
+	localAddr, err := e.tunnel(cfg, cfg.Address())
+	if err != nil {
+		return nil, err
+	}
+	host, portStr, err := net.SplitHostPort(localAddr)
+	if err != nil {
+		return nil, err
+	}
+	port, _ := strconv.Atoi(portStr)
+	cp := *cfg
+	cp.Host = host
+	cp.Port = port
+	return &cp, nil
+}
+
+// execer 抽象 *sql.DB 与 *sql.Conn 的共同能力。
+type execer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// session 返回用于执行 SQL 的会话。若连接未设默认库而指定了 database，
+// 则独占一条连接并执行 USE（MySQL 系），使未限定库名的 SQL 能正常执行。
+// database 为变参，保持对既有调用方的向后兼容。
+func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database []string) (execer, func(), error) {
+	db, err := e.GetDB(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 模式（PostgreSQL schema）：绑定单连接后 SET search_path，
+	// 这样 SQL 里的裸表名（无 schema 前缀）也能命中目标模式。
+	if cfg.Schema != "" && cfg.Type == conn.TypePostgres {
+		if c, cerr := db.Conn(ctx); cerr == nil {
+			stmt := `SET search_path TO "` + strings.ReplaceAll(cfg.Schema, `"`, `""`) + `"`
+			if _, uerr := c.ExecContext(ctx, stmt); uerr == nil {
+				return c, func() { _ = c.Close() }, nil
+			}
+			_ = c.Close()
+		}
+	}
+
+	want := ""
+	if len(database) > 0 {
+		want = database[0]
+	}
+	if want == "" || want == cfg.Database || cfg.Category != conn.CategoryDatabase {
+		return db, func() {}, nil
+	}
+	c, err := db.Conn(ctx)
+	if err != nil {
+		return db, func() {}, nil
+	}
+	var use string
+	if cfg.Type == conn.TypePostgres {
+		use = `SET search_path TO "` + strings.ReplaceAll(want, `"`, `""`) + `"`
+	} else {
+		use = "USE `" + strings.ReplaceAll(want, "`", "``") + "`"
+	}
+	if _, err := c.ExecContext(ctx, use); err != nil {
+		_ = c.Close()
+		return db, func() {}, nil
+	}
+	return c, func() { _ = c.Close() }, nil
+}
+
+// Query 执行查询并返回结果集，limit>0 时限制返回行数。
+// database 为可选的目标库（连接未设默认库时用于 USE / search_path）。
+func (e *Executor) Query(ctx context.Context, cfg *conn.ConnConfig, query string, limit int, database ...string) (*ResultSet, error) {
+	q, cleanup, err := e.session(ctx, cfg, database)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	start := time.Now()
+	rows, err := q.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	colTypes, _ := rows.ColumnTypes()
+
+	result := &ResultSet{Columns: make([]Column, len(cols)), Rows: [][]any{}}
+	for i, c := range cols {
+		typ := ""
+		if i < len(colTypes) {
+			typ = colTypes[i].DatabaseTypeName()
+		}
+		result.Columns[i] = Column{Name: c, Type: typ}
+	}
+
+	for rows.Next() {
+		if limit > 0 && len(result.Rows) >= limit {
+			break
+		}
+		row, err := scanRow(rows, len(cols))
+		if err != nil {
+			return nil, err
+		}
+		result.Rows = append(result.Rows, row)
+	}
+	result.RowCount = len(result.Rows)
+	result.ElapsedMs = time.Since(start).Milliseconds()
+	return result, rows.Err()
+}
+
+// Exec 执行 DML/DDL，返回影响行数。
+// database 为可选的目标库（连接未设默认库时用于 USE / search_path）。
+func (e *Executor) Exec(ctx context.Context, cfg *conn.ConnConfig, query string, database ...string) (*ExecResult, error) {
+	q, cleanup, err := e.session(ctx, cfg, database)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	start := time.Now()
+	res, err := q.ExecContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	affected, _ := res.RowsAffected()
+	return &ExecResult{Affected: affected, ElapsedMs: time.Since(start).Milliseconds()}, nil
+}
+
+// Databases 列出可用数据库。
+func (e *Executor) Databases(ctx context.Context, cfg *conn.ConnConfig) ([]string, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Databases(ctx, db)
+}
+
+// Schemas 列出 schema（PG 类）。
+func (e *Executor) Schemas(ctx context.Context, cfg *conn.ConnConfig) ([]string, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Schemas(ctx, db)
+}
+
+// Tables 列出表/视图。
+func (e *Executor) Tables(ctx context.Context, cfg *conn.ConnConfig, database string) ([]dialect.TableMeta, error) {
+	db, d, err := e.dialectDBFor(cfg, database)
+	if err != nil {
+		return nil, err
+	}
+	// PostgreSQL 跨库后查该库全部非系统 schema
+	schema := database
+	if cfg.Type == conn.TypePostgres {
+		schema = ""
+	}
+	return d.Tables(ctx, db, schema)
+}
+
+// Columns 列出表列信息。
+func (e *Executor) Columns(ctx context.Context, cfg *conn.ConnConfig, schema, table string) ([]dialect.ColumnMeta, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Columns(ctx, db, schema, table)
+}
+
+// TableDDL 返回建表语句。
+// MySQL 用原生 SHOW CREATE TABLE（全保真）；PostgreSQL 没有等价语句，
+// 改用结构化采集重建（比原来实现多了长度、注释、索引、外键与约束）。
+func (e *Executor) TableDDL(ctx context.Context, cfg *conn.ConnConfig, schema, table string) (string, error) {
+	if cfg.Type == conn.TypePostgres {
+		def, err := e.SnapshotTable(ctx, cfg, schema, table)
+		if err != nil {
+			return "", err
+		}
+		return DefinitionToDDL(cfg.Type, def)
+	}
+
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return "", err
+	}
+	return d.TableDDL(ctx, db, schema, table)
+}
+
+// MaterializedViews 列出物化视图（PG）。
+func (e *Executor) MaterializedViews(ctx context.Context, cfg *conn.ConnConfig, schema string) ([]dialect.TableMeta, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.MaterializedViews(ctx, db, schema)
+}
+
+// Views 列出视图。
+func (e *Executor) Views(ctx context.Context, cfg *conn.ConnConfig, schema string) ([]dialect.TableMeta, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Views(ctx, db, schema)
+}
+
+// Indexes 列出表的索引。
+func (e *Executor) Indexes(ctx context.Context, cfg *conn.ConnConfig, schema, table string) ([]dialect.IndexMeta, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Indexes(ctx, db, schema, table)
+}
+
+// Procedures 列出存储过程/函数。
+func (e *Executor) Procedures(ctx context.Context, cfg *conn.ConnConfig, schema string) ([]dialect.ProcedureMeta, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Procedures(ctx, db, schema)
+}
+
+// ForeignKeys 列出表的外键。
+func (e *Executor) ForeignKeys(ctx context.Context, cfg *conn.ConnConfig, schema, table string) ([]dialect.ForeignKeyMeta, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.ForeignKeys(ctx, db, schema, table)
+}
+
+// Checks 列出表的检查约束。
+func (e *Executor) Checks(ctx context.Context, cfg *conn.ConnConfig, schema, table string) ([]dialect.CheckMeta, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Checks(ctx, db, schema, table)
+}
+
+// Triggers 列出表的触发器。
+func (e *Executor) Triggers(ctx context.Context, cfg *conn.ConnConfig, schema, table string) ([]dialect.TriggerMeta, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Triggers(ctx, db, schema, table)
+}
+
+// Stats 返回服务端版本与各库容量统计（元数据，估算）。
+func (e *Executor) Stats(ctx context.Context, cfg *conn.ConnConfig) (*dialect.ServerInfo, error) {
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.Stats(ctx, db, cfg)
+}
+
+
+// dialectDBFor 返回「指定库」的连接与方言。
+// PostgreSQL 的连接绑定单库，跨库时克隆配置并以独立缓存键重连；
+// MySQL/达梦无此概念，database 即 schema，直接复用原连接。
+func (e *Executor) dialectDBFor(cfg *conn.ConnConfig, database string) (*sql.DB, dialect.Dialect, error) {
+	if database == "" || database == cfg.Database || cfg.Type != conn.TypePostgres {
+		return e.dialectDB(cfg)
+	}
+	cp := *cfg
+	cp.Database = database
+	cp.ID = cfg.ID + "#" + database // 独立缓存键，避免覆盖主连接
+	db, err := e.GetDB(&cp)
+	if err != nil {
+		return nil, nil, err
+	}
+	d, err := dialect.MustGet(cfg.Type)
+	if err != nil {
+		return nil, nil, err
+	}
+	return db, d, nil
+}
+
+func (e *Executor) dialectDB(cfg *conn.ConnConfig) (*sql.DB, dialect.Dialect, error) {
+	db, err := e.GetDB(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	d, err := dialect.MustGet(cfg.Type)
+	if err != nil {
+		return nil, nil, err
+	}
+	return db, d, nil
+}
+
+// Close 关闭所有缓存的连接池与未结束的流式查询会话。
+func (e *Executor) Close() {
+	if e.streams != nil {
+		e.streams.closeAll()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, db := range e.dbs {
+		_ = db.Close()
+	}
+	e.dbs = map[string]*sql.DB{}
+	e.dialects = map[string]dialect.Dialect{}
+}
+
+// scanRow 读取一行并归一化为 JSON 友好类型。
+func scanRow(rows *sql.Rows, n int) ([]any, error) {
+	values := make([]any, n)
+	ptrs := make([]any, n)
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return nil, err
+	}
+	row := make([]any, n)
+	for i, v := range values {
+		row[i] = normalize(v)
+	}
+	return row, nil
+}
+
+// normalize 将驱动返回的值归一化为 JSON 友好类型。
+func normalize(v any) any {
+	switch t := v.(type) {
+	case []byte:
+		return string(t)
+	case time.Time:
+		return t.Format(time.RFC3339Nano)
+	case nil:
+		return nil
+	default:
+		return v
+	}
+}

@@ -1,0 +1,184 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================
+   设计令牌 —— 与 src/theme/antdTheme.ts 保持一致
+   设计语言：Console —— 深色优先的控制台质感，三层表面（sunken / panel / raised），
+   细边框代替阴影做分区，等宽字体承载数据，主色只用于交互态。
+   亮/暗两套对称取值，默认亮色，[data-theme="dark"] 触发暗色。
+   ============================================================ */
+
+/* -------- 亮色（默认）-------- */
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  --color-primary: 37 99 235;
+  --color-primary-hover: 59 130 246;
+  --color-primary-light: 96 165 250;
+  --color-primary-subtle: rgba(37, 99, 235, 0.08);
+
+  /* 三层表面：底层（工作区）/ 面板（侧栏、卡片）/ 抬升（悬浮、选中） */
+  --color-surface: 244 246 250;
+  --color-surface-sunken: 236 240 246;
+  --color-surface-panel: 255 255 255;
+  --color-surface-raised: 241 244 249;
+
+  --color-line: 226 232 241;
+  --color-line-subtle: 237 242 248;
+
+  --color-content: 13 21 38;
+  --color-content-secondary: 66 82 110;
+  --color-content-muted: 100 116 139;
+  --color-content-faint: 148 163 184;
+
+  --color-success: 5 150 105;
+  --color-danger: 220 38 38;
+  --color-warning: 217 119 6;
+
+  --hover-overlay: rgba(15, 23, 42, 0.045);
+  --selection-bg: rgba(37, 99, 235, 0.16);
+  --scrollbar-thumb: 205 214 227;
+  --scrollbar-thumb-hover: 148 163 184;
+  --shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-pop: 0 12px 32px -8px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --grid-dot: rgba(15, 23, 42, 0.055);
+}
+
+/* -------- 暗色 -------- */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-primary: 59 130 246;
+  --color-primary-hover: 96 165 250;
+  --color-primary-light: 147 197 253;
+  --color-primary-subtle: rgba(59, 130, 246, 0.13);
+
+  --color-surface: 8 13 22;
+  --color-surface-sunken: 5 9 16;
+  --color-surface-panel: 14 21 34;
+  --color-surface-raised: 22 32 48;
+
+  --color-line: 30 42 60;
+  --color-line-subtle: 22 31 46;
+
+  --color-content: 226 232 240;
+  --color-content-secondary: 148 163 184;
+  --color-content-muted: 113 128 150;
+  --color-content-faint: 71 85 105;
+
+  --color-success: 16 185 129;
+  --color-danger: 248 113 113;
+  --color-warning: 245 158 11;
+
+  --hover-overlay: rgba(255, 255, 255, 0.055);
+  --selection-bg: rgba(59, 130, 246, 0.3);
+  --scrollbar-thumb: 34 46 66;
+  --scrollbar-thumb-hover: 71 85 105;
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.02);
+  --shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.7), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --grid-dot: rgba(148, 163, 184, 0.07);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: rgb(var(--color-surface));
+  color: rgb(var(--color-content));
+  font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system,
+    sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 文本选中 */
+::selection {
+  background: var(--selection-bg);
+}
+
+/* 滚动条 */
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--scrollbar-thumb));
+  border-radius: 6px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--scrollbar-thumb-hover));
+  background-clip: content-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 键盘聚焦环（原生元素） */
+:focus-visible {
+  outline: 2px solid rgb(var(--color-primary));
+  outline-offset: 1px;
+}
+
+/* 品牌渐变（Logo / 主按钮点缀） */
+.brand-gradient {
+  background: linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%);
+}
+
+/* 数据表格等区域的等宽字体（代码/地址/数字） */
+.font-mono,
+code,
+pre {
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo,
+    Consolas, monospace;
+  font-feature-settings: "liga" 0;
+}
+
+/* ============================================================
+   控制台组件层：面板、工具条、侧栏项、快捷键提示
+   ============================================================ */
+@layer components {
+  /* 面板：靠 1px 边框分区，不用大阴影 */
+  .omni-panel {
+    @apply rounded-lg border border-line bg-surface-panel;
+    box-shadow: var(--shadow-panel);
+  }
+
+  /* 面板内的工具条（高 40px，与 Controls 高度对齐） */
+  .omni-toolbar {
+    @apply flex h-10 shrink-0 items-center gap-2 border-b border-line px-3;
+  }
+
+  /* 侧栏条目 */
+  .omni-nav-item {
+    @apply flex h-8 items-center gap-2 rounded-md px-2 text-[13px] text-content-secondary transition-colors duration-150 hover:bg-surface-raised hover:text-content;
+  }
+  .omni-nav-item[data-active="true"] {
+    @apply bg-primary-subtle font-medium text-primary;
+  }
+
+  /* 键帽：快捷键提示 */
+  .omni-kbd {
+    @apply inline-flex h-[18px] min-w-[18px] items-center justify-center rounded border border-line bg-surface px-1 font-mono text-[10px] leading-none text-content-muted;
+  }
+
+  /* 表头：小字号、字重轻、字距放宽 */
+  .omni-th {
+    @apply text-[11px] font-medium uppercase tracking-[0.06em] text-content-muted;
+  }
+
+  /* 数据区细网格背景（空态、画布区） */
+  .omni-dots {
+    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    background-size: 14px 14px;
+  }
+}

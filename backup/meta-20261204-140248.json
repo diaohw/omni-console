@@ -1,0 +1,94 @@
+﻿{
+    "connections":  {
+                        "value":  [
+                                      {
+                                          "id":  "25b1a3371df6b96c40b29afffdd89c4b",
+                                          "name":  "?? MySQL",
+                                          "category":  "database",
+                                          "type":  "mysql",
+                                          "host":  "127.0.0.1",
+                                          "port":  3306,
+                                          "user":  "root",
+                                          "password":  "123456",
+                                          "database":  "",
+                                          "groupId":  "g_d2ff547d8886de3f",
+                                          "group":  "??",
+                                          "tags":  null,
+                                          "ssl":  {
+                                                      "enabled":  false,
+                                                      "mode":  ""
+                                                  },
+                                          "http":  {
+                                                       "enabled":  false
+                                                   },
+                                          "advanced":  {
+
+                                                       },
+                                          "createdAt":  "2026-11-26T06:45:41.5194688Z",
+                                          "updatedAt":  "2026-12-03T09:39:48.348944Z"
+                                      },
+                                      {
+                                          "id":  "bc4515bed4bf6c3993a1b987ba39f403",
+                                          "name":  "?? PostgreSQL",
+                                          "category":  "database",
+                                          "type":  "postgresql",
+                                          "host":  "127.0.0.1",
+                                          "port":  5432,
+                                          "user":  "postgres",
+                                          "password":  "postgres",
+                                          "database":  "postgres",
+                                          "groupId":  "g_d2ff547d8886de3f",
+                                          "group":  "??",
+                                          "tags":  null,
+                                          "ssl":  {
+                                                      "enabled":  false,
+                                                      "mode":  ""
+                                                  },
+                                          "http":  {
+                                                       "enabled":  false
+                                                   },
+                                          "advanced":  {
+
+                                                       },
+                                          "createdAt":  "2026-11-26T06:45:41.5798863Z",
+                                          "updatedAt":  "2026-11-26T06:45:41.5798863Z"
+                                      },
+                                      {
+                                          "id":  "2b038258fdfc956be0068eed4b00906a",
+                                          "name":  "?? Redis",
+                                          "category":  "redis",
+                                          "type":  "redis",
+                                          "host":  "127.0.0.1",
+                                          "port":  6379,
+                                          "user":  "",
+                                          "password":  "123456",
+                                          "database":  "",
+                                          "groupId":  "g_d2ff547d8886de3f",
+                                          "group":  "??",
+                                          "tags":  null,
+                                          "createdAt":  "2026-11-26T06:45:41.5916545Z",
+                                          "updatedAt":  "2026-11-26T06:45:41.5916545Z"
+                                      }
+                                  ],
+                        "Count":  3
+                    },
+    "groups":  {
+                   "value":  [
+                                 {
+                                     "id":  "g_d2ff547d8886de3f",
+                                     "parentId":  "",
+                                     "name":  "??",
+                                     "createdAt":  "2026-11-27T02:57:13.2943673Z",
+                                     "updatedAt":  "2026-11-27T02:57:13.2943673Z"
+                                 },
+                                 {
+                                     "id":  "default",
+                                     "parentId":  "",
+                                     "name":  "默认分组",
+                                     "createdAt":  "2026-12-02T09:12:04.8528581Z",
+                                     "updatedAt":  "2026-12-02T09:12:04.8528581Z"
+                                 }
+                             ],
+                   "Count":  2
+               }
+}

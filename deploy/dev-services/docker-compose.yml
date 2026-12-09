@@ -1,0 +1,94 @@
+version: "3.8"
+
+# 本地联调用的中间件，全部以容器方式启动，不在 WSL 里直接装包。
+# 基础栈：mongo / elasticsearch / rabbitmq / sshd
+#   docker-compose up -d
+# 追加独立 Zookeeper（会占用 2181，需先停掉本机 Kafka 自带的 ZK）：
+#   docker-compose -f docker-compose.yml -f docker-compose.zk.yml up -d
+# 追加 Redis（宿主机 6380，避开已有 6379）：
+#   docker-compose -f docker-compose.yml -f docker-compose.extra.yml up -d
+#
+# 账号约定（与 README 的能力域说明一致）：
+#   RabbitMQ  omni / omni123（管理台 http://<host>:15672）
+#   SSH       omnitest / OmniTest123（端口 2222）
+#   Redis     requirepass 123456（端口 6380）
+#   Mongo / ES 未开认证，仅用于本机联调
+
+services:
+  mongo:
+    image: mongo:7.0
+    container_name: omni-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.24
+    container_name: omni-es
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.ml.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "9200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: omni-rabbitmq
+    environment:
+      - RABBITMQ_DEFAULT_USER=omni
+      - RABBITMQ_DEFAULT_PASS=omni123
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+    restart: unless-stopped
+
+  sshd:
+    image: linuxserver/openssh-server:latest
+    container_name: omni-sshd
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Shanghai
+      - USER_NAME=omnitest
+      - USER_PASSWORD=OmniTest123
+      - PASSWORD_ACCESS=true
+      - SUDO_ACCESS=false
+    ports:
+      - "2222:2222"
+    volumes:
+      - sshd-config:/config
+    restart: unless-stopped
+
+volumes:
+  mongo-data:
+  es-data:
+  rabbit-data:
+  sshd-config:

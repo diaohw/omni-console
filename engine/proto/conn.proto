@@ -1,0 +1,100 @@
+syntax = "proto3";
+
+package conn.v1;
+
+option go_package = "omni-console/engine/proto/conn/v1;connv1";
+
+import "google/protobuf/timestamp.proto";
+
+// 连接类型，与引擎侧 conn.ConnType 一一对应。
+enum ConnType {
+  CONN_TYPE_UNSPECIFIED = 0;
+  CONN_TYPE_MYSQL = 1;
+  CONN_TYPE_POSTGRESQL = 2;
+  CONN_TYPE_DM = 3;
+  CONN_TYPE_REDIS = 4;
+  CONN_TYPE_MONGODB = 5;
+  CONN_TYPE_ELASTICSEARCH = 6;
+  CONN_TYPE_KAFKA = 7;
+  CONN_TYPE_RABBITMQ = 8;
+  CONN_TYPE_ZOOKEEPER = 9;
+  CONN_TYPE_SSH = 10;
+}
+
+// 连接配置（密码在传输层为明文，服务端落库前 AES-GCM 加密）。
+message ConnConfig {
+  string id = 1;
+  string name = 2;
+  ConnType type = 3;
+  string host = 4;
+  int32 port = 5;
+  string user = 6;
+  string password = 7;
+  string database = 8;
+  string group = 9;
+  repeated string tags = 10;
+  map<string, string> extra = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+// 连接测试结果。
+message TestResult {
+  bool success = 1;
+  string message = 2;
+  int64 elapsed_ms = 3;
+}
+
+message ListConnsRequest {}
+
+message ListConnsResponse {
+  repeated ConnConfig connections = 1;
+}
+
+message GetConnRequest {
+  string id = 1;
+}
+
+message GetConnResponse {
+  ConnConfig connection = 1;
+}
+
+message CreateConnRequest {
+  ConnConfig connection = 1;
+}
+
+message CreateConnResponse {
+  ConnConfig connection = 1;
+}
+
+message UpdateConnRequest {
+  ConnConfig connection = 1;
+}
+
+message UpdateConnResponse {
+  ConnConfig connection = 1;
+}
+
+message DeleteConnRequest {
+  string id = 1;
+}
+
+message DeleteConnResponse {}
+
+message TestConnRequest {
+  ConnConfig connection = 1;
+}
+
+message TestConnResponse {
+  TestResult result = 1;
+}
+
+// 连接管理服务：桌面 gRPC 与 Web HTTP/WebSocket 共用同一契约。
+service ConnService {
+  rpc List(ListConnsRequest) returns (ListConnsResponse);
+  rpc Get(GetConnRequest) returns (GetConnResponse);
+  rpc Create(CreateConnRequest) returns (CreateConnResponse);
+  rpc Update(UpdateConnRequest) returns (UpdateConnResponse);
+  rpc Delete(DeleteConnRequest) returns (DeleteConnResponse);
+  rpc Test(TestConnRequest) returns (TestConnResponse);
+}
