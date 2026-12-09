@@ -158,7 +158,7 @@ export default function MongoPage() {
             <Editor
               height="100%"
               language="json"
-              theme={editorDark ? "vs-dark" : "light"}
+              theme={editorDark ? "vs-dark" : "vs"}
               value={filter}
               onChange={(v) => setFilter(v ?? "{}")}
               options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false }}
@@ -205,7 +205,7 @@ export default function MongoPage() {
         <Editor
           height="300px"
           language="json"
-          theme={editorDark ? "vs-dark" : "light"}
+          theme={editorDark ? "vs-dark" : "vs"}
           value={insertDoc}
           onChange={(v) => setInsertDoc(v ?? "{}")}
           options={{ minimap: { enabled: false }, fontSize: 13 }}

@@ -132,7 +132,7 @@ export default function ElasticsearchPage() {
             <Editor
               height="100%"
               language="json"
-              theme={editorDark ? "vs-dark" : "light"}
+              theme={editorDark ? "vs-dark" : "vs"}
               value={dsl}
               onChange={(v) => setDsl(v ?? DEFAULT_DSL)}
               options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false }}
@@ -179,7 +179,7 @@ export default function ElasticsearchPage() {
         <Editor
           height="300px"
           language="json"
-          theme={editorDark ? "vs-dark" : "light"}
+          theme={editorDark ? "vs-dark" : "vs"}
           value={insertDoc}
           onChange={(v) => setInsertDoc(v ?? "{}")}
           options={{ minimap: { enabled: false }, fontSize: 13 }}

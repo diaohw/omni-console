@@ -3,8 +3,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import Editor from "@monaco-editor/react";
 import type { OnMount } from "@monaco-editor/react";
-import { SqlLspClient } from "../../lib/sqlLsp";
-import type { LspCompletionItem } from "../../lib/sqlLsp";
+import { startSqlLanguageClient } from "../../lib/sqlLsp";
+import type { SqlLanguageClientHandle } from "../../lib/sqlLsp";
 import {
   Archive,
   ArrowLeft,
@@ -64,14 +64,6 @@ function chunkToResult(c: StreamChunk): ResultSet {
   };
 }
 
-const SQL_KEYWORDS = [
-  "SELECT", "FROM", "WHERE", "INSERT", "INTO", "UPDATE", "SET", "DELETE", "VALUES",
-  "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON", "GROUP", "BY", "ORDER", "HAVING",
-  "LIMIT", "OFFSET", "AND", "OR", "NOT", "IN", "LIKE", "BETWEEN", "IS", "NULL",
-  "CREATE", "TABLE", "DROP", "ALTER", "INDEX", "VIEW", "PRIMARY", "KEY",
-  "COUNT", "SUM", "AVG", "MAX", "MIN", "DISTINCT", "AS", "CASE", "WHEN", "THEN", "ELSE", "END",
-];
-
 const HISTORY_KEY = "omni.sql.history";
 
 function loadHistory(): string[] {
@@ -109,27 +101,6 @@ function splitSql(sql: string): string[] {
     .filter(Boolean);
 }
 
-/** LSP 的 CompletionItemKind → Monaco 的 CompletionItemKind */
-function toMonacoKind(monaco: any, kind?: number) {
-  const K = monaco.languages.CompletionItemKind;
-  switch (kind) {
-    case 3:
-      return K.Function;
-    case 5:
-      return K.Field;
-    case 7:
-      return K.Class;
-    case 9:
-      return K.Module;
-    case 14:
-      return K.Keyword;
-    case 15:
-      return K.Snippet;
-    default:
-      return K.Text;
-  }
-}
-
 export default function SqlWorkbenchPage() {
   const { message, modal } = App.useApp();
   const { connId } = useParams<{ connId: string }>();
@@ -139,9 +110,8 @@ export default function SqlWorkbenchPage() {
   const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
   const allConnections = useConnectionStore((s) => s.connections);
   const editorRef = useRef<any>(null);
-  // LSP 客户端与补全 provider 的句柄（重复挂载时先销毁，避免候选叠加）
-  const lspRef = useRef<SqlLspClient | null>(null);
-  const completionDisposable = useRef<{ dispose: () => void } | null>(null);
+  // 编辑器的尺寸监听（monaco-vscode-api 接管 layout 后需要手动 layout）
+  const layoutObserver = useRef<ResizeObserver | null>(null);
   // 多查询 tab（每个 tab 独立保存 SQL 与结果）
   const [tabs, setTabs] = useState<QueryTab[]>([
     { id: "q1", title: "查询 1", sql: "", results: [], activeResult: 0 },
@@ -449,22 +419,27 @@ export default function SqlWorkbenchPage() {
   // 服务端信息（版本 + 各库容量）
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
 
-  // SQL 语言服务（LSP over WebSocket）：跟随连接与当前库重建
+  // SQL 语言服务（LSP over WebSocket）：跟随连接与当前库重建。
+  // 协议细节由 monaco-languageclient 处理，这里只负责生命周期。
+  // 延到下一个 tick 再启动，避开 React StrictMode 的「挂载 → 卸载 → 再挂载」，
+  // 否则一次会起两个客户端，补全候选成对重复。
   useEffect(() => {
     if (!connId) return;
     const db = currentDb || conn?.database || "";
-    const client = new SqlLspClient(connId, db, () => {
-      const model = editorRef.current?.getModel();
-      if (model) client.didOpen(model.getValue());
-    });
-    lspRef.current?.dispose();
-    lspRef.current = client;
-    client.connect();
+    let cancelled = false;
+    let handle: SqlLanguageClientHandle | null = null;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      handle = startSqlLanguageClient({
+        connId,
+        db,
+        onError: (err) => console.warn("[lsp] SQL 语言服务不可用", err),
+      });
+    }, 0);
     return () => {
-      client.dispose();
-      completionDisposable.current?.dispose();
-      completionDisposable.current = null;
-      if (lspRef.current === client) lspRef.current = null;
+      cancelled = true;
+      clearTimeout(timer);
+      void handle?.dispose();
     };
   }, [connId, currentDb, conn?.database]);
 
@@ -558,58 +533,20 @@ export default function SqlWorkbenchPage() {
     });
   };
 
-/** 编辑器挂载：注册一次 LSP 驱动的补全 provider；重复挂载先销毁旧的，避免候选叠加 */
-  const handleEditorMount: OnMount = (editor, monaco) => {
+/** 编辑器挂载：只记录实例与尺寸监听。补全由 monaco-languageclient 注册，不再手写 provider */
+  const handleEditorMount: OnMount = (editor) => {
     editorRef.current = editor;
-    completionDisposable.current?.dispose();
-    completionDisposable.current = monaco.languages.registerCompletionItemProvider("sql", {
-      // 输入 . / 空格 / ( 后主动弹；Ctrl+Space 仍可手动触发
-      triggerCharacters: [".", " ", "("],
-      provideCompletionItems: async (model: any, position: any) => {
-        const word = model.getWordUntilPosition(position);
-        const range = new monaco.Range(
-          position.lineNumber,
-          word.startColumn,
-          position.lineNumber,
-          word.endColumn
-        );
-        const localize = (items: LspCompletionItem[]) =>
-          items.map((it) => ({
-            label: it.label,
-            kind: toMonacoKind(monaco, it.kind),
-            detail: it.detail,
-            documentation: it.documentation,
-            insertText: it.insertText ?? it.label,
-            insertTextRules:
-              it.insertTextFormat === 2
-                ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet
-                : undefined,
-            sortText: it.sortText,
-            range,
-          }));
-
-        const client = lspRef.current;
-        if (client?.ready) {
-          // 全量同步一份当前文本，服务端据此解析别名与作用域
-          client.didChange(model.getValue());
-          try {
-            const items = await client.completion(position.lineNumber - 1, position.column - 1);
-            if (items.length) return { suggestions: localize(items) };
-          } catch {
-            /* 超时或引擎重启 → 退回本地关键字，不让编辑器卡住 */
-          }
-        }
-        return {
-          suggestions: SQL_KEYWORDS.map((k) => ({
-            label: k,
-            kind: monaco.languages.CompletionItemKind.Keyword,
-            insertText: k,
-            range,
-            sortText: `9_${k}`,
-          })),
-        };
-      },
-    });
+    // monaco-vscode-api 的 layout 服务接管后，editor 的 automaticLayout 不再跟随容器尺寸，
+    // 首次创建会得到 5×5 的极小尺寸。这里用 ResizeObserver 手动 layout。
+    const container = editor.getContainerDomNode();
+    const ro = new ResizeObserver(() => editor.layout());
+    ro.observe(container);
+    layoutObserver.current?.disconnect();
+    layoutObserver.current = ro;
+    editor.layout();
+    // 开发期调试句柄：新版 Monaco 用 EditContext 收输入，合成 KeyboardEvent 打不进去，
+    // 联调补全只能通过 editor API 触发。
+    if (import.meta.env.DEV) (window as any).__omniEditor = editor;
   };
 
   const active = results[activeResult];
@@ -1001,7 +938,7 @@ export default function SqlWorkbenchPage() {
             <Editor
               height="100%"
               language="sql"
-              theme={editorDark ? "vs-dark" : "light"}
+              theme={editorDark ? "vs-dark" : "vs"}
               value={sql}
               onChange={(v) => setSql(v ?? "")}
               onMount={handleEditorMount}

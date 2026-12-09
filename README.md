@@ -267,11 +267,21 @@ Redis 的库切换从顶部下拉搬到了树上，代价是键操作必须能�
 从全文的 `FROM/JOIN` 里解析出来的，表名本身也能当别名用，所以 `SELECT a.` 与 `SELECT 表名.`
 都能直接出列。
 
-前端 `lib/sqlLsp.ts` 是约 150 行的极简客户端（initialize / didOpen / didChange / completion），
-刻意不引 `monaco-languageclient`：它带一整套 vscode-languageclient 依赖（数 MB），而我们只需要
-协议本身的几个方法，将来加 hover、diagnostics 只是多几个 request。编辑器每次触发补全前会
-全量同步一次文档，服务端据此解析别名；引擎没起或超时（3s）就退回本地关键字列表，保证编辑器
-不卡。补全 provider 在挂载时先 dispose 旧的，避免多 tab 叠加出重复候选。
+前端走 `monaco-languageclient`（v11）：`MonacoVscodeApiWrapper` 初始化 vscode 服务层，
+`LanguageClientWrapper` 用 `LcWebSocket` 直连 `/ws/lsp/{connId}?db=<库>`。文档同步（didOpen /
+didChange）、能力协商、provider 注册、请求取消与重连都由 `vscode-languageclient` 负责，前端只剩
+「连到哪个地址」这一件事；以后引擎实现 hover / diagnostics / definition，前端零改动即可生效。
+
+这套库要求编辑器内核换成为 VS Code Web 准备的那份构建，所以 `main.tsx` 里 Monaco 实例改成
+`@codingame/monaco-vscode-editor-api`，语言包用 `@codingame/monaco-vscode-sql/json-default-extension`，
+worker 交给 `configureDefaultWorkerFactory`（Vite 以 ES 模块打包）。两处踩过的坑写在代码注释里：
+
+- `monaco-vscode-api` 接管 layout 服务后 `automaticLayout` 不再跟随容器，首帧会得到 5×5 的尺寸，
+  所以 SQL 编辑器用 `ResizeObserver` 手动 `layout()`；
+- React StrictMode 会「挂载 → 卸载 → 再挂载」，直接起客户端会得到两份 provider、候选成对重复，
+  所以语言客户端延到下一个 tick 启动并与 cleanup 里的 dispose 配对。
+
+代价是主包从 4.1MB 涨到 12.1MB（gzip 3.2MB），换来的是后续每加一项语言能力只需改引擎。
 
 补全项带信息：列显示 `类型 · PK · 表名`，表显示 `表/视图 · schema`，函数带签名与 snippet 占位
 （`COUNT(${1:*})` 这类按 Tab 跳位）。
@@ -327,7 +337,7 @@ omni-console/
 | 18 | 连接品牌图标（本地 SVG + mask 上色）+ 侧栏当前连接高亮 | ✅ |
 | 19 | 连接管理磁贴墙（同级图标 + 概览指标，可切卡片视图） | ✅ |
 | 20 | 新建连接改为页内选类型（去掉前置弹窗，修误触即进数据库表单） | ✅ |
-| 21 | SQL 智能提示走 LSP：引擎内 omni-sql-lsp + 前端极简 LSP 客户端 | ✅ |
+| 21 | SQL 智能提示走 LSP：引擎内 omni-sql-lsp + 前端 monaco-languageclient | ✅ |
 
 ## 构建与运行
 
@@ -398,7 +408,7 @@ cd frontend && npm run build
 
 ### 版本
 
-- 当前版本：**v0.6.0**（七大能力域 + 流式结果集 + OpenAPI 契约 + 并发/超时/认证加固 + 界面重设计（双主题、品牌图标、磁贴墙、两级导航）+ Redis 库/键树 + SQL 智能提示走 LSP）
+- 当前版本：**v0.7.0**（七大能力域 + 流式结果集 + OpenAPI 契约 + 并发/超时/认证加固 + 界面重设计（双主题、品牌图标、磁贴墙、两级导航）+ Redis 库/键树 + SQL 智能提示走 LSP + 语言客户端换成 monaco-languageclient）
 
 ## 开发环境要求
 

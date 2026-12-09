@@ -1,154 +1,129 @@
-// 极简 LSP 客户端（JSON-RPC 2.0 over WebSocket）。
+// SQL 语言客户端：monaco-languageclient（v11）接管协议，引擎里的 omni-sql-lsp 不变。
 //
-// 只实现 SQL 工作台当前用到的子集：initialize / didOpen / didChange / completion。
-// 之所以不引 monaco-languageclient：它依赖 codingame 的 monaco-vscode-api（整套 VS Code 服务层），
-// 要求 Monaco 改用它的构建，和 @monaco-editor/react + monaco-editor 的现有接法冲突；
-// 而我们只需要协议本身的几个方法，自己实现约 150 行，后续加 hover、diagnostics
-// 时再扩 request 即可，协议形状不用改。
+// 手写客户端的时代结束了：文档同步（didOpen/didChange）、能力协商、provider 注册、
+// 请求取消与重连都由 vscode-languageclient 处理，前端只剩「连到哪个地址」这一件事。
+// 以后引擎实现 hover / diagnostics / definition，前端零改动即可生效。
+//
+// 生命周期要点（都是踩过的坑）：
+// 1. React StrictMode 会「挂载 → 卸载 → 再挂载」，如果卸载时立刻 dispose，这一轮 dispose
+//    会打断还在握手中的客户端：vscode-ws-jsonrpc 往未 OPEN 的 socket 写消息，抛
+//    "WebSocket is already in CLOSING or CLOSED state"，紧接着 dispose 抛
+//    "Disposing the monaco-languageclient resulted in error"。
+// 2. 因此这里按「连接 + 库」做单例 + 引用计数：同一个 key 再次 start 直接复用，
+//    卸载后延迟销毁，StrictMode 的第二次挂载会把销毁取消掉——全程只建一个客户端。
+// 3. 真正销毁时先 await start 落地，再 dispose，避免上面那两条噪音。
 
-type Pending = {
-  resolve: (v: unknown) => void;
-  reject: (e: unknown) => void;
-};
+import { LanguageClientWrapper, LcWebSocket } from "monaco-languageclient/lcwrapper";
 
-export interface LspCompletionItem {
-  label: string;
-  kind?: number;
-  detail?: string;
-  documentation?: string;
-  insertText?: string;
-  insertTextFormat?: number;
-  sortText?: string;
+export interface SqlLanguageClientHandle {
+  dispose: () => Promise<void>;
 }
 
-export class SqlLspClient {
-  private ws?: WebSocket;
-  private seq = 1;
-  private pending = new Map<number, Pending>();
-  private queue: unknown[] = [];
-  private uri: string;
-  ready = false;
+interface Session {
+  key: string;
+  wrapper: LanguageClientWrapper;
+  /** start 的落地结果，内部吞掉异常，只用于"等它结束" */
+  ready: Promise<void>;
+  refs: number;
+  disposed: boolean;
+  disposeTimer?: number;
+}
 
-  constructor(
-    private connId: string,
-    private db: string,
-    private onOpen?: () => void
-  ) {
-    this.uri = `file:///omni/${connId}/${db}/query.sql`;
+/** StrictMode 双挂载的窗口通常 < 100ms，留 400ms 足够稳 */
+const DISPOSE_GRACE_MS = 400;
+
+let current: Session | null = null;
+
+function wsBase() {
+  return window.location.origin.replace(/^http/, "ws");
+}
+
+async function destroy(session: Session) {
+  if (session.disposed) return;
+  session.disposed = true;
+  // 必须等握手结束：start 还在飞时 dispose，客户端会朝尚未 OPEN 的 socket 发 shutdown/exit
+  await session.ready;
+  try {
+    await session.wrapper.dispose();
+  } catch {
+    // 内核在服务未完全就绪时 dispose 会抛，属已知噪音，不再往上冒
   }
+}
 
-  connect() {
-    const base = window.location.origin.replace(/^http/, "ws");
-    const url = `${base}/ws/lsp/${this.connId}?db=${encodeURIComponent(this.db)}`;
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(url);
-    } catch {
-      return;
+function makeHandle(session: Session): SqlLanguageClientHandle {
+  let released = false;
+  return {
+    dispose: async () => {
+      if (released) return;
+      released = true;
+      session.refs = Math.max(0, session.refs - 1);
+      if (session.refs > 0 || session.disposed) return;
+      session.disposeTimer = window.setTimeout(() => {
+        session.disposeTimer = undefined;
+        if (current === session) current = null;
+        void destroy(session);
+      }, DISPOSE_GRACE_MS);
+    },
+  };
+}
+
+/**
+ * 为「连接 + 库」启动语言客户端。相同组合重复调用会复用同一个客户端；
+ * 切连接或库时先释放旧的，再启动新的。
+ */
+export function startSqlLanguageClient(opts: {
+  connId: string;
+  db: string;
+  onError?: (err: unknown) => void;
+}): SqlLanguageClientHandle {
+  const key = `${opts.connId}::${opts.db}`;
+
+  if (current && current.key === key && !current.disposed) {
+    current.refs += 1;
+    if (current.disposeTimer !== undefined) {
+      window.clearTimeout(current.disposeTimer);
+      current.disposeTimer = undefined;
     }
-    this.ws = ws;
-    ws.onopen = () => {
-      void this.request("initialize", {
-        processId: null,
-        rootUri: null,
-        capabilities: { textDocument: { completion: {} } },
-      })
-        .then((cap) => {
-          this.notify("initialized", {});
-          this.ready = true;
-          this.onOpen?.();
-          return cap;
-        })
-        .catch(() => {
-          this.ready = false;
-        });
-    };
-    ws.onmessage = (ev) => {
-      let msg: { id?: number; result?: unknown; error?: unknown };
-      try {
-        msg = JSON.parse(String(ev.data));
-      } catch {
-        return;
-      }
-      if (msg.id === undefined) return;
-      const p = this.pending.get(msg.id);
-      if (!p) return;
-      this.pending.delete(msg.id);
-      if (msg.error) p.reject(msg.error);
-      else p.resolve(msg.result);
-    };
-    ws.onclose = () => {
-      this.ready = false;
-    };
-    ws.onerror = () => {
-      this.ready = false;
-    };
+    return makeHandle(current);
   }
 
-  private send(payload: unknown) {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(payload));
-      return true;
+  const previous = current;
+  if (previous) {
+    previous.refs = 0;
+    if (previous.disposeTimer !== undefined) {
+      window.clearTimeout(previous.disposeTimer);
+      previous.disposeTimer = undefined;
     }
-    this.queue.push(payload);
-    return false;
+    void destroy(previous);
   }
 
-  /** 连接建立前发出的通知先入队，onopen 后补发 */
-  private flush() {
-    const q = this.queue;
-    this.queue = [];
-    q.forEach((p) => this.send(p));
-  }
+  const url = `${wsBase()}/ws/lsp/${opts.connId}?db=${encodeURIComponent(opts.db)}`;
 
-  notify(method: string, params: unknown) {
-    this.send({ jsonrpc: "2.0", method, params });
-  }
+  const wrapper = new LanguageClientWrapper({
+    languageId: "sql",
+    connection: {
+      options: {
+        $family: "WebSocket",
+        webSocketUrl: url,
+        realization: () => new LcWebSocket(),
+      },
+      // 引擎没起时不要无限重连，2 次足够覆盖页面刷新初期的抖动
+      retryConfig: { retries: 2, timeout: 2000 },
+    },
+    clientOptions: {
+      documentSelector: [{ language: "sql" }],
+    },
+  });
 
-  request<T = unknown>(method: string, params: unknown): Promise<T> {
-    const id = this.seq++;
-    return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      const ok = this.send({ jsonrpc: "2.0", id, method, params });
-      if (ok) this.flush();
-      // 3s 未响应就放弃，避免编辑器卡在 pending
-      setTimeout(() => {
-        if (this.pending.delete(id)) reject(new Error("lsp timeout"));
-      }, 3000);
-    });
-  }
-
-  didOpen(text: string) {
-    this.notify("textDocument/didOpen", {
-      textDocument: { uri: this.uri, languageId: "sql", version: 1, text },
-    });
-    if (this.ws?.readyState === WebSocket.OPEN) this.flush();
-  }
-
-  didChange(text: string) {
-    this.notify("textDocument/didChange", {
-      textDocument: { uri: this.uri, version: 2 },
-      contentChanges: [{ text }],
-    });
-  }
-
-  async completion(line: number, character: number): Promise<LspCompletionItem[]> {
-    const res = await this.request<{ items?: LspCompletionItem[] }>(
-      "textDocument/completion",
-      { textDocument: { uri: this.uri }, position: { line, character } }
-    );
-    return res?.items ?? [];
-  }
-
-  dispose() {
-    this.ready = false;
-    this.pending.clear();
-    this.queue = [];
-    try {
-      this.ws?.close();
-    } catch {
-      /* 忽略关闭异常 */
-    }
-    this.ws = undefined;
-  }
+  const session: Session = {
+    key,
+    wrapper,
+    ready: wrapper.start().catch((err) => {
+      opts.onError?.(err);
+    }),
+    refs: 1,
+    disposed: false,
+  };
+  current = session;
+  return makeHandle(session);
 }

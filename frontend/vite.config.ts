@@ -1,12 +1,100 @@
 import { defineConfig } from "vite";
 import type { Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import monacoEditorPluginModule from "vite-plugin-monaco-editor";
 import codeInspectorPluginModule from "vite-plugin-code-inspector";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 // CJS 插件在 Vite 5 下默认导入拿到 exports 对象，显式取 .default 做 interop。
-const monacoEditorPlugin = (monacoEditorPluginModule as any).default ?? monacoEditorPluginModule;
 const codeInspectorPlugin = (codeInspectorPluginModule as any).default ?? codeInspectorPluginModule;
+
+const rootDir = fileURLToPath(new URL("./", import.meta.url));
+
+/**
+ * 仅构建期生效：codingame 的包内部用无扩展名子路径互相引用
+ * （如 '@codingame/monaco-vscode-api/vscode/vs/base/browser/cssValue'），
+ * Rollup 不做 exports "*" 通配的后缀补全，会报 "failed to resolve import"。
+ * dev 期不能启用：那会把子路径拉回源码、绕开 prebundle，出现两份 api 实例。
+ */
+function codingameSubpathResolver(): Plugin {
+  return {
+    name: "codingame-subpath-resolver",
+    apply: "build",
+    enforce: "pre",
+    resolveId(source) {
+      const [rawPath, ...queryParts] = source.split("?");
+      const m = /^(@codingame\/[^/]+)\/(vscode\/.+|workers\/.+)$/.exec(rawPath);
+      if (!m) return null;
+      const [, pkg, sub] = m;
+      const base = sub.startsWith("vscode/")
+        ? path.join(rootDir, "node_modules", pkg, "vscode", "src", sub.slice("vscode/".length))
+        : path.join(rootDir, "node_modules", pkg, sub);
+      for (const ext of ["", ".js", ".ts"]) {
+        const candidate = base + ext;
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          const query = queryParts.length ? "?" + queryParts.join("?") : "";
+          return candidate + query;
+        }
+      }
+      return null;
+    },
+  };
+}
+
+/**
+ * codingame 的包在源码里用 `new URL('./x.json' | '../../external/.../onig.wasm' | './vscode/src/...html', import.meta.url)`
+ * 定位扩展资源、oniguruma 运行时和扩展宿主 iframe。这些包会被 esbuild 预构建，import.meta.url 变成
+ * .vite/deps，相对路径全部落空（dev 下拿到 SPA fallback 的 index.html：wasm 报 magic word、iframe 起不来）。
+ * 这里在预构建阶段把能落到真实文件的相对路径改写成 dev 下可直接访问的绝对路径；生产构建走 Rollup，不受影响。
+ */
+function codingameExtensionResources() {
+  const filter =
+    /monaco-vscode-(?:(?:sql|json|theme-defaults)-default-extension|textmate-service-override|extensions-service-override)[\\/].*\.js$/;
+  const root = rootDir.replace(/\\/g, "/").replace(/\/$/, "");
+  return {
+    name: "codingame-extension-resources",
+    setup(build: any) {
+      build.onLoad({ filter }, (args: { path: string }) => {
+        const pkg = /@codingame[\\/]([^\\/]+)[\\/]/.exec(args.path)?.[1];
+        if (!pkg) return null;
+        let code = fs.readFileSync(args.path, "utf8");
+        code = code.replace(
+          /new URL\(\s*(['"])(\.{1,2}\/[^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g,
+          (whole: string, quote: string, rel: string) => {
+            const abs = path.resolve(path.dirname(args.path), rel);
+            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return whole;
+            const relFromRoot = path.relative(root, abs).replace(/\\/g, "/");
+            return `new URL('/${relFromRoot}', import.meta.url)`;
+          },
+        );
+        return { contents: code, loader: "js" };
+      });
+    },
+  };
+}
+
+/**
+ * 扩展宿主 iframe 自带 CSP 内联脚本 + 规定了 sha256 哈希，Vite 一旦按 HTML 入口处理
+ * （注入 /@vite/client、改写脚本）就会触发 CSP 违规，iframe 里的 bootstrap 不执行，
+ * 扩展宿主永远连不上。这里在 Vite 内部中间件之前把它原样吐出去。
+ */
+function rawExtHostIframe(): Plugin {
+  return {
+    name: "raw-ext-host-iframe",
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const url = (req.url || "").split("?")[0];
+        if (!url.endsWith("/webWorkerExtensionHostIframe.html")) return next();
+        const file = path.join(rootDir, url.replace(/^\//, ""));
+        if (!fs.existsSync(file)) return next();
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.end(fs.readFileSync(file));
+      });
+    },
+  };
+}
 
 /**
  * code-inspector 注入的 data-v-inspector 是「相对 process.cwd() 的路径」，
@@ -33,18 +121,27 @@ function codeInspectorAbsolutePath(): Plugin {
 export default defineConfig({
   plugins: [
     react(),
-    monacoEditorPlugin({
-      languageWorkers: ["editorWorkerService", "json"],
-    }),
+    // worker 由 monaco-languageclient 的默认工厂用 import.meta.url 创建，
+    // 不再用 vite-plugin-monaco-editor 注入 MonacoEnvironment（会和 codingame 的 worker 工厂冲突）
     codeInspectorPlugin({
       toggleButtonPos: "bottom-right",
     }),
     codeInspectorAbsolutePath(),
+    rawExtHostIframe(),
+    codingameSubpathResolver(),
   ],
+  worker: {
+    // monaco-languageclient 的 worker 由 import.meta.url 引用，内部还有动态导入，
+    // 必须打成 ES 模块（iife 不支持 code-splitting）。
+    format: "es",
+  },
   // antd 的 DatePicker（@rc-component/picker）是动态 import dayjs，Vite 静态扫描扫不到，
   // 显式预构建，避免 dev 模式报 "Could not resolve dayjs"。
   optimizeDeps: {
     include: ["dayjs"],
+    esbuildOptions: {
+      plugins: [codingameExtensionResources()],
+    },
   },
   server: {
     host: "0.0.0.0",
