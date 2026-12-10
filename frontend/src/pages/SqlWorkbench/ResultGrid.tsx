@@ -234,12 +234,12 @@ export default function ResultGrid({
       {/*
         表头与数据行放在同一个滚动容器内：
         - 横向滚动时表头跟着动（不会错位）
-        - 纵向滚动时表头 sticky 吸顶
+        - 纵向滚动时表头随内容一起滚走（不做吸顶，避免遮住前几行）
         - 两者共用容器宽度，列宽严格一致
       */}
       <div ref={parentRef} className="min-h-0 flex-1 overflow-auto">
-        {/* 表头（吸顶） */}
-        <div className="sticky top-0 z-10 flex border-b border-line bg-surface-panel">
+        {/* 表头（不吸顶，跟随滚动） */}
+        <div className="flex border-b border-line bg-surface-panel">
           <div
             style={{ width: IDX_W }}
             className="flex shrink-0 items-center justify-center border-r border-line py-2 text-xs text-content-faint"

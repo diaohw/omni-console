@@ -945,15 +945,8 @@ export default function SchemaTree({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center gap-2 border-b border-line px-2 py-1.5">
-        <span className="text-xs font-semibold uppercase tracking-wider text-content-muted">
-          数据库
-        </span>
-        <span className="ml-auto font-mono text-[11px] text-content-faint">
-          {dbList.length} 个库
-        </span>
-      </div>
-
+      {/* 不再单占一行标题：库内的表数每个库行右侧都有，库总数在概览页的统计卡里，
+          这一行只是把树往下推了 33px，还和右侧导航行错位。 */}
       <div className="flex-1 overflow-auto py-1">
         {/* 只渲染当前连接的库/模式/对象：连接层归左栏，避免两列都列一遍连接 */}
         {conn ? (

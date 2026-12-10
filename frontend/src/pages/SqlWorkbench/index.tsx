@@ -554,6 +554,10 @@ export default function SqlWorkbenchPage() {
   // 首页概览汇总
   const totalSize = serverInfo?.databases.reduce((s, d) => s + d.totalSize, 0) ?? 0;
   const totalTables = serverInfo?.databases.reduce((s, d) => s + d.tables, 0) ?? 0;
+  // 各库字符集是否一致：一致就没必要在每行重复列一遍
+  const charsetVariants = new Set(
+    (serverInfo?.databases ?? []).map((d) => d.charset || "")
+  ).size;
 
   // 仅数据库类连接显示对象导航（Redis/Mongo/ES 等无此概念）
   const isDbMode =
@@ -589,7 +593,36 @@ export default function SqlWorkbenchPage() {
 
   return (
     <div className="flex h-full flex-col">
-
+      {/* 对象导航：整行通栏（原来左侧「数据库 / N 个库」标题占掉的那段也归它），
+          左栏收起时也不会跟着消失 */}
+      {isDbMode && (
+        <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line bg-surface-panel px-2 py-1">
+          {navItems.map((it) => {
+            const Icon = it.icon;
+            return (
+              <span
+                key={it.key}
+                title={it.ready ? it.label : `${it.label}（计划中）`}
+                className="inline-flex shrink-0"
+              >
+                <button
+                  type="button"
+                  disabled={!it.ready}
+                  onClick={() => onNav(it.key)}
+                  className={
+                    it.ready
+                      ? "flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-primary-light"
+                      : "flex shrink-0 cursor-not-allowed items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-content-faint/45"
+                  }
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span className="whitespace-nowrap">{it.label}</span>
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
 
       {/* 主体 */}
       <div className="flex min-h-0 flex-1">
@@ -605,36 +638,6 @@ export default function SqlWorkbenchPage() {
         </ResizableAside>
 
         <div className="flex min-w-0 flex-1 flex-col">
-          {/* 第 1 行：对象导航（仅数据库模式，右对齐） */}
-          {isDbMode && (
-            <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line bg-surface-panel px-2 py-1">
-              {navItems.map((it) => {
-                const Icon = it.icon;
-                return (
-                  <span
-                    key={it.key}
-                    title={it.ready ? it.label : `${it.label}（计划中）`}
-                    className="inline-flex shrink-0"
-                  >
-                    <button
-                      type="button"
-                      disabled={!it.ready}
-                      onClick={() => onNav(it.key)}
-                      className={
-                        it.ready
-                          ? "flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-primary-light"
-                          : "flex shrink-0 cursor-not-allowed items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-content-faint/45"
-                      }
-                    >
-                      <Icon className="h-3.5 w-3.5" />
-                      <span className="whitespace-nowrap">{it.label}</span>
-                    </button>
-                  </span>
-                );
-              })}
-            </div>
-          )}
-
           {/* 第 2 行：首页按钮 + 对象 tab（左对齐） */}
           <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-surface-panel px-2 py-1">
             {/* 首页：回到该连接的概览（信息详情） */}
@@ -874,16 +877,8 @@ export default function SqlWorkbenchPage() {
                         dataIndex: "name",
                         render: (v: string) => <span className="font-mono text-content">{v}</span>,
                       },
-                      {
-                        title: "表数",
-                        dataIndex: "tables",
-                        align: "right",
-                        width: 90,
-                        sorter: (a, b) => a.tables - b.tables,
-                        render: (v: number) => (
-                          <span className="font-mono text-xs text-content-faint">{v || "—"}</span>
-                        ),
-                      },
+                      // 「表数」列去掉了：左树的库行右侧就是表数，展开即见，
+                      // 概览只留左树给不了的体积维度（数据/索引/占用）
                       {
                         title: "数据",
                         dataIndex: "dataSize",
@@ -919,20 +914,22 @@ export default function SqlWorkbenchPage() {
                           <span className="font-mono text-xs text-content">{formatSize(v)}</span>
                         ),
                       },
-                      {
-                        title: "字符集",
-                        dataIndex: "charset",
-                        render: (v?: string) => (
-                          <span className="font-mono text-xs text-content-faint">{v || "—"}</span>
-                        ),
-                      },
+                      // 字符集列只在各库不一致时才有信息量；PG 下每行都是 UTF8，
+                      // 与上方「服务端字符集」那行完全重复，索性不渲染
+                      ...(charsetVariants > 1
+                        ? [
+                            {
+                              title: "字符集",
+                              dataIndex: "charset",
+                              render: (v?: string) => (
+                                <span className="font-mono text-xs text-content-faint">{v || "—"}</span>
+                              ),
+                            },
+                          ]
+                        : []),
                     ]}
                   />
                 )}
-
-                <p className="text-center text-xs text-content-faint">
-                  点击上方数据库名可进入表列表，或点击导航「查询」开始编写 SQL
-                </p>
                 </div>
             </div>
           ) : (
