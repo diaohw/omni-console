@@ -5,6 +5,7 @@ import { ListTree, Users, RefreshCw, Send } from "lucide-react";
 import { App, Button, Input, Table } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import ConnBar from "../../components/ui/ConnBar";
+import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import {
   listTopics,
   listGroups,
@@ -105,7 +106,7 @@ export default function KafkaPage() {
       />
 
       <div className="flex min-h-0 flex-1">
-        <aside className="w-72 shrink-0 overflow-auto border-r border-line bg-surface-panel">
+        <ResizableAside defaultWidth={288} persistKey="omni.pane.kafka">
           <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-content-muted">
             <ListTree className="h-3.5 w-3.5" /> 主题（{topics.length}）
           </div>
@@ -151,7 +152,7 @@ export default function KafkaPage() {
               ))}
             </div>
           )}
-        </aside>
+        </ResizableAside>
 
         <div className="flex min-w-0 flex-1 flex-col">
           {/* Tab 栏 */}

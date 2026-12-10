@@ -2,10 +2,12 @@ import { toastError } from "../../lib/toast";
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import Editor from "@monaco-editor/react";
-import { Database, Boxes, Search, Plus, Trash2 } from "lucide-react";
+import { Boxes, Database } from "lucide-react";
 import { App, Button, Modal } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
-import ConnBar from "../../components/ui/ConnBar";
+import { useThemeStore } from "../../stores/themeStore";
+import DomainLayout from "../../components/domain/DomainLayout";
+import JsonDocWorkbench from "../../components/domain/JsonDocWorkbench";
 import {
   listMongoDatabases,
   listMongoCollections,
@@ -13,7 +15,8 @@ import {
   insertDocument,
   deleteDocument,
 } from "../../api/mongo";
-import { useThemeStore } from "../../stores/themeStore";
+
+const PAGE_SIZES = [20, 50, 100, 200];
 
 export default function MongoPage() {
   const { message } = App.useApp();
@@ -27,6 +30,9 @@ export default function MongoPage() {
   const [filter, setFilter] = useState("{}");
   const [docs, setDocs] = useState<Record<string, unknown>[]>([]);
   const [loading, setLoading] = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [limit, setLimit] = useState(50);
+  const [skip, setSkip] = useState(0);
   const [insertVisible, setInsertVisible] = useState(false);
   const [insertDoc, setInsertDoc] = useState("{}");
 
@@ -42,46 +48,63 @@ export default function MongoPage() {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
   }
 
+  const ready = Boolean(selectedDb && selectedColl);
+  const label = selectedDb
+    ? `${selectedDb} / ${selectedColl || "选择集合"}`
+    : "选择数据库与集合";
+
+  const runFind = (nextSkip = 0, nextLimit = limit) => {
+    if (!selectedDb || !selectedColl) return;
+    setLoading(true);
+    findDocuments(connId, selectedDb, selectedColl, filter, nextLimit, nextSkip)
+      .then((d) => {
+        setDocs(d);
+        setSkip(nextSkip);
+        setSearched(true);
+      })
+      .catch((e) => toastError("查询失败", e))
+      .finally(() => setLoading(false));
+  };
+
   const selectDb = (db: string) => {
     setSelectedDb(db);
     setSelectedColl("");
     setDocs([]);
+    setSearched(false);
+    setSkip(0);
     listMongoCollections(connId, db)
       .then(setCollections)
       .catch((e) => toastError("加载集合失败", e));
   };
 
-  const search = () => {
-    if (!selectedDb || !selectedColl) return;
-    setLoading(true);
-    findDocuments(connId, selectedDb, selectedColl, filter, 100)
-      .then(setDocs)
-      .catch((e) => toastError("查询失败", e))
-      .finally(() => setLoading(false));
+  const selectColl = (coll: string) => {
+    setSelectedColl(coll);
+    setDocs([]);
+    setSearched(false);
+    setSkip(0);
   };
 
   const doInsert = () => {
-    if (!selectedDb || !selectedColl) return;
+    if (!ready) return;
     insertDocument(connId, selectedDb, selectedColl, insertDoc)
       .then(() => {
         message.success("已插入");
         setInsertVisible(false);
         setInsertDoc("{}");
-        search();
+        runFind(skip);
       })
       .catch((e) => {
         toastError("插入失败", e);
       });
   };
 
-  const removeDoc = (doc: Record<string, unknown>) => {
-    const id = doc._id;
+  const removeDoc = (doc: unknown) => {
+    const id = (doc as { _id?: unknown })._id;
     if (id === undefined) return;
-    const filterJson = JSON.stringify({ _id: id });
-    deleteDocument(connId, selectedDb, selectedColl, filterJson)
+    return deleteDocument(connId, selectedDb, selectedColl, JSON.stringify({ _id: id }))
       .then(() => {
         message.success("已删除");
-        search();
+        runFind(skip);
       })
       .catch((e) => {
         toastError("删除失败", e);
@@ -89,12 +112,14 @@ export default function MongoPage() {
   };
 
   return (
-    <div className="flex h-full flex-col">
-      <ConnBar conn={conn} />
-
-      <div className="flex min-h-0 flex-1">
-        {/* 左侧：库 → 集合 */}
-        <aside className="w-64 shrink-0 overflow-auto border-r border-line bg-surface-panel">
+    <DomainLayout
+      conn={conn}
+      asideKey="omni.pane.mongo"
+      aside={
+        <>
+          {databases.length === 0 && (
+            <div className="px-3 py-2 text-xs text-content-faint">加载中…</div>
+          )}
           {databases.map((db) => {
             const open = selectedDb === db;
             return (
@@ -106,7 +131,7 @@ export default function MongoPage() {
                     open ? "bg-primary/15 text-primary" : "text-content hover:bg-surface-raised"
                   }`}
                 >
-                  <Database className="h-4 w-4 text-primary-light" />
+                  <Database className="h-4 w-4 shrink-0 text-primary-light" />
                   <span className="truncate">{db}</span>
                 </button>
                 {open && (
@@ -115,12 +140,14 @@ export default function MongoPage() {
                       <button
                         key={coll}
                         type="button"
-                        onClick={() => setSelectedColl(coll)}
+                        onClick={() => selectColl(coll)}
                         className={`flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-sm transition-colors ${
-                          selectedColl === coll ? "bg-primary/15 text-primary" : "text-content-secondary hover:bg-surface-raised"
+                          selectedColl === coll
+                            ? "bg-primary/15 text-primary"
+                            : "text-content-secondary hover:bg-surface-raised"
                         }`}
                       >
-                        <Boxes className="h-3.5 w-3.5 text-primary-light" />
+                        <Boxes className="h-3.5 w-3.5 shrink-0 text-primary-light" />
                         <span className="truncate">{coll}</span>
                       </button>
                     ))}
@@ -129,66 +156,57 @@ export default function MongoPage() {
               </div>
             );
           })}
-        </aside>
-
-        {/* 右侧：查询 + 结果 */}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex items-center gap-2 border-b border-line px-4 py-2">
-            <span className="text-sm text-content-muted">
-              {selectedDb ? `${selectedDb} / ${selectedColl || "选择集合"}` : "选择数据库与集合"}
-            </span>
-            <Button
-              className="ml-auto"
-              icon={<Plus className="h-4 w-4" />}
-              onClick={() => setInsertVisible(true)}
-            >
-              插入文档
-            </Button>
-            <Button
-              type="primary"
-              icon={<Search className="h-4 w-4" />}
-              loading={loading}
-              onClick={search}
-            >
-              查询
-            </Button>
-          </div>
-
-          <div className="h-[200px] shrink-0 border-b border-line">
-            <Editor
-              height="100%"
-              language="json"
-              theme={editorDark ? "vs-dark" : "vs"}
-              value={filter}
-              onChange={(v) => setFilter(v ?? "{}")}
-              options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false }}
-            />
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-auto p-3">
-            {docs.map((d, i) => (
-              <div key={i} className="group relative mb-2">
-                <pre className="whitespace-pre-wrap break-all rounded-lg border border-line-subtle bg-surface-panel p-3 font-mono text-xs text-content">
-                  {JSON.stringify(d, null, 2)}
-                </pre>
-                <button
-                  type="button"
-                  onClick={() => removeDoc(d)}
-                  className="absolute right-2 top-2 hidden h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint hover:bg-danger/10 hover:text-danger group-hover:flex"
-                  aria-label="删除文档"
+        </>
+      }
+    >
+      <JsonDocWorkbench
+        nodeLabel={label}
+        ready={ready}
+        notReadyHint="先在左侧选择数据库与集合"
+        editorValue={filter}
+        onEditorChange={setFilter}
+        onRun={() => runFind(0)}
+        running={loading}
+        insertLabel="插入文档"
+        onInsert={() => setInsertVisible(true)}
+        docs={docs}
+        searched={searched}
+        emptyHint="填写 filter 后点击查询（默认 {} 查询全部）"
+        onDelete={removeDoc}
+        limit={limit}
+        onLimitChange={(n) => {
+          setLimit(n);
+          runFind(0, n);
+        }}
+        limitOptions={PAGE_SIZES}
+        editorHeight={200}
+        footer={
+          ready && (
+            <>
+              <span>
+                第 {Math.floor(skip / limit) + 1} 页 · 每页 {limit} 条
+                {docs.length === limit ? "（可能还有更多）" : ""}
+              </span>
+              <div className="ml-auto flex gap-1">
+                <Button
+                  size="small"
+                  disabled={skip === 0 || loading}
+                  onClick={() => runFind(Math.max(0, skip - limit))}
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                  上一页
+                </Button>
+                <Button
+                  size="small"
+                  disabled={docs.length < limit || loading}
+                  onClick={() => runFind(skip + limit)}
+                >
+                  下一页
+                </Button>
               </div>
-            ))}
-            {docs.length === 0 && (
-              <div className="flex h-full items-center justify-center text-sm text-content-faint">
-                输入 filter 条件后点击查询（默认 {} 查询全部）
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+            </>
+          )
+        }
+      />
 
       <Modal
         open={insertVisible}
@@ -197,7 +215,9 @@ export default function MongoPage() {
         footer={
           <div className="flex justify-end gap-2">
             <Button onClick={() => setInsertVisible(false)}>取消</Button>
-            <Button type="primary" onClick={doInsert}>插入</Button>
+            <Button type="primary" onClick={doInsert}>
+              插入
+            </Button>
           </div>
         }
         width={720}
@@ -211,6 +231,6 @@ export default function MongoPage() {
           options={{ minimap: { enabled: false }, fontSize: 13 }}
         />
       </Modal>
-    </div>
+    </DomainLayout>
   );
 }

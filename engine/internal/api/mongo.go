@@ -66,6 +66,7 @@ type mongoFindReq struct {
 	Collection string `json:"collection"`
 	Filter     string `json:"filter"`
 	Limit      int    `json:"limit"`
+	Skip       int    `json:"skip"`
 }
 
 func (h *MongoHandler) find(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +83,7 @@ func (h *MongoHandler) find(w http.ResponseWriter, r *http.Request) {
 	if req.Limit <= 0 {
 		req.Limit = 100
 	}
-	docs, err := h.mgr.Find(r.Context(), cfg, req.Database, req.Collection, req.Filter, req.Limit)
+	docs, err := h.mgr.Find(r.Context(), cfg, req.Database, req.Collection, req.Filter, req.Limit, req.Skip)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

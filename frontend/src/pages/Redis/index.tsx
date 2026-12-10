@@ -15,6 +15,7 @@ import {
 import { App, Button, Input, Modal, Select, Tag } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import ConnBar from "../../components/ui/ConnBar";
+import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import {
   listDatabases,
   listKeys,
@@ -366,7 +367,7 @@ export default function RedisPage() {
       {/* 主体 */}
       <div className="flex min-h-0 flex-1">
         {/* 键空间树：库 → 键 */}
-        <aside className="w-72 shrink-0 overflow-auto border-r border-line bg-surface-panel py-1">
+        <ResizableAside defaultWidth={288} persistKey="omni.pane.redis" className="py-1">
           <div className="px-3 py-1.5 text-2xs uppercase tracking-wider text-content-faint">
             键空间
           </div>
@@ -434,7 +435,7 @@ export default function RedisPage() {
               </div>
             );
           })}
-        </aside>
+        </ResizableAside>
 
         {/* 值视图 */}
         <div className="flex min-w-0 flex-1 flex-col">

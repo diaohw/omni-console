@@ -29,8 +29,8 @@ export default function AppLayout() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-surface-panel px-4">
-          <nav className="flex min-w-0 items-center gap-1 text-[12px]">
-            <span className="text-content-faint">控制台</span>
+          <nav className="flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-[12px]">
+            <span className="hidden min-[720px]:inline text-content-faint">控制台</span>
             {domain && (
               <>
                 <ChevronRight className="h-3 w-3 shrink-0 text-content-faint/70" />
@@ -44,14 +44,14 @@ export default function AppLayout() {
                 <ChevronRight className="h-3 w-3 shrink-0 text-content-faint/70" />
                 {meta && <BrandIcon type={conn ? connIconType(conn) : undefined} size={14} />}
                 <span className="truncate font-medium text-content">{conn.name}</span>
-                <span className="ml-1 truncate font-mono text-[11px] text-content-faint">
+                <span className="ml-1 hidden truncate font-mono text-[11px] text-content-faint min-[900px]:inline">
                   {connAddr(conn)}
                 </span>
               </>
             )}
           </nav>
 
-          <div className="ml-auto flex w-[280px] shrink-0 items-center">
+          <div className="ml-auto flex w-[280px] min-w-[120px] max-w-[38%] shrink items-center">
             <GlobalSearch />
           </div>
         </header>

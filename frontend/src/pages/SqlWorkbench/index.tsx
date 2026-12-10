@@ -41,6 +41,7 @@ import type { DatabaseStat, ServerInfo, StreamChunk } from "../../api/database";
 import type { ResultSet, ExecResult, TableMeta } from "../../api/database";
 import type { ConnConfig } from "../../types";
 import SchemaTree from "./SchemaTree";
+import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import ResultGrid from "./ResultGrid";
 import TableDataGrid from "./TableDataGrid";
 import TableDesigner from "./TableDesigner";
@@ -559,20 +560,20 @@ export default function SqlWorkbenchPage() {
     conn?.category === "database" || ["mysql", "postgresql", "dm"].includes(conn?.type ?? "");
 
   // 对象导航（参考 Navicat 的图标工具栏）
-  // 注意：导入/导出必须绑定具体表，只在数据页的「⋯」菜单里提供，
-  // 这里不再放全局入口（点了也只能提示"请先浏览某张表"，属于假入口）。
+  // 导入/导出必须绑定具体表，只在数据页的「⋯」菜单里提供。
+  // ready=false 的项还没实现：直接标灰禁用，不再让用户点了只弹「即将支持」。
   const navItems = [
-    { key: "newTable", label: "新建表", icon: Table },
-    { key: "view", label: "视图", icon: Eye },
-    { key: "function", label: "函数", icon: FunctionSquare },
-    { key: "user", label: "用户", icon: Users },
-    { key: "query", label: "查询", icon: FileSearch },
-    { key: "backup", label: "备份", icon: Archive },
-    { key: "auto", label: "自动运行", icon: Clock },
-    { key: "model", label: "模型", icon: Network },
+    { key: "newTable", label: "新建表", icon: Table, ready: true },
+    { key: "view", label: "视图", icon: Eye, ready: false },
+    { key: "function", label: "函数", icon: FunctionSquare, ready: false },
+    { key: "user", label: "用户", icon: Users, ready: false },
+    { key: "query", label: "查询", icon: FileSearch, ready: true },
+    { key: "backup", label: "备份", icon: Archive, ready: false },
+    { key: "auto", label: "自动运行", icon: Clock, ready: false },
+    { key: "model", label: "模型", icon: Network, ready: false },
   ] as const;
 
-  const onNav = (key: string, label: string) => {
+  const onNav = (key: string) => {
     switch (key) {
       case "newTable":
         openDesigner(null);
@@ -581,12 +582,8 @@ export default function SqlWorkbenchPage() {
         newQueryTab();
         setTimeout(() => editorRef.current?.focus(), 50);
         return;
-      case "import":
-      case "export":
-        message.info(`请先浏览某张表，再在其数据区右键使用「${label}」`);
-        return;
       default:
-        message.info(`「${label}」即将支持`);
+        return;
     }
   };
 
@@ -596,7 +593,7 @@ export default function SqlWorkbenchPage() {
 
       {/* 主体 */}
       <div className="flex min-h-0 flex-1">
-        <aside className="w-64 shrink-0 border-r border-line bg-surface-panel">
+        <ResizableAside defaultWidth={256} persistKey="omni.pane.sql">
           <SchemaTree
             connId={connId}
             database={conn.database}
@@ -605,7 +602,7 @@ export default function SqlWorkbenchPage() {
             onSelectDatabase={handleSelectDb}
             onDesignTable={(schema, table) => openDesigner(table, schema)}
           />
-        </aside>
+        </ResizableAside>
 
         <div className="flex min-w-0 flex-1 flex-col">
           {/* 第 1 行：对象导航（仅数据库模式，右对齐） */}
@@ -614,16 +611,25 @@ export default function SqlWorkbenchPage() {
               {navItems.map((it) => {
                 const Icon = it.icon;
                 return (
-                  <button
+                  <span
                     key={it.key}
-                    type="button"
-                    onClick={() => onNav(it.key, it.label)}
-                    className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-primary-light"
-                    title={it.label}
+                    title={it.ready ? it.label : `${it.label}（计划中）`}
+                    className="inline-flex shrink-0"
                   >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span className="whitespace-nowrap">{it.label}</span>
-                  </button>
+                    <button
+                      type="button"
+                      disabled={!it.ready}
+                      onClick={() => onNav(it.key)}
+                      className={
+                        it.ready
+                          ? "flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-primary-light"
+                          : "flex shrink-0 cursor-not-allowed items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-content-faint/45"
+                      }
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span className="whitespace-nowrap">{it.label}</span>
+                    </button>
+                  </span>
                 );
               })}
             </div>

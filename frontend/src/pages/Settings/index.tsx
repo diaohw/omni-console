@@ -7,6 +7,7 @@ import {
   saveEngineSettings,
 } from "../../api/settings";
 import type { EngineSettings } from "../../api/settings";
+import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import { useThemeStore } from "../../stores/themeStore";
 import type { ThemeMode } from "../../stores/themeStore";
 import {
@@ -101,7 +102,7 @@ export default function SettingsPage() {
   return (
     <div className="flex h-full">
       {/* 左侧分组 */}
-      <aside className="w-52 shrink-0 border-r border-line bg-surface-panel p-2">
+      <ResizableAside defaultWidth={208} persistKey="omni.pane.settings" className="p-2">
         <p className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-content-faint">
           设置
         </p>
@@ -123,7 +124,7 @@ export default function SettingsPage() {
             </button>
           );
         })}
-      </aside>
+      </ResizableAside>
 
       {/* 右侧内容 */}
       <div className="min-h-0 flex-1 overflow-auto p-6">

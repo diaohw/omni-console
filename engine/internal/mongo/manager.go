@@ -94,7 +94,8 @@ func (m *Manager) Collections(ctx context.Context, cfg *conn.ConnConfig, db stri
 }
 
 // Find 按 filter 查询文档，返回归一化后的 map 列表。
-func (m *Manager) Find(ctx context.Context, cfg *conn.ConnConfig, db, coll, filterJSON string, limit int) ([]map[string]any, error) {
+// skip 为可选参数（不传按 0 处理），用于分页。
+func (m *Manager) Find(ctx context.Context, cfg *conn.ConnConfig, db, coll, filterJSON string, limit int, skip ...int) ([]map[string]any, error) {
 	client, err := m.getClient(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -108,6 +109,9 @@ func (m *Manager) Find(ctx context.Context, cfg *conn.ConnConfig, db, coll, filt
 	opts := options.Find()
 	if limit > 0 {
 		opts.SetLimit(int64(limit))
+	}
+	if len(skip) > 0 && skip[0] > 0 {
+		opts.SetSkip(int64(skip[0]))
 	}
 	cursor, err := client.Database(db).Collection(coll).Find(ctx, filter, opts)
 	if err != nil {

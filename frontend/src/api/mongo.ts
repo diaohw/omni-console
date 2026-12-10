@@ -17,13 +17,15 @@ export async function findDocuments(
   database: string,
   collection: string,
   filter: string,
-  limit = 100
+  limit = 100,
+  skip = 0
 ): Promise<Record<string, unknown>[]> {
   const { data } = await http.post<Record<string, unknown>[]>(`/mongo/${id}/find`, {
     database,
     collection,
     filter,
     limit,
+    skip,
   });
   return data;
 }

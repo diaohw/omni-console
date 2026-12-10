@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { Tooltip } from "antd";
 import {
@@ -38,15 +38,36 @@ export default function Sidebar() {
   const navigate = useNavigate();
   const { pathname } = useLocation();
 
-  const [collapsed, setCollapsed] = useState(
+  const [userCollapsed, setUserCollapsed] = useState(
     () => localStorage.getItem(COLLAPSE_KEY) === "1"
   );
+  // 窄窗（内嵌浏览器、分屏）自动收成图标栏，避免和页内左栏一起把主区压没
+  const [narrow, setNarrow] = useState(false);
+  // 窄窗下用户临时展开/收起：override 优先级高于自动判定，跨断点时清空
+  const [narrowOverride, setNarrowOverride] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 1024px)");
+    const sync = () => setNarrow(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  useEffect(() => {
+    setNarrowOverride(null);
+  }, [narrow]);
+
+  const isCollapsed = narrowOverride ?? (userCollapsed || narrow);
 
   const toggleCollapse = () => {
-    setCollapsed((v) => {
-      localStorage.setItem(COLLAPSE_KEY, v ? "0" : "1");
-      return !v;
-    });
+    if (narrow) {
+      setNarrowOverride(!isCollapsed);
+      return;
+    }
+    const next = !isCollapsed;
+    setUserCollapsed(next);
+    localStorage.setItem(COLLAPSE_KEY, next ? "1" : "0");
   };
 
   const groups = useMemo(() => {
@@ -74,7 +95,7 @@ export default function Sidebar() {
         aria-current={active ? "page" : undefined}
         className={cn(
           "group relative flex w-full cursor-pointer items-center rounded-md text-[13px] transition-colors duration-150",
-          collapsed ? "h-9 justify-center" : "h-8 pl-2.5 pr-2",
+          isCollapsed ? "h-9 justify-center" : "h-8 pl-2.5 pr-2",
           active
             ? "bg-surface-raised font-medium text-content shadow-panel ring-1 ring-line"
             : "text-content-secondary hover:bg-surface-raised hover:text-content"
@@ -88,7 +109,7 @@ export default function Sidebar() {
           />
         )}
         <BrandIcon type={connIconType(c)} size={16} />
-        {!collapsed && (
+        {!isCollapsed && (
           <>
             <span className="ml-2 min-w-0 flex-1 truncate text-left">{c.name}</span>
             <span
@@ -105,7 +126,7 @@ export default function Sidebar() {
         )}
       </button>
     );
-    return collapsed ? (
+    return isCollapsed ? (
       <Tooltip key={c.id} title={c.name} placement="right">
         {node}
       </Tooltip>
@@ -126,17 +147,17 @@ export default function Sidebar() {
         to={to}
         className={cn(
           "flex items-center gap-2 rounded-md text-[13px] transition-colors duration-150",
-          collapsed ? "h-9 justify-center" : "h-8 px-2",
+          isCollapsed ? "h-9 justify-center" : "h-8 px-2",
           active
             ? "bg-primary-subtle font-medium text-primary"
             : "text-content-secondary hover:bg-surface-raised hover:text-content"
         )}
       >
         <Icon className="h-4 w-4 shrink-0" />
-        {!collapsed && <span>{label}</span>}
+        {!isCollapsed && <span>{label}</span>}
       </NavLink>
     );
-    return collapsed ? (
+    return isCollapsed ? (
       <Tooltip key={to} title={label} placement="right">
         {node}
       </Tooltip>
@@ -149,20 +170,20 @@ export default function Sidebar() {
     <aside
       className={cn(
         "flex shrink-0 flex-col border-r border-line bg-surface-panel transition-[width] duration-200",
-        collapsed ? "w-14" : "w-[228px]"
+        isCollapsed ? "w-14" : "w-[228px]"
       )}
     >
       {/* 品牌 */}
       <div
         className={cn(
           "flex h-12 shrink-0 items-center border-b border-line",
-          collapsed ? "justify-center px-2" : "gap-2.5 px-3"
+          isCollapsed ? "justify-center px-2" : "gap-2.5 px-3"
         )}
       >
         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md brand-gradient shadow-glow">
           <Boxes className="h-3.5 w-3.5 text-white" />
         </span>
-        {!collapsed && (
+        {!isCollapsed && (
           <div className="min-w-0 flex-1 leading-tight">
             <div className="truncate text-[13px] font-semibold tracking-tight text-content">
               Omni Console
@@ -175,17 +196,17 @@ export default function Sidebar() {
         <button
           type="button"
           onClick={toggleCollapse}
-          aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
+          aria-label={isCollapsed ? "展开侧栏" : "收起侧栏"}
           className={cn(
             "flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint transition-colors hover:bg-surface-raised hover:text-content",
-            collapsed && "hidden"
+            isCollapsed && "hidden"
           )}
         >
           <ChevronsLeft className="h-3.5 w-3.5" />
         </button>
       </div>
 
-      {collapsed && (
+      {isCollapsed && (
         <button
           type="button"
           onClick={toggleCollapse}
@@ -198,7 +219,7 @@ export default function Sidebar() {
 
       {/* 连接列表 */}
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-2 py-2">
-        {!collapsed && (
+        {!isCollapsed && (
           <div className="flex items-center justify-between px-1 pb-1.5">
             <span className="text-[10px] font-medium uppercase tracking-[0.1em] text-content-faint">
               连接
@@ -215,7 +236,7 @@ export default function Sidebar() {
         )}
 
         {groups.length === 0 && (
-          <div className={cn("px-1 py-3", collapsed && "hidden")}>
+          <div className={cn("px-1 py-3", isCollapsed && "hidden")}>
             <p className="text-[11px] leading-4 text-content-faint">
               还没有连接，先去「连接管理」新建一个。
             </p>
@@ -224,7 +245,7 @@ export default function Sidebar() {
 
         {groups.map((g) => (
           <div key={g.key} className="mb-1.5">
-            {!collapsed && (
+            {!isCollapsed && (
               <div className="px-1.5 pb-1 pt-1 text-[10px] font-medium uppercase tracking-[0.1em] text-content-faint">
                 {g.label}
               </div>
@@ -235,16 +256,16 @@ export default function Sidebar() {
       </div>
 
       {/* 底部工具 */}
-      <div className={cn("shrink-0 border-t border-line p-2", collapsed ? "space-y-1" : "space-y-0.5")}>
+      <div className={cn("shrink-0 border-t border-line p-2", isCollapsed ? "space-y-1" : "space-y-0.5")}>
         {utilItem("/connections", "连接管理", Database, "/connections")}
         {utilItem("/settings", "设置", Settings, "/settings")}
         <div
           className={cn(
             "mt-1 flex items-center gap-1",
-            collapsed ? "flex-col" : "justify-between px-1"
+            isCollapsed ? "flex-col" : "justify-between px-1"
           )}
         >
-          {!collapsed && (
+          {!isCollapsed && (
             <span className="text-[10px] uppercase tracking-[0.1em] text-content-faint">
               v{__APP_VERSION__}
             </span>

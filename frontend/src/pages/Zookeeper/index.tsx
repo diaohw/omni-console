@@ -5,6 +5,7 @@ import { FolderTree, FileText, ChevronRight, ChevronDown, Plus, Trash2, Save } f
 import { App, Button, Input, Modal, Tag } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import ConnBar from "../../components/ui/ConnBar";
+import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import { listChildren, getNode, createNode, setNodeData, deleteNode } from "../../api/zk";
 import type { ZkNode } from "../../api/zk";
 
@@ -79,9 +80,9 @@ export default function ZookeeperPage() {
       <ConnBar conn={conn} />
 
       <div className="flex min-h-0 flex-1">
-        <aside className="w-72 shrink-0 overflow-auto border-r border-line bg-surface-panel py-2">
+        <ResizableAside defaultWidth={288} persistKey="omni.pane.zk" className="py-2">
           <ZkTreeNode connId={connId} path="/" name="/" depth={0} onSelect={select} />
-        </aside>
+        </ResizableAside>
 
         <div className="min-w-0 flex-1 overflow-auto p-4">
           {node ? (

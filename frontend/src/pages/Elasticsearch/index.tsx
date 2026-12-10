@@ -2,11 +2,12 @@ import { toastError } from "../../lib/toast";
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import Editor from "@monaco-editor/react";
-import { Search, Database, Plus, Trash2 } from "lucide-react";
+import { Database } from "lucide-react";
 import { App, Button, Modal, Tag } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import { useThemeStore } from "../../stores/themeStore";
-import ConnBar from "../../components/ui/ConnBar";
+import DomainLayout from "../../components/domain/DomainLayout";
+import JsonDocWorkbench from "../../components/domain/JsonDocWorkbench";
 import { esHealth, esIndices, esSearch, esIndexDoc, esDeleteDoc } from "../../api/es";
 
 const DEFAULT_DSL = `{\n  "query": {\n    "match_all": {}\n  },\n  "size": 20\n}`;
@@ -22,6 +23,7 @@ export default function ElasticsearchPage() {
   const [dsl, setDsl] = useState(DEFAULT_DSL);
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(false);
+  const [searched, setSearched] = useState(false);
   const [insertVisible, setInsertVisible] = useState(false);
   const [insertDoc, setInsertDoc] = useState("{}");
 
@@ -43,7 +45,10 @@ export default function ElasticsearchPage() {
     if (!selected) return;
     setLoading(true);
     esSearch(connId, selected, dsl)
-      .then(setResult)
+      .then((r) => {
+        setResult(r);
+        setSearched(true);
+      })
       .catch((e) => toastError("查询失败", e))
       .finally(() => setLoading(false));
   };
@@ -62,10 +67,10 @@ export default function ElasticsearchPage() {
       });
   };
 
-  const removeDoc = (hit: Record<string, unknown>) => {
-    const id = (hit as { _id?: string })._id;
+  const removeDoc = (doc: unknown) => {
+    const id = (doc as { _id?: string })._id;
     if (!id) return;
-    esDeleteDoc(connId, selected, id)
+    return esDeleteDoc(connId, selected, id)
       .then(() => {
         message.success("已删除");
         runSearch();
@@ -75,94 +80,74 @@ export default function ElasticsearchPage() {
       });
   };
 
-  const hits = (result?.hits as { hits?: unknown[] })?.hits ?? [];
+  const hits = (result?.hits as { hits?: unknown[]; total?: unknown })?.hits ?? [];
+  const total = (result?.hits as { total?: { value?: number } | number })?.total;
+  const totalValue = typeof total === "number" ? total : total?.value;
 
   return (
-    <div className="flex h-full flex-col">
-      <ConnBar
-        conn={conn}
-        extra={
-          health && (
-            <Tag color={health.status === "green" ? "green" : "orange"}>
-              {String(health.status ?? "")}
-            </Tag>
-          )
-        }
-      />
-
-      <div className="flex min-h-0 flex-1">
-        <aside className="w-64 shrink-0 overflow-auto border-r border-line bg-surface-panel">
+    <DomainLayout
+      conn={conn}
+      asideKey="omni.pane.es"
+      extra={
+        health && (
+          <Tag color={health.status === "green" ? "green" : "orange"}>
+            {String(health.status ?? "")}
+          </Tag>
+        )
+      }
+      aside={
+        <>
           <div className="px-3 py-2 text-xs text-content-muted">索引（{indices.length}）</div>
+          {indices.length === 0 && (
+            <div className="px-3 py-2 text-xs text-content-faint">加载中…</div>
+          )}
           {indices.map((idx) => (
             <button
               key={idx}
               type="button"
-              onClick={() => setSelected(idx)}
+              onClick={() => {
+                setSelected(idx);
+                setResult(null);
+                setSearched(false);
+              }}
               className={`flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left font-mono text-sm transition-colors ${
-                selected === idx ? "bg-primary/15 text-primary" : "text-content hover:bg-surface-raised"
+                selected === idx
+                  ? "bg-primary/15 text-primary"
+                  : "text-content hover:bg-surface-raised"
               }`}
             >
               <Database className="h-3.5 w-3.5 shrink-0 text-primary-light" />
               <span className="truncate">{idx}</span>
             </button>
           ))}
-        </aside>
-
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex items-center gap-2 border-b border-line px-4 py-2">
-            <span className="text-sm text-content-muted">{selected || "选择索引"}</span>
-            <Button
-              className="ml-auto"
-              icon={<Plus className="h-4 w-4" />}
-              onClick={() => setInsertVisible(true)}
-            >
-              索引文档
-            </Button>
-            <Button
-              type="primary"
-              icon={<Search className="h-4 w-4" />}
-              loading={loading}
-              onClick={runSearch}
-            >
-              查询
-            </Button>
-          </div>
-
-          <div className="h-[220px] shrink-0 border-b border-line">
-            <Editor
-              height="100%"
-              language="json"
-              theme={editorDark ? "vs-dark" : "vs"}
-              value={dsl}
-              onChange={(v) => setDsl(v ?? DEFAULT_DSL)}
-              options={{ minimap: { enabled: false }, fontSize: 13, scrollBeyondLastLine: false }}
-            />
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-auto p-3">
-            {hits.map((h, i) => (
-              <div key={i} className="group relative mb-2">
-                <pre className="whitespace-pre-wrap break-all rounded-lg border border-line-subtle bg-surface-panel p-3 font-mono text-xs text-content">
-                  {JSON.stringify(h, null, 2)}
-                </pre>
-                <button
-                  type="button"
-                  onClick={() => removeDoc(h as Record<string, unknown>)}
-                  className="absolute right-2 top-2 hidden h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint hover:bg-danger/10 hover:text-danger group-hover:flex"
-                  aria-label="删除文档"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-            {hits.length === 0 && (
-              <div className="flex h-full items-center justify-center text-sm text-content-faint">
-                输入 DSL 后点击查询
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+        </>
+      }
+    >
+      <JsonDocWorkbench
+        nodeLabel={selected || "选择索引"}
+        ready={Boolean(selected)}
+        notReadyHint="先在左侧选择索引"
+        editorValue={dsl}
+        onEditorChange={setDsl}
+        onRun={runSearch}
+        running={loading}
+        insertLabel="索引文档"
+        onInsert={() => setInsertVisible(true)}
+        docs={hits}
+        searched={searched}
+        emptyHint="写好 DSL 后点击查询"
+        onDelete={removeDoc}
+        editorHeight={220}
+        footer={
+          searched &&
+          result && (
+            <span>
+              命中 {totalValue ?? hits.length} 条，本次返回 {hits.length} 条（条数由 DSL 的 size
+              决定）
+            </span>
+          )
+        }
+      />
 
       <Modal
         open={insertVisible}
@@ -171,7 +156,9 @@ export default function ElasticsearchPage() {
         footer={
           <div className="flex justify-end gap-2">
             <Button onClick={() => setInsertVisible(false)}>取消</Button>
-            <Button type="primary" onClick={doInsert}>索引</Button>
+            <Button type="primary" onClick={doInsert}>
+              索引
+            </Button>
           </div>
         }
         width={720}
@@ -185,6 +172,6 @@ export default function ElasticsearchPage() {
           options={{ minimap: { enabled: false }, fontSize: 13 }}
         />
       </Modal>
-    </div>
+    </DomainLayout>
   );
 }

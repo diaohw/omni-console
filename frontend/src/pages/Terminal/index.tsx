@@ -32,6 +32,7 @@ import {
 } from "../../api/ssh";
 import type { FileInfo } from "../../api/ssh";
 import ConnBar from "../../components/ui/ConnBar";
+import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 
 export default function TerminalPage() {
   const { message } = App.useApp();
@@ -295,8 +296,15 @@ function FileManager({ connId }: { connId: string }) {
 
   return (
     <div className="flex h-full gap-2">
-      {/* 文件列表 */}
-      <div className="flex w-80 shrink-0 flex-col rounded-lg border border-line bg-surface-panel">
+      {/* 文件列表：宽度可拖、可收起 */}
+      <ResizableAside
+        flush
+        defaultWidth={320}
+        minWidth={200}
+        maxWidth={560}
+        persistKey="omni.pane.sftp"
+        className="flex flex-col rounded-lg border border-line bg-surface-panel"
+      >
         <div className="flex items-center gap-2 border-b border-line px-3 py-2">
           <Button size="small" type="text" onClick={goUp} icon={<ArrowUp className="h-4 w-4" />} />
           <span className="truncate font-mono text-sm text-content">{path}</span>
@@ -377,7 +385,7 @@ function FileManager({ connId }: { connId: string }) {
             </div>
           ))}
         </div>
-      </div>
+      </ResizableAside>
 
       {/* 编辑区 */}
       <div className="flex min-w-0 flex-1 flex-col rounded-lg border border-line bg-surface-panel">

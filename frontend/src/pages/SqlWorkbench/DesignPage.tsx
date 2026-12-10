@@ -3,6 +3,7 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Table2, X } from "lucide-react";
 import TableDesigner from "./TableDesigner";
 import SchemaTree from "./SchemaTree";
+import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 
 /** 表设计器独立页面（替代原弹窗）。 */
 export default function DesignPage() {
@@ -45,7 +46,7 @@ export default function DesignPage() {
   return (
     <div className="flex h-full">
       {/* 左侧对象树：与工作台一致，便于切表/切库 */}
-      <aside className="w-60 shrink-0 border-r border-line bg-surface-panel">
+      <ResizableAside defaultWidth={240} persistKey="omni.pane.design">
         <SchemaTree
           connId={connId}
           database={database}
@@ -54,7 +55,7 @@ export default function DesignPage() {
           onSelectDatabase={gotoDb}
           onDesignTable={gotoTable}
         />
-      </aside>
+      </ResizableAside>
 
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex shrink-0 items-center gap-2 border-b border-line bg-surface-panel px-3 py-1.5">
