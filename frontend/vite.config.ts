@@ -152,6 +152,15 @@ export default defineConfig({
       plugins: [codingameExtensionResources()],
     },
   },
+  build: {
+    // 说明：这里不手写 manualChunks 拆编辑器内核。
+    // 试过把 @codingame/@monaco-editor/monaco-languageclient 单独成 chunk，
+    // 结果 monaco-vendor 12.8MB + index 0.7MB，总量比不拆还大（跨 chunk 的共享模块被复制），
+    // 而 monaco 又是首屏必需的，拆了也省不下首屏。真正有效的瘦身是 App.tsx 里的路由级 lazy。
+    rollupOptions: {
+      output: {},
+    },
+  },
   server: {
     host: "0.0.0.0",
     port: 5173,
