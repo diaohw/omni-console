@@ -28,6 +28,8 @@ engine/engine-run.err
 # 同理：后台起 vite 时把输出重定向到的文件
 vite.out
 vite.err
+# 一键启动脚本的运行日志与 PID
+logs/
 
 # TypeScript 增量构建缓存（tsc -b 产物，随本机环境变化，不入库）
 *.tsbuildinfo
