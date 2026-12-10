@@ -1,5 +1,5 @@
-import { toastError } from "../../lib/toast";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { errText, toastError } from "../../lib/toast";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import Editor from "@monaco-editor/react";
 import type { OnMount } from "@monaco-editor/react";
@@ -429,6 +429,8 @@ export default function SqlWorkbenchPage() {
   const [showEditor, setShowEditor] = useState(false);
   // 服务端信息（版本 + 各库容量）
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
+  // 统计拉取失败的原因（非空时概览降级成一行提示）
+  const [statsError, setStatsError] = useState<string | null>(null);
 
   // SQL 语言服务（LSP over WebSocket）：跟随连接与当前库重建。
   // 协议细节由 monaco-languageclient 处理，这里只负责生命周期。
@@ -501,12 +503,30 @@ export default function SqlWorkbenchPage() {
       .catch(() => setSchemaOptions([]));
   }, [connId, currentDb]);
 
-  useEffect(() => {
-    if (!connId) return;
+  // 服务端统计属于「锦上添花」的信息：拿不到不影响查询，
+  // 因此失败时降级成概览里的一行提示 + 重试，不弹红色 toast。
+  const reloadStats = useCallback(() => {
+    if (!connId) {
+      setServerInfo(null);
+      setStatsError(null);
+      return;
+    }
+    setStatsError(null);
     getDatabaseStats(connId)
-      .then(setServerInfo)
-      .catch((e) => toastError("加载服务端统计失败", e));
+      .then((info) => {
+        setServerInfo(info);
+        setStatsError(null);
+      })
+      .catch((e) => {
+        setServerInfo(null);
+        setStatsError(errText(e));
+        console.warn("[stats] 服务端统计不可用", e);
+      });
   }, [connId]);
+
+  useEffect(() => {
+    reloadStats();
+  }, [reloadStats]);
 
   const handleSelectTable = (schema: string, table: string) => {
     setLastTable({ schema, table });
@@ -809,6 +829,24 @@ export default function SqlWorkbenchPage() {
             <div className="h-full overflow-auto">
 
                 <div className="space-y-4 p-4">
+                {/* 统计不可用：连接层故障时不要用红色报错打断工作台，
+                    这里给一行原因 + 重试入口，其余功能照常可用 */}
+                {statsError && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-line bg-surface-panel px-4 py-2 text-xs text-content-faint">
+                    {/* 驱动原文经常很长（connectex/wsarecv 之类），这里截断，完整原因见 title */}
+                    <span title={statsError}>
+                      服务端统计不可用：
+                      {statsError.length > 110 ? `${statsError.slice(0, 110)}…` : statsError}
+                    </span>
+                    <button
+                      type="button"
+                      className="text-primary hover:underline"
+                      onClick={reloadStats}
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
                 {/* 概览 */}
                 <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
                   <StatCard label="服务端版本" value={serverInfo?.version ?? "—"} mono />

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -351,6 +352,13 @@ func (h *DatabaseHandler) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	info, err := h.exec.Stats(r.Context(), cfg)
 	if err != nil {
+		// 连不上目标库属于「下游不可用」，不是引擎故障：回 502 并带上可读原因，
+		// 前端据此降级成概览里的一行提示，而不是把 HTTP 500 弹成错误。
+		log.Printf("[stats] 连接 %s 统计失败: %v", cfg.ID, err)
+		if dialect.IsConnectErr(err) {
+			writeErr(w, http.StatusBadGateway, fmt.Errorf("无法连接到数据库：%w", err))
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}

@@ -19,6 +19,11 @@ import (
 // PostgresDialect PostgreSQL 协议族方言，兼容 openGauss / GaussDB / KingbaseES / PolarDB(PG) / 瀚高 / 优炫 / GBase 8s。
 type PostgresDialect struct{}
 
+// defaultConnectTimeout 默认连接超时。
+// 目标库不讲 PG 协议（例如拿 PG 协议去接达梦）时，握手会一直等回包，
+// 实测能挂 20s 以上，前端 30s 就超时了；给个默认上限让失败早点暴露。
+const defaultConnectTimeout = 10 * time.Second
+
 func (PostgresDialect) ID() conn.ConnType { return conn.TypePostgres }
 
 func (PostgresDialect) Open(cfg *conn.ConnConfig) (*sql.DB, error) {
@@ -51,6 +56,9 @@ func (PostgresDialect) Open(cfg *conn.ConnConfig) (*sql.DB, error) {
 		if adv.ConnectTimeout > 0 {
 			pgCfg.ConnectTimeout = time.Duration(adv.ConnectTimeout) * time.Second
 		}
+	}
+	if pgCfg.ConnectTimeout <= 0 {
+		pgCfg.ConnectTimeout = defaultConnectTimeout
 	}
 
 	// 自定义证书：覆盖 pgx 的 TLS 配置
