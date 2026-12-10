@@ -147,7 +147,7 @@ export default function GlobalSearch() {
         footer={null}
         closable={false}
         width={620}
-        destroyOnClose
+        destroyOnHidden
         styles={{ body: { padding: 0 } }}
       >
         <div className="border-b border-line px-3 py-2">

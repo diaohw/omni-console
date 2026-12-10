@@ -786,7 +786,7 @@ export default function TableDataGrid({ connId, connType, schema, table }: Props
         onCancel={() => setExportVisible(false)}
         onOk={doExport}
         okText="导出"
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-4 pt-2">
           <div>
@@ -817,7 +817,7 @@ export default function TableDataGrid({ connId, connType, schema, table }: Props
         title={`导入向导 · ${table}`}
         onCancel={() => setImportVisible(false)}
         footer={null}
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-4 pt-2">
           <p className="text-sm text-content-secondary">

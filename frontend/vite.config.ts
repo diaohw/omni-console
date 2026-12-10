@@ -11,6 +11,11 @@ const codeInspectorPlugin = (codeInspectorPluginModule as any).default ?? codeIn
 
 const rootDir = fileURLToPath(new URL("./", import.meta.url));
 
+// 版本号取自 package.json，构建期注入 __APP_VERSION__
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8")) as {
+  version: string;
+};
+
 /**
  * 仅构建期生效：codingame 的包内部用无扩展名子路径互相引用
  * （如 '@codingame/monaco-vscode-api/vscode/vs/base/browser/cssValue'），
@@ -119,6 +124,10 @@ function codeInspectorAbsolutePath(): Plugin {
 }
 
 export default defineConfig({
+  // 版本号单一事实来源：package.json。侧栏等处只读 __APP_VERSION__，避免手改遗漏。
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
   plugins: [
     react(),
     // worker 由 monaco-languageclient 的默认工厂用 import.meta.url 创建，

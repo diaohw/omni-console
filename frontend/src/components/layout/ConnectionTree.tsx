@@ -459,7 +459,7 @@ export default function ConnectionTree() {
         onOk={submitGroup}
         okText={groupModal.editId ? "保存" : "创建"}
         confirmLoading={saving}
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-3 pt-2">
           <div>
@@ -495,7 +495,7 @@ export default function ConnectionTree() {
         onOk={submitMove}
         okText="移动"
         confirmLoading={moving}
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-3 pt-2">
           <div>

@@ -261,7 +261,7 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
         onCancel={() => setDdl({ open: false, title: "", content: "" })}
         footer={null}
         width={720}
-        destroyOnClose
+        destroyOnHidden
       >
         <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-surface p-3 font-mono text-xs text-content">
           {ddl.content}
@@ -274,7 +274,7 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
         onCancel={() => setRenameDlg(emptyDlg)}
         onOk={doRename}
         okText="重命名"
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-3 pt-2">
           <label className="block text-sm text-content-secondary">新表名</label>
@@ -292,7 +292,7 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
         onCancel={() => setCopyDlg(emptyDlg)}
         onOk={doDuplicate}
         okText="复制"
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-3 pt-2">
           <label className="block text-sm text-content-secondary">新表名</label>

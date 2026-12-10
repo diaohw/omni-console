@@ -950,7 +950,7 @@ function GroupField({
         onCancel={() => setVisible(false)}
         onOk={create}
         okText="创建"
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-4 pt-2">
           <div>

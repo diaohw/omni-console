@@ -22,3 +22,12 @@ engine/bin/
 # 日志与临时文件
 *.log
 *.tmp
+# 本地排查引擎时把输出重定向到的文件
+engine/engine-run.out
+engine/engine-run.err
+# 同理：后台起 vite 时把输出重定向到的文件
+vite.out
+vite.err
+
+# TypeScript 增量构建缓存（tsc -b 产物，随本机环境变化，不入库）
+*.tsbuildinfo

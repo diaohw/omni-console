@@ -970,7 +970,7 @@ export default function SchemaTree({
         onCancel={() => setDdlState({ open: false, title: "", content: "" })}
         footer={null}
         width={720}
-        destroyOnClose
+        destroyOnHidden
       >
         <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-surface p-3 font-mono text-xs text-content">
           {ddlState.content}
@@ -984,7 +984,7 @@ export default function SchemaTree({
         onCancel={() => setRenameState({ open: false, schema: "", table: "", newName: "" })}
         onOk={doRename}
         okText="重命名"
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-3 pt-2">
           <label className="block text-sm text-content-secondary">新表名</label>
@@ -1003,7 +1003,7 @@ export default function SchemaTree({
         onCancel={() => setCopyState({ open: false, schema: "", table: "", newName: "" })}
         onOk={doDuplicate}
         okText="复制"
-        destroyOnClose
+        destroyOnHidden
       >
         <div className="space-y-3 pt-2">
           <label className="block text-sm text-content-secondary">新表名</label>

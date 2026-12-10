@@ -246,7 +246,7 @@ export default function Sidebar() {
         >
           {!collapsed && (
             <span className="text-[10px] uppercase tracking-[0.1em] text-content-faint">
-              v0.7.0
+              v{__APP_VERSION__}
             </span>
           )}
           <Tooltip title={dark ? "切换到亮色" : "切换到深色"} placement="right">
