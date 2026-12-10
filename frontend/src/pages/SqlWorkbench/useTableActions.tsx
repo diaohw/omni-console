@@ -6,14 +6,16 @@ import {
   ClipboardPaste,
   Copy,
   CopyPlus,
+  Download,
   Eraser,
   FileCode,
   Pencil,
   Play,
   Trash,
   Trash2,
+  Zap,
 } from "lucide-react";
-import { execDatabase, queryDatabase, tableDDL } from "../../api/database";
+import { execDatabase, listColumns, queryDatabase, tableDDL } from "../../api/database";
 import type { ConnConfig } from "../../types";
 
 interface Options {
@@ -39,11 +41,18 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
 
   // 操作后刷新：用「当前库」而不是 schema（PostgreSQL 的 schema 与库不同）
   const refreshScope = () => localStorage.getItem("omni.currentDb") || "";
-  const [ddl, setDdl] = useState({ open: false, title: "", content: "" });
+  const [ddl, setDdl] = useState({ open: false, label: "建表语句", title: "", content: "" });
   const [renameDlg, setRenameDlg] = useState(emptyDlg);
   const [copyDlg, setCopyDlg] = useState(emptyDlg);
+  const [usage, setUsage] = useState({
+    open: false,
+    title: "",
+    cols: [] as string[],
+    rows: [] as string[][],
+  });
 
   const isMySQL = conn?.type === "mysql";
+  const isPg = conn?.type === "postgresql";
   const qi = (name: string) => (isMySQL ? `\`${name}\`` : `"${name}"`);
   const qn = (schema: string, table: string) => `${qi(schema)}.${qi(table)}`;
 
@@ -86,9 +95,110 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
   const showDDL = async (schema: string, table: string) => {
     try {
       const content = await tableDDL(connId, schema, table);
-      setDdl({ open: true, title: `${schema}.${table}`, content });
+      setDdl({ open: true, label: "建表语句", title: `${schema}.${table}`, content });
     } catch {
       message.error("获取建表语句失败");
+    }
+  };
+
+  /** 文本文件下载（CSV 用 BOM 保证 Excel 中文不乱码） */
+  const downloadText = (filename: string, content: string, mime: string) => {
+    const url = URL.createObjectURL(new Blob([content], { type: mime }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const csvCell = (v: unknown) => {
+    if (v === null || v === undefined) return "";
+    const s = String(v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+
+  /** 导出整表数据为 CSV（最多 5000 行） */
+  const exportCsv = async (schema: string, table: string) => {
+    try {
+      const res = await queryDatabase(connId, `SELECT * FROM ${qn(schema, table)}`, 5000);
+      if (!res.rows.length) {
+        message.warning("该表暂无数据");
+        return;
+      }
+      const head = res.columns.map((c) => csvCell(c.name)).join(",");
+      const body = res.rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+      downloadText(`${table}.csv`, `\uFEFF${head}\r\n${body}`, "text/csv;charset=utf-8");
+      message.success(`已导出 ${res.rows.length} 行到 ${table}.csv`);
+    } catch {
+      message.error("导出 CSV 失败");
+    }
+  };
+
+  /** 生成带主键条件的 UPDATE 模板 */
+  const copyUpdateTemplate = async (schema: string, table: string) => {
+    try {
+      const cols = await listColumns(connId, schema, table);
+      if (!cols.length) {
+        message.error("未读取到列信息");
+        return;
+      }
+      const pk = cols.filter((c) => c.primaryKey);
+      const sets = cols
+        .filter((c) => !c.primaryKey)
+        .map((c) => `  ${qi(c.name)} = ?`)
+        .join(",\n");
+      const where = pk.map((c) => `  ${qi(c.name)} = ?`).join("\n  AND ");
+      const text = pk.length
+        ? `UPDATE ${qn(schema, table)}\nSET\n${sets || "  -- 除主键外无其他列"}\nWHERE\n  ${where};`
+        : `-- ${schema}.${table} 没有主键，请自行补 WHERE 条件，避免全表更新\nUPDATE ${qn(
+            schema,
+            table
+          )}\nSET\n${sets}\nWHERE\n  1 = 0;`;
+      try {
+        await navigator.clipboard.writeText(text);
+        message.success(
+          pk.length
+            ? `已复制 UPDATE 模板（主键：${pk.map((c) => c.name).join(", ")}）`
+            : "已复制 UPDATE 模板（无主键，已用 WHERE 1 = 0 占位）"
+        );
+      } catch {
+        // 剪贴板被拒时退回弹窗展示，模板仍可手动选中复制
+        setDdl({
+          open: true,
+          label: "UPDATE 模板",
+          title: `${schema}.${table}`,
+          content: text,
+        });
+        message.warning("剪贴板不可用，已改为弹窗展示");
+      }
+    } catch {
+      message.error("生成 UPDATE 模板失败");
+    }
+  };
+
+  /** 索引使用情况（pg_stat_user_indexes，按扫描次数升序，未命中索引一眼看到） */
+  const showIndexUsage = async (schema: string, table: string) => {
+    const esc = (s: string) => s.replace(/'/g, "''");
+    try {
+      const res = await queryDatabase(
+        connId,
+        `SELECT indexrelname AS index_name,
+                idx_scan,
+                idx_tup_read,
+                idx_tup_fetch,
+                pg_size_pretty(pg_relation_size(indexrelid)) AS size
+           FROM pg_stat_user_indexes
+          WHERE schemaname = '${esc(schema)}' AND relname = '${esc(table)}'
+          ORDER BY idx_scan ASC, index_name ASC`
+      );
+      setUsage({
+        open: true,
+        title: `${schema}.${table}`,
+        cols: ["索引", "扫描次数", "读元组", "回表行", "大小"],
+        rows: res.rows.map((r) => r.map((v) => (v === null || v === undefined ? "—" : String(v)))),
+      });
+    } catch {
+      message.error("读取索引统计失败");
     }
   };
 
@@ -216,6 +326,12 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
           { key: "rename", label: "重命名表", icon: <Pencil className="h-3.5 w-3.5" /> },
           { key: "duplicate", label: "复制表", icon: <CopyPlus className="h-3.5 w-3.5" /> },
           { type: "divider" as const },
+          { key: "exportCsv", label: "导出为 CSV", icon: <Download className="h-3.5 w-3.5" /> },
+          { key: "updateTpl", label: "生成 UPDATE 模板", icon: <FileCode className="h-3.5 w-3.5" /> },
+          ...(isPg
+            ? [{ key: "indexUsage", label: "索引使用情况", icon: <Zap className="h-3.5 w-3.5" /> }]
+            : []),
+          { type: "divider" as const },
           {
             key: "clear",
             label: "清空表",
@@ -243,6 +359,9 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
             setRenameDlg({ open: true, schema, table, name: table });
           else if (key === "duplicate")
             setCopyDlg({ open: true, schema, table, name: `${table}_copy` });
+          else if (key === "exportCsv") void exportCsv(schema, table);
+          else if (key === "updateTpl") void copyUpdateTemplate(schema, table);
+          else if (key === "indexUsage") void showIndexUsage(schema, table);
           else if (key === "clear") confirmClear(schema, table);
           else if (key === "truncate") confirmTruncate(schema, table);
           else if (key === "drop") confirmDrop(schema, table);
@@ -257,8 +376,8 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
     <>
       <Modal
         open={ddl.open}
-        title={`建表语句 · ${ddl.title}`}
-        onCancel={() => setDdl({ open: false, title: "", content: "" })}
+        title={`${ddl.label} · ${ddl.title}`}
+        onCancel={() => setDdl({ open: false, label: "建表语句", title: "", content: "" })}
         footer={null}
         width={720}
         destroyOnHidden
@@ -307,6 +426,47 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
               : "将复制表结构与数据（不含索引与约束）"}
           </p>
         </div>
+      </Modal>
+
+      <Modal
+        open={usage.open}
+        title={`索引使用情况 · ${usage.title}`}
+        onCancel={() => setUsage({ open: false, title: "", cols: [], rows: [] })}
+        footer={null}
+        width={640}
+        destroyOnHidden
+      >
+        {usage.rows.length === 0 ? (
+          <p className="pt-2 text-sm text-content-faint">该表没有索引，或统计信息尚未收集。</p>
+        ) : (
+          <div className="max-h-[60vh] overflow-auto pt-2">
+            <table className="w-full border-collapse text-xs">
+              <thead>
+                <tr className="text-left text-content-faint">
+                  {usage.cols.map((c) => (
+                    <th key={c} className="border-b border-line py-1.5 pr-3 font-medium">
+                      {c}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {usage.rows.map((r, i) => (
+                  <tr key={i} className="text-content">
+                    {r.map((v, j) => (
+                      <td key={j} className="border-b border-line-subtle py-1.5 pr-3 font-mono">
+                        {v}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="pt-2 text-xs text-content-faint">
+              扫描次数为 0 的索引通常是冗余索引，可按需清理。
+            </p>
+          </div>
+        )}
       </Modal>
     </>
   );

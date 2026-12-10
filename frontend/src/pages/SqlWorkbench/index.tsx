@@ -412,6 +412,16 @@ export default function SqlWorkbenchPage() {
   );
   // 当前模式（PG schema）：只影响补全与树过滤，不改连接 search_path
   const [currentSchema, setCurrentSchema] = useState("");
+
+  /** 左栏右键「新建查询」：开一个查询页，并把工作台绑到该库/该模式 */
+  const openQueryOn = (opts?: { db?: string; schema?: string }) => {
+    newQueryTab();
+    if (opts?.db) {
+      localStorage.setItem("omni.currentDb", opts.db);
+      setCurrentDb(opts.db);
+    }
+    if (opts?.schema) setCurrentSchema(opts.schema);
+  };
   const [dbOptions, setDbOptions] = useState<string[]>([]);
   const [schemaOptions, setSchemaOptions] = useState<string[]>([]);
   const [connOptions, setConnOptions] = useState<{ id: string; name: string; type: string }[]>([]);
@@ -634,6 +644,8 @@ export default function SqlWorkbenchPage() {
             onSelectTable={handleSelectTable}
             onSelectDatabase={handleSelectDb}
             onDesignTable={(schema, table) => openDesigner(table, schema)}
+            onNewQuery={openQueryOn}
+            onNewTable={({ schema }) => openDesigner(null, schema)}
           />
         </ResizableAside>
 
