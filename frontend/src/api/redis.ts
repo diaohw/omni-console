@@ -24,6 +24,12 @@ export interface KeyValue {
   cursor?: number;
   /** hash/set 下一页会话令牌，交给下一次请求 */
   token?: string;
+  /** hash/set 整表分页会话号，翻页期间原样带回；换键或换每页条数会换新会话 */
+  sid?: string;
+  /** 前面还有页 */
+  hasPrev?: boolean;
+  /** 这一页来自引擎的整体内存快照 */
+  cached?: boolean;
   /** 是否还有下一页/更多数据 */
   hasMore?: boolean;
 }
@@ -65,6 +71,7 @@ export async function getValue(
     page?: number;
     pageSize?: number;
     token?: string;
+    sid?: string;
   }
 ): Promise<KeyValue> {
   const { data } = await http.get<KeyValue>(`/redis/${id}/value`, {
@@ -76,6 +83,7 @@ export async function getValue(
         ...(opts?.page ? { page: opts.page } : {}),
         ...(opts?.pageSize ? { pageSize: opts.pageSize } : {}),
         ...(opts?.token ? { token: opts.token } : {}),
+        ...(opts?.sid ? { sid: opts.sid } : {}),
       },
       db
     ),
@@ -187,6 +195,11 @@ export interface ElementEdit {
 /** 就地改集合里的一个元素，键本身和 TTL 不变。 */
 export async function setElement(id: string, edit: ElementEdit, db?: string): Promise<void> {
   await http.post(`/redis/${id}/element`, edit, { params: withDb({}, db) });
+}
+
+/** 清空引擎里这个连接的快照与分页会话（点「刷新」时调）。 */
+export async function clearCache(id: string): Promise<void> {
+  await http.post(`/redis/${id}/cache/clear`);
 }
 
 /** 单个元素的完整内容（列表里的那条被裁到 64 KB，编辑前要回读）。 */

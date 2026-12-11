@@ -41,6 +41,7 @@ import {
   getKeyDetail,
   getInfo,
   getSlowLog,
+  clearCache,
 } from "../../api/redis";
 import type {
   KeyValue,
@@ -197,6 +198,20 @@ export default function RedisPage() {
     const targets = list ?? Array.from(expandedDbs);
     loadDbs();
     targets.forEach(loadKeysOf);
+  };
+
+  // 刷新：先让引擎把该连接的快照/分页会话全丢掉，再重拉库、键和当前值，
+  // 这样「刷新」= 一定看到 Redis 现状，而不是 60 秒内的快照。
+  const [reloadTick, setReloadTick] = useState(0);
+  const hardRefresh = async () => {
+    try {
+      if (connId) await clearCache(connId);
+    } catch (e) {
+      toastError("清理缓存失败", e);
+    }
+    reload();
+    if (selected) selectKey(selected, activeDb);
+    setReloadTick((n) => n + 1);
   };
 
   const toggleDb = (db: string) => {
@@ -555,7 +570,8 @@ export default function RedisPage() {
           <Button
             size="small"
             icon={<RefreshCw className="h-3.5 w-3.5" />}
-            onClick={() => reload()}
+            title="丢弃引擎里的快照与分页缓存，重新从 Redis 读取"
+            onClick={() => void hardRefresh()}
           >
             刷新
           </Button>
@@ -776,6 +792,7 @@ export default function RedisPage() {
                       kv={kv}
                       connId={connId}
                       db={activeDb}
+                      reloadTick={reloadTick}
                       onRefresh={() => selectKey(kv.key)}
                     />
                   </div>
@@ -1274,24 +1291,27 @@ function CollectionView({
   kv,
   connId,
   db,
+  reloadTick = 0,
   onRefresh,
 }: {
   kv: KeyValue;
   connId: string;
   db: string;
+  /** 外部强制刷新（点顶部「刷新」时自增），用来把列表重置回第 0 页 */
+  reloadTick?: number;
   onRefresh: () => void;
 }) {
   const { message, modal } = App.useApp();
-  // list/zset/stream 有真实下标，可以正反翻页；hash/set 无序，只能用会话令牌往后翻
-  const cursorMode = kv.type === "hash" || kv.type === "set";
-
+  // 五种集合都按页码取：list/zset/stream 有真实下标，hash/set 由引擎用分页会话撑住
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [rows, setRows] = useState<Row[]>(() => buildRows(kv, 0));
   const [total, setTotal] = useState(kv.size ?? 0);
   const [hasMore, setHasMore] = useState(Boolean(kv.hasMore));
-  const [nextToken, setNextToken] = useState(kv.token ?? "");
-  const [seen, setSeen] = useState(buildRows(kv, 0).length);
+  // hash/set 的分页会话号：翻页期间带回，让引擎复用已切好的页
+  const [sid, setSid] = useState(kv.sid ?? "");
+  // 这一页是否来自引擎内存快照（快照按 TTL/写操作失效，翻页不再碰 Redis）
+  const [cached, setCached] = useState(Boolean(kv.cached));
   const [loading, setLoading] = useState(false);
   const [panel, setPanel] = useState<Row | null>(null);
   const [quick, setQuick] = useState<{ row: Row; text: string } | null>(null);
@@ -1318,8 +1338,7 @@ function CollectionView({
     setRows(first);
     setTotal(kv.size ?? 0);
     setHasMore(Boolean(kv.hasMore));
-    setNextToken(kv.token ?? "");
-    setSeen(first.length);
+    setSid(kv.sid ?? "");
     setPanel(null);
     setQuick(null);
     setKeyword("");
@@ -1328,37 +1347,32 @@ function CollectionView({
     setFieldEdit(null);
     setNewField(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kv.key, kv.type, db]);
+  }, [kv.key, kv.type, db, reloadTick]);
 
-  const applyPage = (nv: KeyValue, base: number, append: boolean) => {
+  // 换键/换库/改搜索时都从第 0 页重新开始，sid 也丢掉，让引擎开新会话
+  const applyPage = (nv: KeyValue, base: number) => {
     const next = buildRows(nv, base);
-    setRows((prev) => (append ? [...prev, ...next] : next));
+    setRows(next);
     setTotal(nv.size ?? 0);
     setHasMore(Boolean(nv.hasMore));
-    setNextToken(nv.token ?? "");
-    setSeen(base + next.length);
+    setSid(nv.sid ?? "");
+    setCached(Boolean(nv.cached));
     return next;
   };
 
   /**
-   * 拉一页：p 为页码，base 为本页之前的累计条数，append 用于 hash/set 累加。
-   * cur 是 hash/set 上一页签发的会话令牌；list/zset 按下标取，传空。
+   * 拉一页。p 页码，base 为本页之前的累计条数（list/hash/set 的序号靠它接上）。
+   * 带 sid 时引擎直接读已切好的页；不带则从头开一个会话，顺序扫到这一页。
    */
-  const fetchPage = async (
-    p: number,
-    size: number,
-    cur: string,
-    base: number,
-    append = false
-  ) => {
+  const fetchPage = async (p: number, size: number, id: string, base: number) => {
     setLoading(true);
     try {
       const nv = await getValue(connId, kv.key, db, {
         page: p,
         pageSize: size,
-        ...(cur ? { token: cur } : {}),
+        ...(id ? { sid: id } : {}),
       });
-      applyPage(nv, base, append);
+      applyPage(nv, base);
       setPage(p);
       setPageSize(size);
       return true;
@@ -1370,23 +1384,18 @@ function CollectionView({
     }
   };
 
-  // hash/set 没法回翻，保存后从第 0 页重新加载；list/zset 只刷新当前页
-  const reloadCurrent = () =>
-    cursorMode ? fetchPage(0, pageSize, "", 0) : fetchPage(page, pageSize, "", page * pageSize);
+  // 改过数据后这一页的内容可能变了，丢掉 sid 重新扫到当前页
+  const reloadCurrent = () => fetchPage(page, pageSize, "", page * pageSize);
 
   const goPage = (target: number) => {
-    const base = target * pageSize;
-    void fetchPage(target, pageSize, "", base);
+    if (target < 0 || (target > page && !hasMore)) return;
+    void fetchPage(target, pageSize, sid, target * pageSize);
   };
 
   const changePageSize = (size: number) => {
     void fetchPage(0, size, "", 0);
     setHits(null);
     setSearchMeta(null);
-  };
-
-  const loadMore = () => {
-    void fetchPage(page + 1, pageSize, nextToken, seen, true);
   };
 
   const doSearch = async () => {
@@ -1601,40 +1610,36 @@ function CollectionView({
           />
           条
         </span>
-        {!cursorMode && (
-          <span className="flex items-center gap-1">
-            <Button
-              size="small"
-              type="text"
-              title="上一页"
-              disabled={page === 0 || loading}
-              icon={<ChevronLeft className="h-3.5 w-3.5" />}
-              onClick={() => goPage(page - 1)}
-            />
-            <span className="text-2xs text-content-muted">
-              {rows.length === 0 ? "0" : `${pageStart}–${pageEnd}`} / 共 {total}
-            </span>
-            <Button
-              size="small"
-              type="text"
-              title="下一页"
-              disabled={!hasMore || loading}
-              onClick={() => goPage(page + 1)}
-            >
-              <ChevronRight className="h-3.5 w-3.5" />
-            </Button>
+        <span className="flex items-center gap-1">
+          <Button
+            size="small"
+            type="text"
+            title="上一页"
+            disabled={page === 0 || loading}
+            icon={<ChevronLeft className="h-3.5 w-3.5" />}
+            onClick={() => goPage(page - 1)}
+          />
+          <span className="text-2xs text-content-muted">
+            {rows.length === 0 ? "0" : `${pageStart}–${pageEnd}`} / 共 {total}
+            {cached && (
+              <span
+                className="ml-1 cursor-help text-content-faint"
+                title="来自引擎内存快照，翻页不再查 Redis；60 秒后或写入后自动失效"
+              >
+                · 快照
+              </span>
+            )}
           </span>
-        )}
-        {cursorMode && (
-          <span className="flex items-center gap-2">
-            <span className="text-2xs text-content-muted">
-              已加载 {seen} / 共 {total}
-            </span>
-            <Button size="small" type="text" disabled={!hasMore || loading} onClick={loadMore}>
-              加载更多
-            </Button>
-          </span>
-        )}
+          <Button
+            size="small"
+            type="text"
+            title="下一页"
+            disabled={!hasMore || loading}
+            onClick={() => goPage(page + 1)}
+          >
+            <ChevronRight className="h-3.5 w-3.5" />
+          </Button>
+        </span>
         {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-primary-light" />}
       </div>
 

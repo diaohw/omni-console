@@ -40,6 +40,12 @@ type KeyValue struct {
 	Cursor uint64 `json:"cursor,omitempty"`
 	// Token 是 hash/set 下一页的分页令牌（会话式游标），空表示没有下一页。
 	Token string `json:"token,omitempty"`
+	// SID 是 hash/set 整表分页的会话号，翻页期间保持不变；换键/换每页条数会换新会话。
+	SID string `json:"sid,omitempty"`
+	// HasPrev 表示前面还有页（page > 0 且这一页在缓存里）。
+	HasPrev bool `json:"hasPrev,omitempty"`
+	// Cached 表示这一页来自引擎的整体快照（翻页不需要再碰 Redis）。
+	Cached bool `json:"cached,omitempty"`
 	// HasMore 表示后面还有数据（list/zset 有下一页，hash/set 还有未取完的元素）。
 	HasMore bool `json:"hasMore,omitempty"`
 }
@@ -58,6 +64,7 @@ type GetOptions struct {
 	PageSize   int64  // 集合每页条数
 	Cursor     uint64 // hash/set 原始 SCAN 游标（仅首次/调试用）
 	Token      string // hash/set 会话式分页令牌，由上一页返回
+	SID        string // hash/set 整表分页会话号，翻页期间原样带回
 }
 
 func (o GetOptions) normalized() GetOptions {
@@ -108,33 +115,6 @@ func clipElement(s string) string {
 	return s[:cut] + "…(已截断)"
 }
 
-// scanSession hash/set 的分页会话。
-// SCAN 的 COUNT 只是提示，每次返回条数不定还可能重复，直接把 cursor 丢给前端会出现
-// 「第 3 页不是 41–60」的漂移；这里在服务端把 SCAN 结果缓冲起来，按固定 size 切页，
-// 并跨 SCAN 去重，保证每页条数与序号连续。
-type scanSession struct {
-	owner   string // 连接+库，避免不同连接的同名键串页
-	key     string
-	typ     string // hash / set
-	cursor  uint64
-	done    bool            // SCAN 已走完
-	skip    map[string]bool // 已经缓冲/返回过的字段或成员，用于去重
-	fields  []string        // hash：待返回的 field,value 扁平对
-	members []string        // set：待返回的成员
-	updated time.Time
-}
-
-// pending 缓冲区里还剩多少条。
-func (s *scanSession) pending() int64 {
-	if s.typ == "hash" {
-		return int64(len(s.fields) / 2)
-	}
-	return int64(len(s.members))
-}
-
-// scanSessionTTL 会话闲置多久后回收。
-const scanSessionTTL = 5 * time.Minute
-
 // Manager Redis 管理器，按连接 ID 缓存客户端。
 // 引擎单例、被多个 HTTP 请求并发调用，缓存必须加锁。
 type Manager struct {
@@ -142,16 +122,20 @@ type Manager struct {
 	clients map[string]*redis.Client
 	tunnel  func(cfg *conn.ConnConfig, target string) (string, error)
 
-	scanMu       sync.Mutex
-	scanSessions map[string]*scanSession
+	pagedMu    sync.Mutex
+	pagedScans map[string]*pagedScan
+
+	// snaps hash/set 的整体快照缓存：有快照时翻页是切片，没快照才退回按页扫
+	snaps *snapshotStore
 }
 
 // NewManager 构造 Redis 管理器。tunnel 为可选 SSH 隧道函数。
 func NewManager(tunnel func(cfg *conn.ConnConfig, target string) (string, error)) *Manager {
 	return &Manager{
-		clients:      map[string]*redis.Client{},
-		tunnel:       tunnel,
-		scanSessions: map[string]*scanSession{},
+		clients:    map[string]*redis.Client{},
+		tunnel:     tunnel,
+		pagedScans: map[string]*pagedScan{},
+		snaps:      newSnapshotStore(),
 	}
 }
 
@@ -160,82 +144,185 @@ func ownerOf(cfg *conn.ConnConfig) string {
 	return fmt.Sprintf("%s#%s", cfg.ID, cfg.Database)
 }
 
-// takeScanSession 取会话：带 token 且归属/键/类型都对得上就复用，否则从头开始。
-func (m *Manager) takeScanSession(owner, key, typ, token string) *scanSession {
-	if token != "" {
-		m.scanMu.Lock()
-		if s, ok := m.scanSessions[token]; ok && s.owner == owner && s.key == key && s.typ == typ {
-			delete(m.scanSessions, token) // 一次性令牌，避免并发重复消费
-			m.scanMu.Unlock()
-			return s
-		}
-		m.scanMu.Unlock()
-	}
-	return &scanSession{owner: owner, key: key, typ: typ, skip: map[string]bool{}}
+// pagedScan hash/set 的整表分页会话。
+// SCAN 游标只能单向走，想支持「上一页」就必须在服务端把走过的页留住：
+// 首次请求开一个会话，按 size 把 SCAN 结果切成页缓存起来，翻回已看过的页直接读缓存，
+// 翻新页才继续扫。会话按 连接+库+键+类型+每页条数 归并，换键或换条数自然换新会话。
+type pagedScan struct {
+	owner string
+	key   string
+	typ   string
+	size  int64
+	skip  map[string]bool // SCAN 会重复返回，跨批次去重
+	cursor uint64
+	done   bool
+	buf    []string             // 尚未切页的缓冲：hash 是 field,value 交替，set 是成员
+	pages  map[int64][]string   // 页号 → 已切好的一页
+	next   int64                // 下一个待切页的页号
+	updated time.Time
 }
 
-// putScanSession 存会话并签发令牌，顺带清理过期会话。
-func (m *Manager) putScanSession(s *scanSession) string {
-	buf := make([]byte, 12)
-	if _, err := rand.Read(buf); err != nil {
-		return ""
+const (
+	// pagedScanTTL 会话闲置多久回收。
+	pagedScanTTL = 10 * time.Minute
+	// pagedScanMaxPages 单个会话最多缓存多少页，再多就把最早的页丢掉（翻回去会重新扫）。
+	pagedScanMaxPages = 200
+	// pagedScanMaxSessions 同时保留的会话数上限。
+	pagedScanMaxSessions = 32
+)
+
+// pending 缓冲里还有多少条（hash 按 field,value 成对算一条）。
+func (p *pagedScan) pending() int64 {
+	if p.typ == "hash" {
+		return int64(len(p.buf) / 2)
 	}
-	token := hex.EncodeToString(buf)
-	now := time.Now()
-	m.scanMu.Lock()
-	defer m.scanMu.Unlock()
-	for t, old := range m.scanSessions {
-		if now.Sub(old.updated) > scanSessionTTL {
-			delete(m.scanSessions, t)
-		}
-	}
-	s.updated = now
-	m.scanSessions[token] = s
-	return token
+	return int64(len(p.buf))
 }
 
-// fillScan 反复 SCAN 直到缓冲区够 need 条，或 SCAN 走完。
-func fillScan(ctx context.Context, c *redis.Client, s *scanSession, need int64) error {
+// take 从缓冲头部取走 n 条。
+func (p *pagedScan) take(n int64) []string {
+	k := n
+	if p.typ == "hash" {
+		k = n * 2
+	}
+	if int64(len(p.buf)) < k {
+		k = int64(len(p.buf))
+	}
+	out := make([]string, k)
+	copy(out, p.buf[:k])
+	p.buf = p.buf[k:]
+	return out
+}
+
+// fillPaged 反复 SCAN 直到缓冲够 need 条，或把键扫完。
+func fillPaged(ctx context.Context, c *redis.Client, p *pagedScan, need int64) error {
 	const scanCount = 200
-	for !s.done && s.pending() < need {
+	for !p.done && p.pending() < need {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		var flat []string
 		var next uint64
 		var err error
-		if s.typ == "hash" {
-			flat, next, err = c.HScan(ctx, s.key, s.cursor, "", scanCount).Result()
+		if p.typ == "hash" {
+			flat, next, err = c.HScan(ctx, p.key, p.cursor, "", scanCount).Result()
 		} else {
-			flat, next, err = c.SScan(ctx, s.key, s.cursor, "", scanCount).Result()
+			flat, next, err = c.SScan(ctx, p.key, p.cursor, "", scanCount).Result()
 		}
 		if err != nil {
 			return err
 		}
-		if s.typ == "hash" {
+		if p.typ == "hash" {
 			for i := 0; i+1 < len(flat); i += 2 {
 				f := flat[i]
-				if s.skip[f] {
+				if p.skip[f] {
 					continue
 				}
-				s.skip[f] = true
-				s.fields = append(s.fields, f, flat[i+1])
+				p.skip[f] = true
+				p.buf = append(p.buf, f, flat[i+1])
 			}
 		} else {
-			for _, member := range flat {
-				if s.skip[member] {
+			for _, mem := range flat {
+				if p.skip[mem] {
 					continue
 				}
-				s.skip[member] = true
-				s.members = append(s.members, member)
+				p.skip[mem] = true
+				p.buf = append(p.buf, mem)
 			}
 		}
-		s.cursor = next
+		p.cursor = next
 		if next == 0 {
-			s.done = true
+			p.done = true
 		}
 	}
 	return nil
+}
+
+// getPagedScan 取会话：sid 归属/键/条数都对得上就复用，否则开新会话。
+func (m *Manager) getPagedScan(owner, key, typ string, size int64, sid string) (*pagedScan, string) {
+	now := time.Now()
+	m.pagedMu.Lock()
+	defer m.pagedMu.Unlock()
+	for id, p := range m.pagedScans {
+		if now.Sub(p.updated) > pagedScanTTL {
+			delete(m.pagedScans, id)
+		}
+	}
+	if sid != "" {
+		if p, ok := m.pagedScans[sid]; ok && p.owner == owner && p.key == key && p.typ == typ && p.size == size {
+			p.updated = now
+			return p, sid
+		}
+	}
+	// 会话满了先淘汰最久没用过的
+	if len(m.pagedScans) >= pagedScanMaxSessions {
+		var oldestID string
+		var oldest time.Time
+		for id, p := range m.pagedScans {
+			if oldestID == "" || p.updated.Before(oldest) {
+				oldestID, oldest = id, p.updated
+			}
+		}
+		delete(m.pagedScans, oldestID)
+	}
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, ""
+	}
+	id := hex.EncodeToString(buf)
+	p := &pagedScan{
+		owner: owner, key: key, typ: typ, size: size,
+		skip: map[string]bool{}, pages: map[int64][]string{}, updated: now,
+	}
+	m.pagedScans[id] = p
+	return p, id
+}
+
+// loadPage 顺序把第 page 页准备好：已缓存直接返回，新页边扫边切。
+// 返回值 hasMore 表示这一页后面还有东西。
+func loadPage(ctx context.Context, c *redis.Client, p *pagedScan, page int64) ([]string, bool, error) {
+	for p.next <= page {
+		if err := fillPaged(ctx, c, p, p.size); err != nil {
+			return nil, false, err
+		}
+		n := p.pending()
+		if n > p.size {
+			n = p.size
+		}
+		items := p.take(n)
+		p.pages[p.next] = items
+		p.next++
+		// 缓存页数封顶，超了丢最早的（翻回去会重扫，不影响正确性）
+		if int64(len(p.pages)) > pagedScanMaxPages {
+			for i := int64(0); i < p.next-pagedScanMaxPages; i++ {
+				delete(p.pages, i)
+			}
+		}
+		if n < p.size {
+			break // 扫完了，这一页不满
+		}
+	}
+	items, ok := p.pages[page]
+	if !ok {
+		return nil, false, nil
+	}
+	hasMore := false
+	// hash 的页是 field,value 交替存的，一条占两个元素
+	got := int64(len(items))
+	if p.typ == "hash" {
+		got /= 2
+	}
+	if got == p.size {
+		if nxt, ok := p.pages[page+1]; ok {
+			hasMore = len(nxt) > 0
+		} else {
+			if err := fillPaged(ctx, c, p, 1); err != nil {
+				return nil, false, err
+			}
+			hasMore = p.pending() > 0
+		}
+	}
+	return items, hasMore, nil
 }
 
 func (m *Manager) getClient(cfg *conn.ConnConfig) *redis.Client {
@@ -413,7 +500,13 @@ func (m *Manager) Size(ctx context.Context, cfg *conn.ConnConfig, key string) (i
 // Rename 重命名键。
 func (m *Manager) Rename(ctx context.Context, cfg *conn.ConnConfig, oldKey, newKey string) error {
 	c := m.getClient(cfg)
-	return c.Rename(ctx, oldKey, newKey).Err()
+	err := c.Rename(ctx, oldKey, newKey).Err()
+	if err == nil {
+		owner := ownerOf(cfg)
+		m.invalidate(owner, oldKey)
+		m.invalidate(owner, newKey)
+	}
+	return err
 }
 
 // Get 返回键的类型、TTL 与按类型解析的值。
@@ -477,37 +570,56 @@ func (m *Manager) Get(
 		}
 		kv.Size = total
 		kv.Page, kv.PageSize = page, size
-		ses := m.takeScanSession(ownerOf(cfg), key, typ, opt.Token)
-		if err := fillScan(ctx, c, ses, size); err != nil {
+		// 优先用整体快照：翻页是切片，任意页都是 O(1)；
+		// 键太大（超单键上限）或扫描出错时才退回按页扫。
+		snap, serr := m.snapshotFor(ctx, cfg, key, typ)
+		if serr != nil {
+			return kv, serr
+		}
+		if snap != nil {
+			kv.Size = snap.total
+			items, hasMore := snap.slice(page, size)
+			kv.HasMore = hasMore
+			kv.HasPrev = page > 0
+			kv.Truncated = hasMore
+			kv.Cached = true
+			if typ == "hash" {
+				fields := make(map[string]string, len(items)/2)
+				for i := 0; i+1 < len(items); i += 2 {
+					fields[items[i]] = items[i+1]
+				}
+				kv.Value = fields
+			} else {
+				out := make([]string, len(items))
+				copy(out, items)
+				kv.Value = out
+			}
+			return kv, nil
+		}
+		// hash/set 没有下标，用整表分页会话：翻回看过的页读缓存，翻新页才继续 SCAN
+		ps, sid := m.getPagedScan(ownerOf(cfg), key, typ, size, opt.SID)
+		kv.SID = sid
+		items, hasMore, err := loadPage(ctx, c, ps, page)
+		if err != nil {
 			return kv, err
 		}
+		kv.Cursor = ps.cursor
+		kv.HasMore = hasMore
+		kv.HasPrev = page > 0
+		kv.Truncated = hasMore
 		if typ == "hash" {
-			fields := make(map[string]string, size)
-			for int64(len(fields)) < size && len(ses.fields) >= 2 {
-				f, v := ses.fields[0], ses.fields[1]
-				ses.fields = ses.fields[2:]
-				fields[f] = clipElement(v)
+			fields := make(map[string]string, len(items)/2)
+			for i := 0; i+1 < len(items); i += 2 {
+				fields[items[i]] = clipElement(items[i+1])
 			}
 			kv.Value = fields
 		} else {
-			n := int64(len(ses.members))
-			if n > size {
-				n = size
+			out := make([]string, 0, len(items))
+			for _, member := range items {
+				out = append(out, clipElement(member))
 			}
-			items := make([]string, 0, n)
-			for _, member := range ses.members[:n] {
-				items = append(items, clipElement(member))
-			}
-			ses.members = ses.members[n:]
-			kv.Value = items
+			kv.Value = out
 		}
-		kv.Cursor = ses.cursor
-		// 缓冲区还有剩、或 SCAN 没走完，就继续签发令牌
-		kv.HasMore = !ses.done || ses.pending() > 0
-		if kv.HasMore {
-			kv.Token = m.putScanSession(ses)
-		}
-		kv.Truncated = kv.HasMore
 	case "list":
 		total, err := c.LLen(ctx, key).Result()
 		if err != nil {
@@ -800,13 +912,77 @@ func (m *Manager) Exec(ctx context.Context, cfg *conn.ConnConfig, args []string)
 	for i, a := range args {
 		cmdArgs[i] = a
 	}
-	return c.Do(ctx, cmdArgs...).Result()
+	res, err := c.Do(ctx, cmdArgs...).Result()
+	// 控制台敲的写命令同样要作废快照，否则页面还显示旧数据
+	if err == nil {
+		m.invalidateByCommand(cfg, args)
+	}
+	return res, err
 }
 
+// 会改动数据的命令：命中就把相关键的快照丢掉。
+// 只列常用的，宁可多清（清早了大不了重扫一遍），不要漏清。
+var writeCommands = map[string]bool{
+	"SET": true, "SETNX": true, "SETEX": true, "PSETEX": true, "MSET": true, "MSETNX": true,
+	"APPEND": true, "SETRANGE": true, "GETSET": true, "GETDEL": true, "GETEX": true,
+	"INCR": true, "DECR": true, "INCRBY": true, "DECRBY": true, "INCRBYFLOAT": true,
+	"HSET": true, "HSETNX": true, "HMSET": true, "HDEL": true, "HINCRBY": true,
+	"HINCRBYFLOAT": true, "HRANDFIELD": false,
+	"LPUSH": true, "RPUSH": true, "LPUSHX": true, "RPUSHX": true, "LPOP": true, "RPOP": true,
+	"LSET": true, "LINSERT": true, "LREM": true, "LTRIM": true, "RPOPLPUSH": true,
+	"LMOVE": true, "BLPOP": true, "BRPOP": true,
+	"SADD": true, "SREM": true, "SPOP": true, "SMOVE": true, "SINTERSTORE": true,
+	"SUNIONSTORE": true, "SDIFFSTORE": true,
+	"ZADD": true, "ZREM": true, "ZINCRBY": true, "ZPOPMIN": true, "ZPOPMAX": true,
+	"ZREMRANGEBYRANK": true, "ZREMRANGEBYSCORE": true, "ZREMRANGEBYLEX": true,
+	"ZUNIONSTORE": true, "ZINTERSTORE": true, "ZDIFFSTORE": true,
+	"XADD": true, "XDEL": true, "XTRIM": true,
+	"DEL": true, "UNLINK": true, "RENAME": true, "RENAMENX": true, "RESTORE": true,
+	"EXPIRE": true, "PEXPIRE": true, "EXPIREAT": true, "PERSIST": true,
+}
+
+// invalidateByCommand 按命令名与首个参数清快照；FLUSH 类整库清。
+func (m *Manager) invalidateByCommand(cfg *conn.ConnConfig, args []string) {
+	name := strings.ToUpper(args[0])
+	switch name {
+	case "FLUSHDB", "FLUSHALL", "SWAPDB":
+		m.invalidateOwner(ownerOf(cfg))
+		return
+	}
+	if !writeCommands[name] {
+		return
+	}
+	owner := ownerOf(cfg)
+	// 双键命令（RENAME、SMOVE、LMOVE 等）两个键都要清
+	for _, k := range args[1:] {
+		m.invalidate(owner, k)
+		if name != "RENAME" && name != "RENAMENX" && name != "SMOVE" && name != "LMOVE" && name != "RPOPLPUSH" {
+			break
+		}
+	}
+}
+
+// ClearCache 清掉这个连接下所有库的分页会话与快照。
+// 点「刷新」时调，让用户明确知道「现在看到的就是 Redis 里的现状」。
+func (m *Manager) ClearCache(cfg *conn.ConnConfig) {
+	prefix := cfg.ID + "#"
+	m.pagedMu.Lock()
+	for id, p := range m.pagedScans {
+		if strings.HasPrefix(p.owner, prefix) {
+			delete(m.pagedScans, id)
+		}
+	}
+	m.pagedMu.Unlock()
+	m.snaps.clearPrefix(prefix)
+}
 // Delete 删除键。
 func (m *Manager) Delete(ctx context.Context, cfg *conn.ConnConfig, key string) (int64, error) {
 	c := m.getClient(cfg)
-	return c.Del(ctx, key).Result()
+	n, err := c.Del(ctx, key).Result()
+	if err == nil {
+		m.invalidate(ownerOf(cfg), key)
+	}
+	return n, err
 }
 
 // ElementRef 指定集合里的某一个元素。
@@ -916,31 +1092,34 @@ func (m *Manager) SetElement(ctx context.Context, cfg *conn.ConnConfig, key stri
 	if actual != e.Type {
 		return fmt.Errorf("键类型已变为 %s，请刷新后重试", actual)
 	}
+	var werr error
 	switch e.Type {
 	case "list":
-		return c.LSet(ctx, key, e.Index, e.Value).Err()
+		werr = c.LSet(ctx, key, e.Index, e.Value).Err()
 	case "hash":
-		return c.HSet(ctx, key, e.Field, e.Value).Err()
+		werr = c.HSet(ctx, key, e.Field, e.Value).Err()
 	case "set":
 		if e.Value == e.Member {
 			return nil
 		}
-		_, err := c.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		_, werr = c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 			p.SRem(ctx, key, e.Member)
 			p.SAdd(ctx, key, e.Value)
 			return nil
 		})
-		return err
 	case "zset":
-		_, err := c.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		_, werr = c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 			p.ZRem(ctx, key, e.Member)
 			p.ZAdd(ctx, key, redis.Z{Score: e.Score, Member: e.Value})
 			return nil
 		})
-		return err
 	default:
 		return fmt.Errorf("类型 %s 暂不支持逐条编辑", e.Type)
 	}
+	if werr == nil {
+		m.invalidate(ownerOf(cfg), key)
+	}
+	return werr
 }
 
 // RenameHashField 给 hash 的字段改名，返回搬迁的值的字节数。
@@ -979,6 +1158,7 @@ func (m *Manager) RenameHashField(ctx context.Context, cfg *conn.ConnConfig, key
 	if err != nil {
 		return 0, err
 	}
+	m.invalidate(ownerOf(cfg), key)
 	return int64(len(val)), nil
 }
 
@@ -992,8 +1172,14 @@ func (m *Manager) Expire(ctx context.Context, cfg *conn.ConnConfig, key string, 
 }
 
 // SetValue 按类型覆盖写入键值。
-func (m *Manager) SetValue(ctx context.Context, cfg *conn.ConnConfig, key, typ string, value any) error {
+func (m *Manager) SetValue(ctx context.Context, cfg *conn.ConnConfig, key, typ string, value any) (err error) {
 	c := m.getClient(cfg)
+	// 覆盖写之后快照必须作废，否则列表还显示旧内容
+	defer func() {
+		if err == nil {
+			m.invalidate(ownerOf(cfg), key)
+		}
+	}()
 	// 类型变了（新建时选了别的类型，或在 string/hash 之间切换）要先删，
 	// 否则 Redis 会以 WRONGTYPE 拒绝写入。
 	if existType, err := c.Type(ctx, key).Result(); err == nil && existType != "none" && existType != typ {

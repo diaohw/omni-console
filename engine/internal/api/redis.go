@@ -39,6 +39,7 @@ func (h *RedisHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/redis/{id}/element", h.getElement)
 	mux.HandleFunc("POST /api/redis/{id}/element/rename", h.renameElement)
 	mux.HandleFunc("POST /api/redis/{id}/search", h.searchValue)
+	mux.HandleFunc("POST /api/redis/{id}/cache/clear", h.clearCache)
 	mux.HandleFunc("GET /api/redis/{id}/info", h.info)
 	mux.HandleFunc("GET /api/redis/{id}/detail", h.detail)
 	mux.HandleFunc("GET /api/redis/{id}/slowlog", h.slowlog)
@@ -123,6 +124,7 @@ func (h *RedisHandler) value(w http.ResponseWriter, r *http.Request) {
 		opt.Cursor = v
 	}
 	opt.Token = r.URL.Query().Get("token")
+	opt.SID = r.URL.Query().Get("sid")
 	kv, err := h.mgr.Get(r.Context(), cfg, key, opt)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -171,6 +173,17 @@ func (h *RedisHandler) deleteKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int64{"deleted": n})
+}
+
+// clearCache 丢掉该连接下所有库的快照与分页会话（前端点「刷新」时调）。
+func (h *RedisHandler) clearCache(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.cfgFor(r)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	h.mgr.ClearCache(cfg)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 type redisExpireReq struct {
