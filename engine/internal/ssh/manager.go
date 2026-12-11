@@ -200,10 +200,37 @@ func (m *Manager) Delete(cfg *conn.ConnConfig, path string) error {
 		return err
 	}
 	defer sc.Close()
-	return sc.Remove(path)
+	return removeAll(sc, path)
 }
 
-// Mkdir 新建目录。
+// removeAll 递归删除：目录要先把子项清空再 RemoveDirectory，
+// sftp 的 Remove 对非空目录只会回一个 "Failure"。
+func removeAll(sc *sftp.Client, path string) error {
+	path = strings.TrimRight(path, "/")
+	if path == "" {
+		return fmt.Errorf("拒绝删除根目录")
+	}
+	fi, err := sc.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return sc.Remove(path)
+	}
+	entries, err := sc.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := removeAll(sc, path+"/"+e.Name()); err != nil {
+			return err
+		}
+	}
+	return sc.RemoveDirectory(path)
+}
+
+// Mkdir 新建目录。目录上传时要一次补多级父目录，所以走 MkdirAll：
+// 已存在的目录直接跳过，末尾不带「已存在」报错。
 func (m *Manager) Mkdir(cfg *conn.ConnConfig, path string) error {
 	client, err := m.getClient(cfg)
 	if err != nil {
@@ -214,7 +241,7 @@ func (m *Manager) Mkdir(cfg *conn.ConnConfig, path string) error {
 		return err
 	}
 	defer sc.Close()
-	return sc.Mkdir(path)
+	return sc.MkdirAll(path)
 }
 
 // Rename 重命名文件/目录。

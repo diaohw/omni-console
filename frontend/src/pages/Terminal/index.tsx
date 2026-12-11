@@ -1,22 +1,29 @@
 import { toastError } from "../../lib/toast";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import {
-  Folder,
-  FileText,
-  Save,
-  Trash2,
   ArrowUp,
-  FolderPlus,
-  Pencil,
-  Shield,
-  Upload,
+  Copy,
   Download,
+  FileText,
+  Folder,
+  FolderPlus,
+  FolderUp,
+  Pencil,
+  Plus,
+  RotateCw,
+  Save,
+  Shield,
+  TextCursorInput,
+  Trash2,
+  Upload,
+  X,
+  type LucideIcon,
 } from "lucide-react";
-import { App, Button, Input, Modal, Tabs } from "antd";
+import { App, Button, Input, Modal, Tabs, Tree } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import {
   listFiles,
@@ -35,7 +42,6 @@ import ConnBar from "../../components/ui/ConnBar";
 import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 
 export default function TerminalPage() {
-  const { message } = App.useApp();
   const { connId } = useParams<{ connId: string }>();
   const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
   const [termTabs, setTermTabs] = useState<number[]>([1]);
@@ -70,10 +76,24 @@ export default function TerminalPage() {
           </span>
         }
       />
-      <div className="min-h-0 flex-1 p-2">
+      <div className="min-h-0 flex-1 px-2 pb-2">
         <Tabs
+          // 让 tab 内容区撑满剩余高度：antd 默认内容区是 auto 高度，
+          // 终端只按 xterm 初始行列占住上半屏，下面留一大片背景。
+          // antd v6 的容器类名是 body-holder / body / content（v5 为 content-holder / tabpane）。
+          className="h-full min-h-0 [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-1 [&_.ant-tabs-body]:h-full [&_.ant-tabs-content]:h-full [&>.ant-tabs-content-holder]:min-h-0 [&>.ant-tabs-content-holder]:flex-1 [&_.ant-tabs-tabpane]:h-full"
           activeKey={activeTerm === -1 ? "files" : String(activeTerm)}
           onChange={(k) => setActiveTerm(k === "files" ? -1 : Number(k))}
+          tabBarExtraContent={
+            <Button
+              type="text"
+              size="small"
+              icon={<Plus className="h-3.5 w-3.5" />}
+              onClick={addTerm}
+            >
+              新建终端
+            </Button>
+          }
           items={[
             ...termTabs.map((id) => ({
               key: String(id),
@@ -101,13 +121,6 @@ export default function TerminalPage() {
             },
           ]}
         />
-        <button
-          type="button"
-          onClick={addTerm}
-          className="mt-1 cursor-pointer rounded px-2 py-1 text-xs text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
-        >
-          + 新建终端
-        </button>
       </div>
     </div>
   );
@@ -130,16 +143,34 @@ function TerminalView({ connId }: { connId: string }) {
     fitAddon.fit();
     term.writeln("\x1b[1;34mOmni Console 终端\x1b[0m 正在连接...");
 
+    // 容器尺寸变化（切 tab、收起侧栏、拖窗口）后重新 fit，否则行列数停在首次布局的值
+    let raf = 0;
+    const refit = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        try {
+          fitAddon.fit();
+        } catch {
+          // 容器尚未布局完成，忽略
+        }
+      });
+    };
+    const ro = new ResizeObserver(refit);
+    ro.observe(ref.current);
+
     const ws = new WebSocket(terminalWsUrl(connId));
     ws.onopen = () => {
       term.onData((d) => ws.send(d));
       term.onResize(({ cols, rows }) => ws.send(JSON.stringify({ type: "resize", cols, rows })));
+      refit();
     };
     ws.onmessage = (e) => term.write(e.data);
     ws.onerror = () => term.write("\r\n\x1b[1;31m[错误] 终端连接失败，请检查 SSH 连接配置\x1b[0m\r\n");
     ws.onclose = () => term.write("\r\n\x1b[1;33m[连接已关闭]\x1b[0m\r\n");
 
     return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
       ws.close();
       term.dispose();
     };
@@ -148,137 +179,370 @@ function TerminalView({ connId }: { connId: string }) {
   return <div ref={ref} className="h-full w-full rounded-lg bg-[#0d0d0d] p-2" />;
 }
 
+/* -------------------------------- 文件管理 -------------------------------- */
+
+type DirNode = {
+  key: string;
+  title: React.ReactNode;
+  isLeaf: boolean;
+  children?: DirNode[];
+};
+
 function FileManager({ connId }: { connId: string }) {
-  const { message } = App.useApp();
-  const [path, setPath] = useState("/");
-  const [files, setFiles] = useState<FileInfo[]>([]);
-  const [editing, setEditing] = useState<string | null>(null);
-  const [content, setContent] = useState("");
+  const { message, modal } = App.useApp();
+  const [dir, setDir] = useState("/");
+  const [cache, setCache] = useState<Record<string, FileInfo[]>>({});
+  const [expanded, setExpanded] = useState<string[]>(["/"]);
+  const [loading, setLoading] = useState(false);
+  const [editing, setEditing] = useState<{ path: string; content: string } | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+
   const [mkdirVisible, setMkdirVisible] = useState(false);
   const [mkdirName, setMkdirName] = useState("");
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [renameName, setRenameName] = useState("");
   const [chmodTarget, setChmodTarget] = useState<string | null>(null);
   const [chmodMode, setChmodMode] = useState("755");
+  const [copyOpen, setCopyOpen] = useState(false);
 
-  const load = (p: string) => {
-    setPath(p);
-    listFiles(connId, p)
-      .then(setFiles)
-      .catch((e) => toastError("加载目录失败", e));
+  // 目录清单缓存：树和右侧列表共用同一份数据，点树不重复请求
+  const cacheRef = useRef<Record<string, FileInfo[]>>({});
+  const dirRef = useRef("/");
+  const treeBoxRef = useRef<HTMLDivElement>(null);
+  const dirtyRef = useRef(false);
+  const editingRef = useRef<string | null>(null);
+
+  dirtyRef.current = dirty;
+  editingRef.current = editing?.path ?? null;
+
+  const put = useCallback((p: string, list: FileInfo[]) => {
+    cacheRef.current = { ...cacheRef.current, [p]: list };
+    setCache(cacheRef.current);
+  }, []);
+
+  const fetchDir = useCallback(
+    async (p: string) => {
+      const list = await listFiles(connId, p);
+      put(p, list);
+      return list;
+    },
+    [connId, put]
+  );
+
+  const invalidate = useCallback((p: string) => {
+    const next = { ...cacheRef.current };
+    const prefix = p === "/" ? "/" : `${p}/`;
+    for (const k of Object.keys(next)) {
+      if (k === p || k.startsWith(prefix)) delete next[k];
+    }
+    cacheRef.current = next;
+    setCache(next);
+  }, []);
+
+  const selectDir = useCallback(
+    async (p: string) => {
+      dirRef.current = p;
+      setDir(p);
+      setExpanded((old) => Array.from(new Set([...old, ...ancestorsOf(p)])));
+      setLoading(true);
+      try {
+        for (const k of ancestorsOf(p)) {
+          if (!cacheRef.current[k]) await fetchDir(k);
+        }
+        // 从面包屑/上级跳进来时，树上的选中节点可能在可视区外
+        requestAnimationFrame(() => {
+          treeBoxRef.current
+            ?.querySelector(".ant-tree-treenode-selected")
+            ?.scrollIntoView({ block: "nearest" });
+        });
+      } catch (e) {
+        toastError("加载目录失败", e);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fetchDir]
+  );
+
+  useEffect(() => {
+    void selectDir("/");
+  }, [selectDir]);
+
+  const files = useMemo(() => sortEntries(cache[dir] ?? []), [cache, dir]);
+
+  const treeData = useMemo<DirNode[]>(() => {
+    const build = (p: string): DirNode[] =>
+      sortEntries(cache[p] ?? [])
+        .filter((f) => f.isDir)
+        .map((f) => {
+          const child = joinPath(p, f.name);
+          return {
+            key: child,
+            title: <span className="block truncate" title={f.name}>{f.name}</span>,
+            isLeaf: false,
+            children: cache[child] ? build(child) : undefined,
+          };
+        });
+    return [
+      { key: "/", title: "/", isLeaf: false, children: cache["/"] ? build("/") : undefined },
+    ];
+  }, [cache]);
+
+  const crumbs = useMemo(
+    () =>
+      ancestorsOf(dir).map((p) => ({
+        path: p,
+        name: p === "/" ? "/" : p.slice(p.lastIndexOf("/") + 1),
+      })),
+    [dir]
+  );
+
+  const copyPath = async () => {
+    if (await copyToClipboard(dir)) {
+      message.success("路径已复制");
+    } else {
+      // 内嵌 WebView 常拒绝剪贴板写入，退化成可手动复制的弹窗
+      setCopyOpen(true);
+    }
   };
 
-  useEffect(() => load("/"), [connId]);
+  const refresh = useCallback(
+    async (p = dirRef.current) => {
+      invalidate(p);
+      setLoading(true);
+      try {
+        await fetchDir(p);
+      } catch (e) {
+        toastError("刷新失败", e);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fetchDir, invalidate]
+  );
 
-  const join = (a: string, b: string) => (a === "/" ? `/${b}` : `${a}/${b}`);
+  const goUp = () => {
+    if (dir === "/") return;
+    void selectDir(parentOf(dir));
+  };
 
-  const openEntry = (f: FileInfo) => {
-    const full = join(path, f.name);
-    if (f.isDir) {
-      load(full);
-    } else {
-      readFile(connId, full)
-        .then((r) => {
-          setEditing(full);
-          setContent(r.content);
-        })
-        .catch((e) => toastError("读取文件失败", e));
+  // 刷新：整棵树的缓存作废、展开态收回，只沿当前路径重载，避免 expandedKeys
+  // 指向已失效的子节点、展开后一片空白。
+  const refreshAll = () => {
+    invalidate("/");
+    setExpanded(["/"]);
+    void selectDir(dirRef.current);
+  };
+
+  const doOpen = async (full: string) => {
+    try {
+      const r = await readFile(connId, full);
+      setEditing({ path: full, content: r.content });
+      setDirty(false);
+    } catch (e) {
+      toastError("读取文件失败", e);
     }
+  };
+
+  const openFile = (f: FileInfo) => {
+    const full = joinPath(dir, f.name);
+    if (dirtyRef.current && editingRef.current !== full) {
+      modal.confirm({
+        title: "有未保存的修改",
+        content: `${editingRef.current} 尚未保存，打开其它文件会丢失修改。`,
+        okText: "继续",
+        cancelText: "取消",
+        onOk: () => void doOpen(full),
+      });
+      return;
+    }
+    void doOpen(full);
   };
 
   const save = () => {
     if (!editing) return;
-    writeFile(connId, editing, content)
-      .then(() => message.success("已保存"))
-      .catch((e) => {
-        toastError("保存失败", e);
-        message.error("保存失败");
+    setSaving(true);
+    writeFile(connId, editing.path, editing.content)
+      .then(() => {
+        setDirty(false);
+        message.success("已保存");
+      })
+      .catch((e) => toastError("保存失败", e))
+      .finally(() => setSaving(false));
+  };
+
+  const closeEditor = () => {
+    if (dirty) {
+      modal.confirm({
+        title: "放弃未保存的修改？",
+        content: editing?.path,
+        okText: "放弃",
+        okButtonProps: { danger: true },
+        cancelText: "继续编辑",
+        onOk: () => {
+          setEditing(null);
+          setDirty(false);
+        },
       });
+      return;
+    }
+    setEditing(null);
   };
 
   const remove = (f: FileInfo) => {
-    deleteFile(connId, join(path, f.name))
-      .then(() => {
-        message.success("已删除");
-        load(path);
-      })
-      .catch((e) => {
-        toastError("删除失败", e);
-        message.error("删除失败");
-      });
-  };
-
-  const goUp = () => {
-    if (path === "/") return;
-    const parent = path.slice(0, path.lastIndexOf("/")) || "/";
-    load(parent);
+    const full = joinPath(dirRef.current, f.name);
+    modal.confirm({
+      title: `删除${f.isDir ? "目录" : "文件"}`,
+      content: `${full}${f.isDir ? "（含其下全部内容）" : ""}`,
+      okText: "删除",
+      okButtonProps: { danger: true },
+      cancelText: "取消",
+      onOk: async () => {
+        try {
+          await deleteFile(connId, full);
+          message.success("已删除");
+          if (editingRef.current === full || editingRef.current?.startsWith(`${full}/`)) {
+            setEditing(null);
+            setDirty(false);
+          }
+          invalidate(full);
+          await refresh();
+        } catch (e) {
+          toastError("删除失败", e);
+        }
+      },
+    });
   };
 
   const doMkdir = () => {
     if (!mkdirName.trim()) return;
-    mkdir(connId, join(path, mkdirName.trim()))
-      .then(() => {
+    const target = joinPath(dirRef.current, mkdirName.trim());
+    mkdir(connId, target)
+      .then(async () => {
         message.success("目录已创建");
         setMkdirVisible(false);
         setMkdirName("");
-        load(path);
+        await refresh();
       })
-      .catch((e) => {
-        toastError("创建失败", e);
-      });
+      .catch((e) => toastError("创建失败", e));
   };
 
   const doRename = () => {
     if (!renameTarget || !renameName.trim()) return;
-    renameFile(connId, renameTarget, join(path, renameName.trim()))
-      .then(() => {
+    const oldPath = renameTarget;
+    const newPath = joinPath(parentOf(oldPath), renameName.trim());
+    renameFile(connId, oldPath, newPath)
+      .then(async () => {
         message.success("已重命名");
         setRenameTarget(null);
-        load(path);
+        invalidate(oldPath);
+        await refresh();
       })
-      .catch((e) => {
-        toastError("重命名失败", e);
-      });
+      .catch((e) => toastError("重命名失败", e));
   };
 
   const doChmod = () => {
     if (!chmodTarget) return;
     chmodFile(connId, chmodTarget, parseInt(chmodMode, 8))
-      .then(() => {
+      .then(async () => {
         message.success("权限已更新");
         setChmodTarget(null);
-        load(path);
+        await refresh();
       })
-      .catch((e) => {
-        toastError("权限修改失败", e);
-      });
+      .catch((e) => toastError("权限修改失败", e));
   };
 
-  const handleUpload = () => {
+  /**
+ * 上传一批文件到 target。relativePath 形如 "proj/src/main.go"（目录上传时带层级），
+ * 先按层级把缺的目录补出来（后端 mkdir 已改成 MkdirAll，可一次补多级），再逐个传文件。
+ */
+  const uploadBatch = async (
+    picked: { file: File; relativePath: string }[],
+    target: string
+  ) => {
+    const dirs = new Set<string>();
+    for (const p of picked) {
+      const slash = p.relativePath.lastIndexOf("/");
+      if (slash <= 0) continue;
+      const parts = p.relativePath.slice(0, slash).split("/");
+      let acc = "";
+      for (const seg of parts) {
+        acc = acc ? `${acc}/${seg}` : seg;
+        dirs.add(acc);
+      }
+    }
+    const dirList = [...dirs].sort(
+      (a, b) => a.split("/").length - b.split("/").length
+    );
+    const total = dirList.length + picked.length;
+    let done = 0;
+    const key = `upload-${Date.now()}`;
+    const tick = (content: string) =>
+      message.open({ key, type: "loading", content, duration: 0 });
+
+    tick(`准备上传 0/${total}`);
+    let ok = 0;
+    try {
+      for (const d of dirList) {
+        await mkdir(connId, joinPath(target, d));
+        done += 1;
+        tick(`创建目录 ${done}/${total}：${d}`);
+      }
+      for (const p of picked) {
+        try {
+          const base64 = await readAsBase64(p.file);
+          await uploadFile(connId, joinPath(target, p.relativePath), base64);
+          ok += 1;
+        } catch (err) {
+          toastError(`上传失败：${p.relativePath}`, err);
+        }
+        done += 1;
+        tick(`上传中 ${done}/${total}：${p.relativePath}`);
+      }
+      message.open({
+        key,
+        type: ok === picked.length ? "success" : "warning",
+        content:
+          ok === picked.length
+            ? `已上传 ${ok} 个文件`
+            : `已上传 ${ok}/${picked.length} 个文件，其余失败`,
+        duration: 2.5,
+      });
+    } catch (e) {
+      message.destroy(key);
+      toastError("上传中断", e);
+    } finally {
+      await refresh(target);
+    }
+  };
+
+  const handleUpload = (dirMode = false) => {
     const input = document.createElement("input");
     input.type = "file";
-    input.onchange = (e) => {
-      const file = (e.target as HTMLInputElement).files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const base64 = String(reader.result).split(",")[1] ?? "";
-        uploadFile(connId, join(path, file.name), base64)
-          .then(() => {
-            message.success("上传完成");
-            load(path);
-          })
-          .catch((e) => {
-            toastError("上传失败", e);
-          });
-      };
-      reader.readAsDataURL(file);
+    input.multiple = true;
+    if (dirMode) {
+      // Chrome/Edge/WebView2 与 Firefox 50+/Safari 11.1+ 都认这个非标准属性；
+      // 选中目录后每个 File 的 webkitRelativePath 就是 "目录/子目录/文件名"。
+      input.setAttribute("webkitdirectory", "");
+      input.setAttribute("directory", "");
+    }
+    input.onchange = async (e) => {
+      const list = Array.from((e.target as HTMLInputElement).files ?? []);
+      if (!list.length) return;
+      await uploadBatch(
+        list.map((f) => ({
+          file: f,
+          relativePath: dirMode ? f.webkitRelativePath || f.name : f.name,
+        })),
+        dirRef.current
+      );
     };
     input.click();
   };
 
   const handleDownload = (f: FileInfo) => {
-    const full = join(path, f.name);
+    const full = joinPath(dir, f.name);
     downloadFile(connId, full)
       .then((r) => {
         const blob = base64ToBlob(r.content);
@@ -289,132 +553,211 @@ function FileManager({ connId }: { connId: string }) {
         a.click();
         URL.revokeObjectURL(url);
       })
-      .catch((e) => {
-        toastError("下载失败", e);
-      });
+      .catch((e) => toastError("下载失败", e));
   };
 
   return (
-    <div className="flex h-full gap-2">
-      {/* 文件列表：宽度可拖、可收起 */}
-      <ResizableAside
-        flush
-        defaultWidth={320}
-        minWidth={200}
-        maxWidth={560}
-        persistKey="omni.pane.sftp"
-        className="flex flex-col rounded-lg border border-line bg-surface-panel"
-      >
-        <div className="flex items-center gap-2 border-b border-line px-3 py-2">
-          <Button size="small" type="text" onClick={goUp} icon={<ArrowUp className="h-4 w-4" />} />
-          <span className="truncate font-mono text-sm text-content">{path}</span>
+    <div className="flex h-full flex-col gap-2">
+      {/* 通栏功能条：横跨左侧目录树和右侧文件列表 */}
+      <div className="flex shrink-0 items-center gap-1 rounded-lg border border-line bg-surface-panel px-2 py-1.5">
+        <Button
+          size="small"
+          type="text"
+          icon={<ArrowUp className="h-4 w-4" />}
+          disabled={dir === "/"}
+          onClick={goUp}
+          title="上级目录"
+        />
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden font-mono text-xs">
+          {crumbs.map((c, i) => (
+            <Fragment key={c.path}>
+              {/* 根节点自己就是「/」，后面不再重复画分隔符 */}
+              {i > 1 && <span className="shrink-0 text-content-faint">/</span>}
+              <button
+                type="button"
+                title={c.path}
+                onClick={() => {
+                  if (c.path !== dir) void selectDir(c.path);
+                }}
+                className={`max-w-[180px] shrink-0 truncate rounded px-1 py-0.5 ${
+                  c.path === dir
+                    ? "cursor-default font-medium text-content"
+                    : "cursor-pointer text-content-muted hover:bg-surface-raised hover:text-content"
+                }`}
+              >
+                {c.name}
+              </button>
+            </Fragment>
+          ))}
           <Button
+            className="shrink-0"
             size="small"
             type="text"
-            icon={<Upload className="h-4 w-4" />}
-            onClick={handleUpload}
-            title="上传文件"
+            icon={<Copy className="h-3.5 w-3.5" />}
+            onClick={() => void copyPath()}
+            title="复制当前路径"
           />
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
           <Button
-            className="ml-auto"
             size="small"
             type="text"
             icon={<FolderPlus className="h-4 w-4" />}
             onClick={() => setMkdirVisible(true)}
             title="新建目录"
           />
+          <Button size="small" type="text" icon={<Upload className="h-4 w-4" />} onClick={() => handleUpload(false)}>
+            上传
+          </Button>
+          <Button
+            size="small"
+            type="text"
+            icon={<FolderUp className="h-4 w-4" />}
+            onClick={() => handleUpload(true)}
+            title="上传目录（保留子目录结构）"
+          />
+          <Button
+            size="small"
+            type="text"
+            icon={<RotateCw className="h-4 w-4" />}
+            onClick={refreshAll}
+            title="刷新"
+          />
         </div>
+      </div>
+
+      <div className="flex min-h-0 flex-1 gap-2">
+      {/* 左：目录树 */}
+      <ResizableAside
+        flush
+        defaultWidth={220}
+        minWidth={160}
+        maxWidth={380}
+        persistKey="omni.pane.sftp.tree"
+        className="flex flex-col rounded-lg border border-line bg-surface-panel"
+      >
+        <div ref={treeBoxRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-1 py-2 text-sm">
+          <Tree
+            blockNode
+            selectedKeys={[dir]}
+            expandedKeys={expanded}
+            onExpand={(keys) => setExpanded(keys.map(String))}
+            onSelect={(keys) => {
+              const k = keys[0];
+              if (k) void selectDir(String(k));
+            }}
+            loadData={(node) =>
+              fetchDir(String(node.key))
+                .then(() => undefined)
+                .catch((e) => toastError("加载目录失败", e))
+            }
+            treeData={treeData}
+          />
+        </div>
+      </ResizableAside>
+
+      {/* 中：当前目录内容 */}
+      <div className="flex min-w-0 flex-1 flex-col rounded-lg border border-line bg-surface-panel">
+        <div className="grid grid-cols-[minmax(0,1fr)_88px_132px] gap-2 border-b border-line px-3 py-1 text-[11px] text-content-faint">
+          <span>名称</span>
+          <span className="text-right">大小</span>
+          <span className="text-right">修改时间</span>
+        </div>
+
         <div className="min-h-0 flex-1 overflow-auto">
           {files.map((f) => (
             <div
               key={f.name}
-              className="group flex cursor-pointer items-center gap-2 px-3 py-1.5 text-sm text-content hover:bg-surface-raised"
-              onDoubleClick={() => openEntry(f)}
+              className="group relative grid cursor-default grid-cols-[minmax(0,1fr)_88px_132px] items-center gap-2 px-3 py-1.5 text-sm text-content hover:bg-surface-raised"
+              onDoubleClick={() => (f.isDir ? void selectDir(joinPath(dir, f.name)) : openFile(f))}
             >
-              {f.isDir ? (
-                <Folder className="h-4 w-4 shrink-0 text-warning" />
-              ) : (
-                <FileText className="h-4 w-4 shrink-0 text-primary-light" />
-              )}
-              <span className="truncate" onClick={() => openEntry(f)}>
-                {f.name}
+              <span className="flex min-w-0 items-center gap-2">
+                {f.isDir ? (
+                  <Folder className="h-4 w-4 shrink-0 text-warning" />
+                ) : (
+                  <FileText className="h-4 w-4 shrink-0 text-primary-light" />
+                )}
+                <span className="truncate">{f.name}</span>
               </span>
-              {!f.isDir && (
-                <button
-                  type="button"
-                  onClick={() => handleDownload(f)}
-                  className="ml-auto hidden h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint hover:text-content group-hover:flex"
-                  aria-label="下载"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setRenameTarget(join(path, f.name));
-                  setRenameName(f.name);
-                }}
-                className="hidden h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint hover:text-content group-hover:flex"
-                aria-label="重命名"
-              >
-                <Pencil className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setChmodTarget(join(path, f.name));
-                  setChmodMode("755");
-                }}
-                className="hidden h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint hover:text-content group-hover:flex"
-                aria-label="权限"
-              >
-                <Shield className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => remove(f)}
-                className="hidden h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint hover:text-danger group-hover:flex"
-                aria-label="删除"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-              <span className="ml-1 font-mono text-xs text-content-faint">
+              <span className="text-right font-mono text-[11px] text-content-faint">
                 {f.isDir ? "" : formatSize(f.size)}
+              </span>
+              <span className="text-right font-mono text-[11px] text-content-faint">
+                {formatTime(f.modTime)}
+              </span>
+              <span className="pointer-events-none absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded bg-surface-panel px-1 opacity-0 shadow-panel group-hover:pointer-events-auto group-hover:opacity-100">
+                {!f.isDir && (
+                  <IconBtn icon={Pencil} title="编辑" onClick={() => openFile(f)} />
+                )}
+                {!f.isDir && (
+                  <IconBtn icon={Download} title="下载" onClick={() => handleDownload(f)} />
+                )}
+                <IconBtn
+                  icon={TextCursorInput}
+                  title="重命名"
+                  onClick={() => {
+                    setRenameTarget(joinPath(dir, f.name));
+                    setRenameName(f.name);
+                  }}
+                />
+                <IconBtn
+                  icon={Shield}
+                  title="权限"
+                  onClick={() => {
+                    setChmodTarget(joinPath(dir, f.name));
+                    setChmodMode("755");
+                  }}
+                />
+                <IconBtn icon={Trash2} title="删除" danger onClick={() => remove(f)} />
               </span>
             </div>
           ))}
-        </div>
-      </ResizableAside>
-
-      {/* 编辑区 */}
-      <div className="flex min-w-0 flex-1 flex-col rounded-lg border border-line bg-surface-panel">
-        {editing ? (
-          <>
-            <div className="flex items-center gap-2 border-b border-line px-3 py-2">
-              <span className="truncate font-mono text-sm text-content">{editing}</span>
-              <Button
-                className="ml-auto"
-                size="small"
-                type="primary"
-                icon={<Save className="h-4 w-4" />}
-                onClick={save}
-              >
-                保存
-              </Button>
+          {files.length === 0 && (
+            <div className="px-3 py-6 text-center text-xs text-content-faint">
+              {loading ? "加载中…" : "空目录"}
             </div>
-            <textarea
-              value={content}
-              onChange={(e) => setContent(e.target.value)}
-              className="min-h-0 flex-1 resize-none bg-transparent p-3 font-mono text-sm text-content outline-none"
-              spellCheck={false}
+          )}
+        </div>
+      </div>
+
+      {/* 右：编辑器（双击文件后出现） */}
+      {editing && (
+        <div className="flex min-w-0 flex-1 flex-col rounded-lg border border-line bg-surface-panel">
+          <div className="flex items-center gap-2 border-b border-line px-3 py-2">
+            <FileText className="h-3.5 w-3.5 shrink-0 text-primary-light" />
+            <span className="truncate font-mono text-xs text-content" title={editing.path}>
+              {editing.path}
+              {dirty && <span className="ml-1 text-warning">●</span>}
+            </span>
+            <Button
+              className="ml-auto"
+              size="small"
+              type="primary"
+              icon={<Save className="h-3.5 w-3.5" />}
+              loading={saving}
+              onClick={save}
+            >
+              保存
+            </Button>
+            <Button
+              size="small"
+              type="text"
+              icon={<X className="h-3.5 w-3.5" />}
+              onClick={closeEditor}
+              title="关闭"
             />
-          </>
-        ) : (
-          <div className="flex h-full items-center justify-center text-sm text-content-faint">
-            双击文件进行编辑
           </div>
-        )}
+          <textarea
+            value={editing.content}
+            onChange={(e) => {
+              setEditing({ ...editing, content: e.target.value });
+              setDirty(true);
+            }}
+            className="min-h-0 flex-1 resize-none bg-transparent p-3 font-mono text-xs text-content outline-none"
+            spellCheck={false}
+          />
+        </div>
+      )}
       </div>
 
       <Modal
@@ -458,14 +801,130 @@ function FileManager({ connId }: { connId: string }) {
       >
         <Input value={chmodMode} onChange={(e) => setChmodMode(e.target.value)} placeholder="八进制权限，如 755" />
       </Modal>
+
+      <Modal
+        open={copyOpen}
+        title="复制路径"
+        onCancel={() => setCopyOpen(false)}
+        footer={<Button onClick={() => setCopyOpen(false)}>关闭</Button>}
+      >
+        <Input
+          value={dir}
+          readOnly
+          autoFocus
+          onFocus={(e) => e.currentTarget.select()}
+        />
+        <div className="mt-2 text-xs text-content-faint">
+          当前环境不允许直接写剪贴板，路径已选中，按 Ctrl+C 复制即可。
+        </div>
+      </Modal>
     </div>
   );
 }
 
+function IconBtn({
+  icon: Icon,
+  title,
+  onClick,
+  danger,
+}: {
+  icon: LucideIcon;
+  title: string;
+  onClick: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      onClick={onClick}
+      className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint hover:bg-surface-raised ${
+        danger ? "hover:text-danger" : "hover:text-content"
+      }`}
+    >
+      <Icon className="h-3.5 w-3.5" />
+    </button>
+  );
+}
+
+/* ---------------------------------- 工具 ---------------------------------- */
+
+function joinPath(base: string, name: string) {
+  return base === "/" ? `/${name}` : `${base}/${name}`;
+}
+
+function parentOf(p: string) {
+  if (p === "/") return "/";
+  const i = p.lastIndexOf("/");
+  return i <= 0 ? "/" : p.slice(0, i);
+}
+
+/** "/var/lib/docker" → ["/", "/var", "/var/lib", "/var/lib/docker"] */
+function ancestorsOf(p: string) {
+  const out = ["/"];
+  let acc = "";
+  for (const seg of p.split("/").filter(Boolean)) {
+    acc += `/${seg}`;
+    out.push(acc);
+  }
+  return out;
+}
+
+function sortEntries(list: FileInfo[]) {
+  return [...list].sort((a, b) =>
+    a.isDir === b.isDir
+      ? a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true })
+      : a.isDir
+        ? -1
+        : 1
+  );
+}
+
 function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+function formatTime(ms: number): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 写剪贴板：内嵌 WebView 常拒绝 navigator.clipboard，退回 execCommand，失败再让调用方弹窗兜底。 */
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // 走降级
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function readAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
 }
 
 function base64ToBlob(base64: string): Blob {
