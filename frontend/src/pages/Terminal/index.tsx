@@ -33,8 +33,13 @@ import {
   mkdir,
   renameFile,
   chmodFile,
-  uploadFile,
-  downloadFile,
+  uploadChunk,
+  uploadStat,
+  finishUpload,
+  OffsetMismatchError,
+  isDesktop,
+  downloadUrl,
+  downloadTo,
   terminalWsUrl,
 } from "../../api/ssh";
 import type { FileInfo } from "../../api/ssh";
@@ -601,6 +606,59 @@ function FileManager({ connId }: { connId: string }) {
       .catch((e) => toastError("权限修改失败", e));
   };
 
+  /** 单块 8MB：千兆内网约 0.1s，5Mbps 家宽上行约 13s，单块失败重传代价可接受。 */
+  const CHUNK_SIZE = 8 * 1024 * 1024;
+
+  /**
+   * 分块上传单个文件：先写远端 x.part，全部字节到齐后原子换名成 x。
+   * 开传前查一次 .part 大小，命中就从中断处续传；要求 .part 是块大小的整数倍，
+   * 否则说明上次写残了，从 0 重来（offset=0 的首块会直接截断重建）。
+   */
+  const uploadOneFile = async (
+    file: File,
+    remote: string,
+    onProgress: (sent: number) => void
+  ) => {
+    const tmp = `${remote}.part`;
+    let offset = 0;
+    try {
+      const st = await uploadStat(connId, tmp);
+      if (st.size > 0 && st.size < file.size && st.size % CHUNK_SIZE === 0) {
+        offset = st.size;
+      }
+    } catch {
+      offset = 0;
+    }
+    onProgress(offset);
+
+    if (file.size === 0) {
+      await uploadChunk(connId, tmp, new Blob([]), 0, 0);
+      await finishUpload(connId, tmp, remote);
+      return;
+    }
+
+    let resets = 0;
+    while (offset < file.size) {
+      try {
+        const blob = file.slice(offset, Math.min(offset + CHUNK_SIZE, file.size));
+        const r = await uploadChunk(connId, tmp, blob, offset, file.size);
+        offset = r.size;
+        onProgress(offset);
+      } catch (e) {
+        // 远端大小与 offset 漂移（上次写了一半 / 别人也在写）：重查后对齐重来，最多自愈一次。
+        if (e instanceof OffsetMismatchError && resets < 1) {
+          resets += 1;
+          const st = await uploadStat(connId, tmp);
+          offset = st.size < file.size && st.size % CHUNK_SIZE === 0 ? st.size : 0;
+          onProgress(offset);
+          continue;
+        }
+        throw e;
+      }
+    }
+    await finishUpload(connId, tmp, remote);
+  };
+
   /**
  * 上传一批文件到 target。relativePath 形如 "proj/src/main.go"（目录上传时带层级），
  * 先按层级把缺的目录补出来（后端 mkdir 已改成 MkdirAll，可一次补多级），再逐个传文件。
@@ -628,6 +686,7 @@ function FileManager({ connId }: { connId: string }) {
     const key = `upload-${Date.now()}`;
     const tick = (content: string) =>
       message.open({ key, type: "loading", content, duration: 0 });
+    const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
 
     tick(`准备上传 0/${total}`);
     let ok = 0;
@@ -639,8 +698,17 @@ function FileManager({ connId }: { connId: string }) {
       }
       for (const p of picked) {
         try {
-          const base64 = await readAsBase64(p.file);
-          await uploadFile(connId, joinPath(target, p.relativePath), base64);
+          let lastPaint = 0;
+          await uploadOneFile(p.file, joinPath(target, p.relativePath), (sent) => {
+            const now = Date.now();
+            // 小文件（一块以内）只在结束时刷一次，大文件 120ms 节流，别把 message 刷爆。
+            if (now - lastPaint < 120 && sent < p.file.size) return;
+            lastPaint = now;
+            const pct = p.file.size ? ((sent / p.file.size) * 100).toFixed(1) : "100";
+            tick(
+              `上传中 ${pct}% · ${mb(sent)}/${mb(p.file.size)} MB · ${done + 1}/${total}：${p.relativePath}`
+            );
+          });
           ok += 1;
         } catch (err) {
           toastError(`上传失败：${p.relativePath}`, err);
@@ -689,19 +757,45 @@ function FileManager({ connId }: { connId: string }) {
     input.click();
   };
 
+  /**
+   * 下载按环境分流：
+   * - 桌面壳：让本机引擎把文件流式写到用户下载目录，拿到真实路径后提示；
+   * - 浏览器：给 <a download> 直链，由浏览器下载管理器接管（进度、暂停都是原生的）。
+   */
   const handleDownload = (f: FileInfo) => {
     const full = joinPath(dir, f.name);
-    downloadFile(connId, full)
-      .then((r) => {
-        const blob = base64ToBlob(r.content);
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = f.name;
-        a.click();
-        URL.revokeObjectURL(url);
-      })
-      .catch((e) => toastError("下载失败", e));
+    if (isDesktop()) {
+      const key = `dl-${Date.now()}`;
+      message.open({ key, type: "loading", content: `正在下载 ${f.name}…`, duration: 0 });
+      downloadTo(connId, full)
+        .then((r) => {
+          const size =
+            r.size === 0
+              ? "0 B"
+              : r.size >= 1024 * 1024
+                ? `${(r.size / 1024 / 1024).toFixed(1)} MB`
+                : `${Math.max(1, Math.round(r.size / 1024))} KB`;
+          message.open({
+            key,
+            type: "success",
+            content:
+              r.resumed > 0
+                ? `已保存到 ${r.path}（${size}，从 ${(r.resumed / 1024 / 1024).toFixed(1)} MB 处续传）`
+                : `已保存到 ${r.path}（${size}）`,
+            duration: 4,
+          });
+        })
+        .catch((e) => {
+          message.destroy(key);
+          toastError("下载失败", e);
+        });
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = downloadUrl(connId, full);
+    a.download = f.name;
+    a.rel = "noopener";
+    a.click();
   };
 
   return (
@@ -1064,22 +1158,4 @@ async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function readAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
-
-function base64ToBlob(base64: string): Blob {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes]);
 }

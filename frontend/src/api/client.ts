@@ -5,8 +5,11 @@ const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 // HTTP 客户端：Tauri 端直连 sidecar(127.0.0.1:18000)，Web 端走 vite 代理/同源。
+// 大文件分块上传用 fetch 直传 Blob 字节流，需要拿到同一套基址。
+export const API_BASE = isTauri ? "http://127.0.0.1:18000/api" : "/api";
+
 export const http = axios.create({
-  baseURL: isTauri ? "http://127.0.0.1:18000/api" : "/api",
+  baseURL: API_BASE,
   timeout: 30000,
 });
 

@@ -197,8 +197,16 @@ func withAuth(a *auth.Service, next http.Handler) http.Handler {
 			return
 		}
 		authHeader := r.Header.Get("Authorization")
+		token := ""
 		if len(authHeader) > 7 && authHeader[:7] == "Bearer " {
-			if _, ok := a.Validate(authHeader[7:]); ok {
+			token = authHeader[7:]
+		}
+		// 下载直链（<a href>）带不了请求头，只在这类场景用 ?token= 兜底。
+		if token == "" {
+			token = r.URL.Query().Get("token")
+		}
+		if token != "" {
+			if _, ok := a.Validate(token); ok {
 				next.ServeHTTP(w, r)
 				return
 			}
