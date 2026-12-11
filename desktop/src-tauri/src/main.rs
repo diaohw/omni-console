@@ -10,13 +10,11 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().expect("无法获取应用数据目录");
-            let db_path = data_dir.join("omni-console.db");
-            let db_arg = db_path.to_string_lossy().to_string();
-
+            // 存储与部署参数交给引擎自己的 config.ini（%APPDATA%\omni-console\config.ini），
+            // 桌面端只覆盖 mode/addr：sidecar 模式不鉴权，端口固定 18000 供前端直连。
             let sidecar = app.shell().sidecar("omni-engine").expect("引擎 sidecar 未找到");
             let (mut rx, child) = sidecar
-                .args(["--addr", "127.0.0.1:18000", "--db", &db_arg])
+                .args(["--mode", "sidecar", "--addr", "127.0.0.1:18000"])
                 .spawn()
                 .expect("引擎 sidecar 启动失败");
 

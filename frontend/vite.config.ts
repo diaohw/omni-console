@@ -39,7 +39,10 @@ function codingameSubpathResolver(): Plugin {
         const candidate = base + ext;
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
           const query = queryParts.length ? "?" + queryParts.join("?") : "";
-          return candidate + query;
+          // 必须回正斜杠：Vite 自身解析出的 id 都是 posix 形式，
+          // 这里若返回 Windows 反斜杠路径，同一个文件会同时以 'E:\a\b.js' 与 'E:/a/b.js'
+          // 两个 id 进入模块图，被打包两份（monaco 的 registry 因此重复注册）。
+          return candidate.replace(/\\/g, "/") + query;
         }
       }
       return null;
