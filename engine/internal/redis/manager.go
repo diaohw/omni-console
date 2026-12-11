@@ -913,6 +913,11 @@ func (m *Manager) Exec(ctx context.Context, cfg *conn.ConnConfig, args []string)
 		cmdArgs[i] = a
 	}
 	res, err := c.Do(ctx, cmdArgs...).Result()
+	// 「键/字段不存在」不是执行失败：GET 空键、ZSCORE 空成员都会返回 redis.Nil，
+	// 当成 null 结果交给前端，别让它变成 500。
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
 	// 控制台敲的写命令同样要作废快照，否则页面还显示旧数据
 	if err == nil {
 		m.invalidateByCommand(cfg, args)

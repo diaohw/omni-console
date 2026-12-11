@@ -117,8 +117,6 @@ const STRING_CHUNK = STRING_EDIT_LIMIT;
 const DEFAULT_PAGE_SIZE = 20;
 /** 每页条数可选项。 */
 const PAGE_SIZES = [20, 50, 100, 200];
-/** 短值（可双击行内直接改）的长度/行数门槛。 */
-const QUICK_EDIT_MAX = 512;
 /** 单条编辑面板宽度记忆键。 */
 const PANEL_WIDTH_KEY = "omni-console.redis.panelWidth";
 /** 单条编辑面板宽度：默认给足（大 JSON 一屏能看更多行），仍可拖拽微调。 */
@@ -1314,7 +1312,6 @@ function CollectionView({
   const [cached, setCached] = useState(Boolean(kv.cached));
   const [loading, setLoading] = useState(false);
   const [panel, setPanel] = useState<Row | null>(null);
-  const [quick, setQuick] = useState<{ row: Row; text: string } | null>(null);
   const [keyword, setKeyword] = useState("");
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<SearchHit[] | null>(null);
@@ -1323,11 +1320,7 @@ function CollectionView({
     truncated: boolean;
     ms: number;
   } | null>(null);
-  // hash 字段名就地改名：点字段名进编辑态，回车提交（HDEL 旧 + HSET 新）
-  const [fieldEdit, setFieldEdit] = useState<{ row: Row; text: string } | null>(null);
-  // zset 的 score 就地改：点分数进编辑态，回车提交（ZADD key XX score member）
-  const [scoreEdit, setScoreEdit] = useState<{ row: Row; text: string } | null>(null);
-  // hash 新增字段：在列表顶部新起一行填字段名和值
+  // hash 新增字段：在列表顶部新起一行填字段名和值（新建一条，不是在左侧改已有行）
   const [newField, setNewField] = useState<{ field: string; value: string } | null>(null);
 
   // 父组件给的 kv 就是第 0 页，换键/换库时按它的内容重置本地分页状态
@@ -1340,11 +1333,9 @@ function CollectionView({
     setHasMore(Boolean(kv.hasMore));
     setSid(kv.sid ?? "");
     setPanel(null);
-    setQuick(null);
     setKeyword("");
     setHits(null);
     setSearchMeta(null);
-    setFieldEdit(null);
     setNewField(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kv.key, kv.type, db, reloadTick]);
@@ -1423,101 +1414,10 @@ function CollectionView({
     setSearchMeta(null);
   };
 
-  /** 就地改 zset 的分数：只接受十进制数字，改完只影响这一条 */
-  const applyScore = async (r: Row, text: string) => {
-    const v = text.trim();
-    if (!v) {
-      message.warning("分数不能为空");
-      return;
-    }
-    if (!isScore(v)) {
-      message.warning("分数只能是数字，比如 12、-3.5、1e3");
-      return;
-    }
-    if (v === (r.score ?? "")) {
-      setScoreEdit(null);
-      return;
-    }
-    if (r.clipped) {
-      message.warning("这个成员超过 64 KB 已被截断，在列表里改分数会写错成员，请用命令行 ZADD");
-      return;
-    }
-    try {
-      const res = await execRedis(connId, ["ZADD", kv.key, "XX", v, r.raw], db);
-      if (!Number(res.result)) {
-        message.warning("这个成员已不在集合里，刷新后再试");
-      } else {
-        message.success(`分数已改为 ${v}`);
-      }
-      setScoreEdit(null);
-      void reloadCurrent();
-      onRefresh();
-    } catch (e) {
-      toastError("改分数失败", e);
-    }
-  };
+  const hasScore = kv.type === "zset";
+  const hasField = kv.type === "hash";
 
-  const elementPayload = (row: Row, value: string, score?: string) => ({
-    key: kv.key,
-    type: kv.type,
-    index: kv.type === "list" ? row.index - 1 : undefined,
-    field: kv.type === "hash" ? row.left : undefined,
-    member: kv.type === "set" || kv.type === "zset" ? row.raw : undefined,
-    value,
-    score: kv.type === "zset" ? Number(score || row.score || 0) : undefined,
-  });
-
-  const saveQuick = async () => {
-    if (!quick) return;
-    try {
-      await setElement(connId, elementPayload(quick.row, quick.text), db);
-      message.success("已保存");
-      setQuick(null);
-      void reloadCurrent();
-      onRefresh();
-    } catch (e) {
-      toastError("保存失败", e);
-    }
-  };
-
-  /** 字段改名：服务端 HGET→HSET→HDEL，值不经前端，所以单条多大都能改。 */
-  const applyFieldRename = async (row: Row, nextName: string) => {
-    const old = row.left;
-    const name = nextName.trim();
-    if (!name) {
-      message.warning("字段名不能为空");
-      return;
-    }
-    if (name === old) {
-      setFieldEdit(null);
-      return;
-    }
-    try {
-      const dup = Number((await execRedis(connId, ["HEXISTS", kv.key, name], db)).result) === 1;
-      if (dup) {
-        const ok = await new Promise<boolean>((resolve) => {
-          modal.confirm({
-            title: `字段 ${name} 已存在`,
-            content: "继续会用当前这条的值覆盖它，原字段被删除，且不可撤销。",
-            okText: "覆盖",
-            okType: "danger",
-            cancelText: "取消",
-            onOk: () => resolve(true),
-            onCancel: () => resolve(false),
-          });
-        });
-        if (!ok) return;
-      }
-      const r = await renameHashField(connId, kv.key, old, name, db);
-      message.success(`字段已改名为 ${name}（搬迁 ${formatBytes(r.bytes)}）`);
-      setFieldEdit(null);
-      void reloadCurrent();
-      onRefresh();
-    } catch (e) {
-      toastError("字段改名失败", e);
-    }
-  };
-
+  /** 新增 hash 字段（新建一条，值可以先留空，之后在右侧面板里补）。 */
   const addHashField = async () => {
     if (!newField) return;
     const name = newField.field.trim();
@@ -1540,10 +1440,6 @@ function CollectionView({
       toastError("新增字段失败", e);
     }
   };
-
-  const canQuickEdit = (r: Row) => r.raw.length <= QUICK_EDIT_MAX && !r.raw.includes("\n");
-  const hasScore = kv.type === "zset";
-  const hasField = kv.type === "hash";
 
   const displayRows: Row[] = hits
     ? hits.map((h) => ({
@@ -1721,117 +1617,43 @@ function CollectionView({
   function renderRows() {
     const body = displayRows.map((r, i) => {
       const active = panel && panel.index === r.index && panel.left === r.left;
-      const editingField = fieldEdit && fieldEdit.row.index === r.index && fieldEdit.row.left === r.left;
+      // 左侧只负责看：整行就是「打开右侧面板」的按钮，字段名/分数都不在这里改
       return (
         <div
           key={`${r.index}-${r.left}-${i}`}
-          className={`flex w-full items-start gap-3 border-b border-line-subtle px-3 py-1.5 text-left transition-colors last:border-b-0 ${
+          role="button"
+          tabIndex={0}
+          title="点击在右侧编辑这一条"
+          onClick={() => setPanel(r)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") setPanel(r);
+          }}
+          className={`flex w-full cursor-pointer items-start gap-3 border-b border-line-subtle px-3 py-1.5 text-left transition-colors last:border-b-0 ${
             active ? "bg-primary/10" : "hover:bg-surface-raised"
           }`}
         >
           <span className="w-10 shrink-0 pt-0.5 text-right font-mono text-2xs leading-5 text-content-faint">
             {r.index}
           </span>
-          {hasScore &&
-            (scoreEdit && scoreEdit.row.index === r.index && scoreEdit.row.left === r.left ? (
-              <span className="w-20 shrink-0">
-                <Input
-                  size="small"
-                  autoFocus
-                  value={scoreEdit.text}
-                  inputMode="decimal"
-                  className="font-mono"
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    // 只放行数字、小数点、正负号，Redis 的 inf 不开放
-                    if (v === "" || /^[+-]?[\d.eE+-]*$/.test(v)) setScoreEdit({ row: r, text: v });
-                  }}
-                  onPressEnter={() => void applyScore(r, scoreEdit.text)}
-                  onBlur={() => setScoreEdit(null)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") setScoreEdit(null);
-                  }}
-                />
-              </span>
-            ) : (
-              <button
-                type="button"
-                title={`${r.score ?? ""} · 点一下改分数（只能是数字）`}
-                onClick={() => {
-                  setScoreEdit({ row: r, text: r.score ?? "" });
-                  setQuick(null);
-                }}
-                className="w-20 shrink-0 cursor-text truncate pt-0.5 text-right font-mono text-xs text-primary-light underline decoration-dotted decoration-primary-light/30 underline-offset-2 hover:decoration-primary-light"
-              >
-                {r.score}
-              </button>
-            ))}
-          {hasField &&
-            (editingField ? (
-              <span className="w-[30%] min-w-[104px] max-w-[240px] shrink-0">
-                <Input
-                  size="small"
-                  autoFocus
-                  value={fieldEdit.text}
-                  className="font-mono"
-                  onChange={(e) => setFieldEdit({ row: r, text: e.target.value })}
-                  onPressEnter={() => void applyFieldRename(r, fieldEdit.text)}
-                  onBlur={() => setFieldEdit(null)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") setFieldEdit(null);
-                  }}
-                />
-              </span>
-            ) : (
-              <button
-                type="button"
-                title={`${r.left} · 点一下改字段名`}
-                onClick={() => {
-                  // 只切到改名态，右侧值面板保持打开：两件事互不联动，由用户自己决定关不关
-                  setFieldEdit({ row: r, text: r.left });
-                  setQuick(null);
-                }}
-                className="w-[30%] min-w-[104px] max-w-[240px] shrink-0 cursor-text truncate pt-0.5 text-left font-mono text-xs text-content-muted underline decoration-dotted decoration-content-faint/50 underline-offset-2 hover:text-primary hover:decoration-primary"
-              >
-                {r.left}
-              </button>
-            ))}
-          <button
-            type="button"
-            onClick={() => {
-              setPanel(r);
-              setQuick(null);
-            }}
-            onDoubleClick={() => {
-              if (!canQuickEdit(r)) return;
-              setQuick({ row: r, text: r.raw });
-            }}
-            title={canQuickEdit(r) ? "单击在右侧编辑，双击行内改" : "点击在右侧编辑这一条"}
-            className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 text-left"
-          >
-            {quick && quick.row.index === r.index && quick.row.left === r.left ? (
-              <span className="min-w-0 flex-1">
-                <Input
-                  size="small"
-                  autoFocus
-                  value={quick.text}
-                  onChange={(e) => setQuick({ ...quick, text: e.target.value })}
-                  onPressEnter={() => void saveQuick()}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") setQuick(null);
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                />
-              </span>
-            ) : (
-              <span
-                className="min-w-0 flex-1 truncate pt-0.5 font-mono text-xs leading-5 text-content"
-                title={r.right}
-              >
-                {r.right}
-              </span>
-            )}
-          </button>
+          {hasScore && (
+            <span
+              className="w-28 shrink-0 truncate pt-0.5 text-right font-mono text-xs leading-5 text-content-muted"
+              title={r.score}
+            >
+              {r.score}
+            </span>
+          )}
+          {hasField && (
+            <span
+              className="w-[30%] min-w-[104px] max-w-[240px] shrink-0 truncate pt-0.5 text-left font-mono text-xs leading-5 text-content-muted"
+              title={r.left}
+            >
+              {r.left}
+            </span>
+          )}
+          <span className="min-w-0 flex-1 truncate pt-0.5 font-mono text-xs leading-5 text-content" title={r.right}>
+            {r.right}
+          </span>
         </div>
       );
     });
@@ -1855,15 +1677,20 @@ function ElementPanel({
   onCancel: () => void;
   onSaved: () => void;
 }) {
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const initial = row.clipped ? null : formatForEditor(row.raw);
   const [text, setText] = useState(initial?.value ?? row.raw);
   const [language, setLanguage] = useState<"json" | "plaintext">(initial?.language ?? "plaintext");
   const [note, setNote] = useState<string | null>(initial?.note ?? null);
   // 原值长度：格式化后比原文大时提示一下，免得静默把 2 MB 写成 2.6 MB
   const [rawSize, setRawSize] = useState(row.raw.length);
+  // 编辑器打开时的内容：只改名/只改分数时不再把值写回，避免顺手把紧凑 JSON 改成格式化版
+  const [initText, setInitText] = useState(initial?.value ?? row.raw);
   const [score, setScore] = useState(row.score ?? "");
   const scoreOk = kv.type !== "zset" || isScore(score);
+  // hash 的字段名也在这里改：改了就整条搬到新名字（值不动），值仍可同时编辑
+  const [field, setField] = useState(row.left);
+  const fieldOk = kv.type !== "hash" || field.trim() !== "";
   const [saving, setSaving] = useState(false);
   const [fetching, setFetching] = useState(false);
   // 不允许保存的原因（截断内容写回 Redis 会毁数据）
@@ -1917,6 +1744,7 @@ function ElementPanel({
         const f = formatForEditor(r.value);
         setRawSize(r.value.length);
         setText(f.value);
+        setInitText(f.value);
         setLanguage(f.language);
         setNote(f.note);
         if (r.truncated) {
@@ -1956,12 +1784,7 @@ function ElementPanel({
     document.body.style.userSelect = "none";
   };
 
-  const title =
-    kv.type === "hash"
-      ? `字段 ${row.left}`
-      : kv.type === "zset"
-        ? `第 ${row.index} 个成员`
-        : `第 ${row.index} 项`;
+  const title = kv.type === "zset" ? `第 ${row.index} 个成员` : `第 ${row.index} 项`;
 
   /** 手动格式化：不在输入时自动做，否则大文档每敲一个字符就要重排一遍 */
   const doFormat = () => {
@@ -1979,22 +1802,61 @@ function ElementPanel({
       message.warning("分数只能是数字");
       return;
     }
+    if (!fieldOk) {
+      message.warning("字段名不能为空");
+      return;
+    }
     setSaving(true);
     try {
-      await setElement(
-        connId,
-        {
-          key: kv.key,
-          type: kv.type,
-          index: kv.type === "list" ? row.index - 1 : undefined,
-          field: kv.type === "hash" ? row.left : undefined,
-          member: kv.type === "set" || kv.type === "zset" ? row.raw : undefined,
-          value: text,
-          score: kv.type === "zset" ? Number(score) : undefined,
-        },
-        db
+      // hash 改了字段名：先整条搬到新名字（服务端 HGET→HSET→HDEL，值不经前端），再写值
+      const nextField = kv.type === "hash" ? field.trim() : undefined;
+      if (kv.type === "hash" && nextField && nextField !== row.left) {
+        const dup = Number((await execRedis(connId, ["HEXISTS", kv.key, nextField], db)).result) === 1;
+        if (dup) {
+          const ok = await new Promise<boolean>((resolve) => {
+            modal.confirm({
+              title: `字段 ${nextField} 已存在`,
+              content: "继续会用当前这条的值覆盖它，原字段被删除，且不可撤销。",
+              okText: "覆盖",
+              okType: "danger",
+              cancelText: "取消",
+              onOk: () => resolve(true),
+              onCancel: () => resolve(false),
+            });
+          });
+          if (!ok) {
+            setSaving(false);
+            return;
+          }
+        }
+        await renameHashField(connId, kv.key, row.left, nextField, db);
+      }
+      // 值没动就不写回：只改名 / 只改分数时，别顺手把紧凑 JSON 重写成格式化版
+      const valueTouched = text !== initText;
+      const scoreTouched = kv.type === "zset" && score !== (row.score ?? "");
+      if (valueTouched || scoreTouched) {
+        await setElement(
+          connId,
+          {
+            key: kv.key,
+            type: kv.type,
+            index: kv.type === "list" ? row.index - 1 : undefined,
+            field: nextField ?? (kv.type === "hash" ? row.left : undefined),
+            member: kv.type === "set" || kv.type === "zset" ? row.raw : undefined,
+            value: text,
+            score: kv.type === "zset" ? Number(score) : undefined,
+          },
+          db
+        );
+      }
+      const renamed = Boolean(kv.type === "hash" && nextField && nextField !== row.left);
+      message.success(
+        renamed
+          ? `已改名为 ${nextField}${valueTouched ? " 并保存新值" : ""}`
+          : scoreTouched
+            ? `分数已改为 ${score}`
+            : "已保存这一条"
       );
-      message.success("已保存这一条");
       onSaved();
     } catch (e) {
       toastError("保存失败", e);
@@ -2025,9 +1887,32 @@ function ElementPanel({
         <span className="h-14 w-[3px] rounded-full bg-line transition-colors group-hover:bg-primary/70" />
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="shrink-0 text-xs font-medium text-content">编辑 {title}</span>
+        <span className="shrink-0 text-xs font-medium text-content">
+          {kv.type === "hash" ? "字段名" : `编辑 ${title}`}
+        </span>
+        {kv.type === "hash" && (
+          <>
+            <Input
+              size="small"
+              value={field}
+              status={fieldOk ? undefined : "error"}
+              title="改名会把这一整条搬到新字段名，值不变；改完点保存"
+              className="shrink-0 font-mono"
+              style={{ width: 220 }}
+              onChange={(e) => setField(e.target.value)}
+              onPressEnter={() => void doSave()}
+            />
+            {!fieldOk && <span className="shrink-0 text-2xs text-danger">不能为空</span>}
+          </>
+        )}
         {kv.type === "zset" && (
           <>
+            <span
+              className="max-w-[240px] shrink-0 truncate font-mono text-xs text-content-muted"
+              title={row.raw}
+            >
+              {row.raw}
+            </span>
             <span className="ml-2 shrink-0 text-2xs text-content-faint">score</span>
             <Input
               size="small"
@@ -2059,7 +1944,7 @@ function ElementPanel({
             size="small"
             type="primary"
             loading={saving}
-            disabled={Boolean(blocked) || fetching || !scoreOk}
+            disabled={Boolean(blocked) || fetching || !scoreOk || !fieldOk}
             onClick={() => void doSave()}
           >
             保存
