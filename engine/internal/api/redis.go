@@ -34,6 +34,8 @@ func (h *RedisHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/redis/{id}/set", h.setValue)
 	mux.HandleFunc("GET /api/redis/{id}/size", h.size)
 	mux.HandleFunc("POST /api/redis/{id}/rename", h.rename)
+	mux.HandleFunc("POST /api/redis/{id}/element", h.setElement)
+	mux.HandleFunc("POST /api/redis/{id}/search", h.searchValue)
 	mux.HandleFunc("GET /api/redis/{id}/info", h.info)
 	mux.HandleFunc("GET /api/redis/{id}/detail", h.detail)
 	mux.HandleFunc("GET /api/redis/{id}/slowlog", h.slowlog)
@@ -98,7 +100,27 @@ func (h *RedisHandler) value(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errMissingKey)
 		return
 	}
-	kv, err := h.mgr.Get(r.Context(), cfg, key)
+	// 超大 string 值在读取侧就截断，避免几十 MB 响应把前端渲染压死；
+	// offset 用于分块浏览（前端按块翻页看完整内容）。
+	// 集合类改为 page/pageSize 分页，hash/set 额外用 token（上一页返回的会话令牌）。
+	opt := redisx.GetOptions{MaxString: redisx.MaxStringBytes, PageSize: redisx.DefaultPageSize}
+	if v, err := strconv.ParseInt(r.URL.Query().Get("maxBytes"), 10, 64); err == nil && v > 0 {
+		opt.MaxString = v
+	}
+	if v, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64); err == nil && v > 0 {
+		opt.ByteOffset = v
+	}
+	if v, err := strconv.ParseInt(r.URL.Query().Get("page"), 10, 64); err == nil && v > 0 {
+		opt.Page = v
+	}
+	if v, err := strconv.ParseInt(r.URL.Query().Get("pageSize"), 10, 64); err == nil && v > 0 {
+		opt.PageSize = v
+	}
+	if v, err := strconv.ParseUint(r.URL.Query().Get("cursor"), 10, 64); err == nil {
+		opt.Cursor = v
+	}
+	opt.Token = r.URL.Query().Get("token")
+	kv, err := h.mgr.Get(r.Context(), cfg, key, opt)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -193,6 +215,82 @@ func (h *RedisHandler) setValue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type redisElementReq struct {
+	Key    string  `json:"key"`
+	Type   string  `json:"type"`
+	Index  int64   `json:"index"`
+	Field  string  `json:"field"`
+	Member string  `json:"member"`
+	Value  string  `json:"value"`
+	Score  float64 `json:"score"`
+}
+
+// setElement 改集合里的单个元素（list 按下标、hash 按字段、set/zset 按成员）。
+func (h *RedisHandler) setElement(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.cfgFor(r)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req redisElementReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Key == "" {
+		writeErr(w, http.StatusBadRequest, errMissingKey)
+		return
+	}
+	edit := redisx.ElementEdit{
+		Type:   req.Type,
+		Index:  req.Index,
+		Field:  req.Field,
+		Member: req.Member,
+		Value:  req.Value,
+		Score:  req.Score,
+	}
+	if err := h.mgr.SetElement(r.Context(), cfg, req.Key, edit); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type redisSearchReq struct {
+	Key     string `json:"key"`
+	Keyword string `json:"keyword"`
+	Limit   int    `json:"limit"`
+	MaxScan int    `json:"maxScan"`
+}
+
+// searchValue 在键的值里做子串搜索（Redis 无值索引，靠扫描，带预算）。
+func (h *RedisHandler) searchValue(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.cfgFor(r)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req redisSearchReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Key == "" {
+		writeErr(w, http.StatusBadRequest, errMissingKey)
+		return
+	}
+	res, err := h.mgr.Search(r.Context(), cfg, req.Key, redisx.SearchOptions{
+		Keyword: req.Keyword,
+		Limit:   req.Limit,
+		MaxScan: req.MaxScan,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *RedisHandler) size(w http.ResponseWriter, r *http.Request) {

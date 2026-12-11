@@ -10,6 +10,22 @@ export interface KeyValue {
   type: string;
   ttl: number; // -1 永不过期，-2 不存在
   value: unknown;
+  /** string 值超过引擎读取上限时只返回前缀，此时必须按只读处理 */
+  truncated?: boolean;
+  /** string 为字节数；集合为总条数 */
+  size?: number;
+  /** string 分块读取时的起始字节偏移 */
+  offset?: number;
+  /** 集合当前页，从 0 开始 */
+  page?: number;
+  /** 集合每页条数 */
+  pageSize?: number;
+  /** hash/set 原始 SCAN 游标，仅诊断用 */
+  cursor?: number;
+  /** hash/set 下一页会话令牌，交给下一次请求 */
+  token?: string;
+  /** 是否还有下一页/更多数据 */
+  hasMore?: boolean;
 }
 
 export interface RedisDB {
@@ -39,10 +55,69 @@ export async function listKeys(
   return data;
 }
 
-export async function getValue(id: string, key: string, db?: string): Promise<KeyValue> {
+export async function getValue(
+  id: string,
+  key: string,
+  db?: string,
+  opts?: {
+    maxBytes?: number;
+    offset?: number;
+    page?: number;
+    pageSize?: number;
+    token?: string;
+  }
+): Promise<KeyValue> {
   const { data } = await http.get<KeyValue>(`/redis/${id}/value`, {
-    params: withDb({ key }, db),
+    params: withDb(
+      {
+        key,
+        ...(opts?.maxBytes ? { maxBytes: opts.maxBytes } : {}),
+        ...(opts?.offset ? { offset: opts.offset } : {}),
+        ...(opts?.page ? { page: opts.page } : {}),
+        ...(opts?.pageSize ? { pageSize: opts.pageSize } : {}),
+        ...(opts?.token ? { token: opts.token } : {}),
+      },
+      db
+    ),
   });
+  return data;
+}
+
+/** 值搜索的一条命中记录 */
+export interface SearchHit {
+  index: number;
+  field?: string;
+  member?: string;
+  score?: number;
+  value: string;
+}
+
+export interface SearchResult {
+  type: string;
+  keyword: string;
+  total: number;
+  scanned: number;
+  hits: SearchHit[];
+  truncated: boolean;
+  elapsedMs: number;
+}
+
+/**
+ * 在键的值里做子串搜索。Redis 没有值索引，引擎是逐条扫描后匹配，
+ * 所以只有 limit / maxScan 范围内的结果，truncated 为真时表示结果不全。
+ */
+export async function searchValue(
+  id: string,
+  key: string,
+  keyword: string,
+  db?: string,
+  opts?: { limit?: number; maxScan?: number }
+): Promise<SearchResult> {
+  const { data } = await http.post<SearchResult>(
+    `/redis/${id}/search`,
+    { key, keyword, limit: opts?.limit ?? 200, maxScan: opts?.maxScan ?? 5000 },
+    { params: withDb({}, db) }
+  );
   return data;
 }
 
@@ -92,6 +167,26 @@ export async function getKeySize(id: string, key: string, db?: string): Promise<
     params: withDb({ key }, db),
   });
   return data.size;
+}
+
+export interface ElementEdit {
+  key: string;
+  type: string;
+  /** list：元素下标（0 开始） */
+  index?: number;
+  /** hash：字段名 */
+  field?: string;
+  /** set/zset：原成员值 */
+  member?: string;
+  /** 新值（zset 为新成员） */
+  value: string;
+  /** zset：分数 */
+  score?: number;
+}
+
+/** 就地改集合里的一个元素，键本身和 TTL 不变。 */
+export async function setElement(id: string, edit: ElementEdit, db?: string): Promise<void> {
+  await http.post(`/redis/${id}/element`, edit, { params: withDb({}, db) });
 }
 
 export async function renameKey(
