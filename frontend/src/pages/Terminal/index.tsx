@@ -126,11 +126,108 @@ export default function TerminalPage() {
   );
 }
 
+/** 断线后最多自动重试几次，用完后只留手动重连 */
+const MAX_RETRY = 5;
+
 function TerminalView({ connId }: { connId: string }) {
-  const ref = useRef<HTMLDivElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<XTerm | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const tickRef = useRef<number | null>(null);
+  const retryRef = useRef(0);
+  const stoppedRef = useRef(false);
+  const connectRef = useRef<() => void>(() => {});
+  const [status, setStatus] = useState<"connecting" | "open" | "closed" | "failed">("connecting");
+  const [attempt, setAttempt] = useState(0);
+  const [left, setLeft] = useState(0);
+
+  const clearTimers = () => {
+    if (timerRef.current) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (tickRef.current) {
+      window.clearInterval(tickRef.current);
+      tickRef.current = null;
+    }
+  };
+
+  /** 建立一条新的 WebSocket；断线后由 onclose 自己排下一轮重试。 */
+  const connect = useCallback(() => {
+    const term = termRef.current;
+    if (!term) return;
+    clearTimers();
+    stoppedRef.current = false;
+    setStatus("connecting");
+    setLeft(0);
+
+    const ws = new WebSocket(terminalWsUrl(connId));
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      retryRef.current = 0;
+      setAttempt(0);
+      setStatus("open");
+      // 新会话的行列要重新对齐，否则远端按 120x40 排版
+      try {
+        ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      } catch {
+        // 忽略
+      }
+    };
+    ws.onmessage = (e) => term.write(e.data);
+    ws.onclose = () => {
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      if (stoppedRef.current) {
+        setStatus("closed");
+        setAttempt(0);
+        return;
+      }
+      const next = retryRef.current + 1;
+      retryRef.current = next;
+      setAttempt(next);
+      if (next > MAX_RETRY) {
+        setStatus("failed");
+        return;
+      }
+      setStatus("closed");
+      const delay = Math.min(1000 * 2 ** (next - 1), 8000);
+      const deadline = Date.now() + delay;
+      setLeft(Math.ceil(delay / 1000));
+      tickRef.current = window.setInterval(() => {
+        const s = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        setLeft(s);
+        if (s <= 0 && tickRef.current) {
+          window.clearInterval(tickRef.current);
+          tickRef.current = null;
+        }
+      }, 250);
+      timerRef.current = window.setTimeout(() => {
+        clearTimers();
+        connectRef.current();
+      }, delay);
+    };
+  }, [connId]);
+  connectRef.current = connect;
+
+  const reconnectNow = () => {
+    retryRef.current = 0;
+    setAttempt(0);
+    connect();
+  };
+
+  /** 停止自动重试（用户手动取消） */
+  const stopRetry = () => {
+    clearTimers();
+    stoppedRef.current = true;
+    setLeft(0);
+    setStatus("failed");
+  };
 
   useEffect(() => {
-    if (!ref.current) return;
+    if (!boxRef.current) return;
     const term = new XTerm({
       cursorBlink: true,
       fontSize: 14,
@@ -139,9 +236,26 @@ function TerminalView({ connId }: { connId: string }) {
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
-    term.open(ref.current);
+    term.open(boxRef.current);
     fitAddon.fit();
+    termRef.current = term;
     term.writeln("\x1b[1;34mOmni Console 终端\x1b[0m 正在连接...");
+
+    // 输入只绑一次，始终写向「当前」那条 socket，重连后自动跟着换
+    term.onData((d) => {
+      try {
+        wsRef.current?.send(d);
+      } catch {
+        // socket 已关，等重连
+      }
+    });
+    term.onResize(({ cols, rows }) => {
+      try {
+        wsRef.current?.send(JSON.stringify({ type: "resize", cols, rows }));
+      } catch {
+        // 忽略
+      }
+    });
 
     // 容器尺寸变化（切 tab、收起侧栏、拖窗口）后重新 fit，否则行列数停在首次布局的值
     let raf = 0;
@@ -156,27 +270,61 @@ function TerminalView({ connId }: { connId: string }) {
       });
     };
     const ro = new ResizeObserver(refit);
-    ro.observe(ref.current);
+    ro.observe(boxRef.current);
 
-    const ws = new WebSocket(terminalWsUrl(connId));
-    ws.onopen = () => {
-      term.onData((d) => ws.send(d));
-      term.onResize(({ cols, rows }) => ws.send(JSON.stringify({ type: "resize", cols, rows })));
-      refit();
-    };
-    ws.onmessage = (e) => term.write(e.data);
-    ws.onerror = () => term.write("\r\n\x1b[1;31m[错误] 终端连接失败，请检查 SSH 连接配置\x1b[0m\r\n");
-    ws.onclose = () => term.write("\r\n\x1b[1;33m[连接已关闭]\x1b[0m\r\n");
+    connect();
 
     return () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
-      ws.close();
+      clearTimers();
+      stoppedRef.current = true;
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
       term.dispose();
+      termRef.current = null;
     };
-  }, [connId]);
+  }, [connect]);
 
-  return <div ref={ref} className="h-full w-full rounded-lg bg-[#0d0d0d] p-2" />;
+  const tone =
+    status === "open"
+      ? "bg-success"
+      : status === "connecting"
+        ? "bg-primary animate-pulse"
+        : status === "failed"
+          ? "bg-danger"
+          : "bg-warning";
+
+  return (
+    <div className="relative h-full w-full rounded-lg bg-[#0d0d0d] p-2">
+      <div ref={boxRef} className="h-full w-full" />
+      {status !== "open" && (
+        <div className="absolute bottom-3 right-3 flex items-center gap-2 rounded-full border border-line bg-surface-panel/95 px-3 py-1.5 text-xs shadow-panel">
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${tone}`} />
+          <span className="text-content-muted">
+            {status === "connecting"
+              ? attempt > 0
+                ? `重连中（第 ${attempt}/${MAX_RETRY} 次）…`
+                : "连接中…"
+              : status === "failed"
+                ? "连接已断开"
+                : `连接已断开${left > 0 ? `，${left}s 后第 ${attempt}/${MAX_RETRY} 次重连` : ""}`}
+          </span>
+          {status !== "connecting" && (
+            <Button size="small" type="text" onClick={reconnectNow}>
+              立即重连
+            </Button>
+          )}
+          {status === "closed" && left > 0 && (
+            <Button size="small" type="text" onClick={stopRetry}>
+              取消
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /* -------------------------------- 文件管理 -------------------------------- */
