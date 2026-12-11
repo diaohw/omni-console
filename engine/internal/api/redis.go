@@ -11,6 +11,7 @@ import (
 )
 
 var errMissingKey = errors.New("缺少 key 参数")
+var errMissingElementRef = errors.New("缺少 field / newField 参数")
 
 // RedisHandler Redis 操作 HTTP API。
 type RedisHandler struct {
@@ -35,6 +36,8 @@ func (h *RedisHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/redis/{id}/size", h.size)
 	mux.HandleFunc("POST /api/redis/{id}/rename", h.rename)
 	mux.HandleFunc("POST /api/redis/{id}/element", h.setElement)
+	mux.HandleFunc("GET /api/redis/{id}/element", h.getElement)
+	mux.HandleFunc("POST /api/redis/{id}/element/rename", h.renameElement)
 	mux.HandleFunc("POST /api/redis/{id}/search", h.searchValue)
 	mux.HandleFunc("GET /api/redis/{id}/info", h.info)
 	mux.HandleFunc("GET /api/redis/{id}/detail", h.detail)
@@ -256,6 +259,69 @@ func (h *RedisHandler) setElement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type redisElementRenameReq struct {
+	Key      string `json:"key"`
+	Field    string `json:"field"`
+	NewField string `json:"newField"`
+}
+
+// renameElement 给 hash 的字段改名。值的搬迁在引擎侧完成，不经过 HTTP，
+// 所以单条几百 KB / 几 MB 也不会被 8 MB 的回读上限挡住。
+func (h *RedisHandler) renameElement(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.cfgFor(r)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req redisElementRenameReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Key == "" {
+		writeErr(w, http.StatusBadRequest, errMissingKey)
+		return
+	}
+	if req.Field == "" || req.NewField == "" {
+		writeErr(w, http.StatusBadRequest, errMissingElementRef)
+		return
+	}
+	n, err := h.mgr.RenameHashField(r.Context(), cfg, req.Key, req.Field, req.NewField)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bytes": n})
+}
+
+// getElement 读集合里单个元素的完整值（列表视图里的那条是截断过的，编辑前要先回读）。
+func (h *RedisHandler) getElement(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.cfgFor(r)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	q := r.URL.Query()
+	key := q.Get("key")
+	if key == "" {
+		writeErr(w, http.StatusBadRequest, errMissingKey)
+		return
+	}
+	index, _ := strconv.ParseInt(q.Get("index"), 10, 64)
+	ref := redisx.ElementRef{
+		Type:   q.Get("type"),
+		Index:  index,
+		Field:  q.Get("field"),
+		Member: q.Get("member"),
+	}
+	val, err := h.mgr.GetElement(r.Context(), cfg, key, ref)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, val)
 }
 
 type redisSearchReq struct {

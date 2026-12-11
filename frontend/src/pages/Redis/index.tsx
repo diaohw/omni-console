@@ -7,6 +7,7 @@ import {
   KeyRound,
   Trash2,
   Pencil,
+  PenLine,
   ChevronRight,
   ChevronDown,
   Plus,
@@ -33,7 +34,9 @@ import {
   setKeyValue,
   getKeySize,
   renameKey,
+  renameHashField,
   setElement,
+  getElementValue,
   searchValue,
   getKeyDetail,
   getInfo,
@@ -78,7 +81,12 @@ function buildTree(keys: string[]): KeyNode[] {
 }
 
 function sortNodes(nodes: KeyNode[]): KeyNode[] {
-  nodes.sort((a, b) => a.name.localeCompare(b.name));
+  // 带子节点的（层级前缀）排前面，叶子键排后面，一眼能看出哪些是命名空间
+  nodes.sort((a, b) => {
+    const ac = a.children.length > 0 ? 0 : 1;
+    const bc = b.children.length > 0 ? 0 : 1;
+    return ac !== bc ? ac - bc : a.name.localeCompare(b.name);
+  });
   nodes.forEach((n) => sortNodes(n.children));
   return nodes;
 }
@@ -110,6 +118,17 @@ const DEFAULT_PAGE_SIZE = 20;
 const PAGE_SIZES = [20, 50, 100, 200];
 /** 短值（可双击行内直接改）的长度/行数门槛。 */
 const QUICK_EDIT_MAX = 512;
+/** 单条编辑面板宽度记忆键。 */
+const PANEL_WIDTH_KEY = "omni-console.redis.panelWidth";
+/** 单条编辑面板宽度：默认给足（大 JSON 一屏能看更多行），仍可拖拽微调。 */
+const PANEL_WIDTH_DEFAULT = 720;
+const PANEL_WIDTH_MIN = 420;
+const PANEL_WIDTH_MAX = 1400;
+/** 列表至少要留这么宽，否则面板一拉宽列表就没了 */
+const LIST_MIN_WIDTH = 260;
+/** 格式化上限：输入 4 MB、输出 8 MB。JSON.parse 2 MB 只要 ~20 ms，卡的是 Monaco 渲染超大文档。 */
+const MAX_FORMAT_INPUT = 4 << 20;
+const MAX_FORMAT_OUTPUT = 8 << 20;
 
 export default function RedisPage() {
   const { connId } = useParams<{ connId: string }>();
@@ -248,35 +267,65 @@ export default function RedisPage() {
       .finally(() => setValueLoading(false));
   };
 
+  /** 删除不可恢复：单键和批量都必须过一道确认，把键名和库摆在眼前再点。 */
+  const confirmDelete = (targets: string[], onDone: () => void) => {
+    const shown = targets.slice(0, 5);
+    const rest = targets.length - shown.length;
+    modal.confirm({
+      title: targets.length > 1 ? `删除 ${targets.length} 个键？` : "删除这个键？",
+      icon: <Trash2 className="h-4 w-4 text-danger" />,
+      okText: "删除",
+      okType: "danger",
+      cancelText: "取消",
+      width: 420,
+      content: (
+        <div className="space-y-1.5 pt-1 text-xs">
+          <div className="space-y-0.5 rounded-md border border-line-subtle bg-surface-raised/40 px-2 py-1.5">
+            {shown.map((k) => (
+              <div key={k} className="truncate font-mono text-content" title={k}>
+                {k}
+              </div>
+            ))}
+            {rest > 0 && <div className="text-content-faint">…另有 {rest} 个</div>}
+          </div>
+          <div className="text-content-faint">
+            DB {activeDb} · 键和值会一起从 Redis 移除，不可恢复
+          </div>
+        </div>
+      ),
+      onOk: async () => {
+        let done = 0;
+        let failed = 0;
+        for (const k of targets) {
+          try {
+            await deleteKey(connId, k, activeDb);
+            done += 1;
+          } catch {
+            failed += 1;
+          }
+        }
+        if (failed === 0) message.success(done > 1 ? `已删除 ${done} 个键` : "已删除");
+        else message.warning(`已删除 ${done} 个，${failed} 个失败`);
+        onDone();
+      },
+    });
+  };
+
   const removeKey = () => {
     if (!selected) return;
-    deleteKey(connId, selected, activeDb)
-      .then(() => {
-        message.success("已删除");
-        setKv(null);
-        setSelected(null);
-        reload();
-      })
-      .catch((e) => {
-        toastError("删除失败", e);
-      });
+    const target = selected;
+    confirmDelete([target], () => {
+      setKv(null);
+      setSelected(null);
+      reload();
+    });
   };
 
   const batchDelete = () => {
     if (selectedKeys.size === 0) return;
-    const targets = Array.from(selectedKeys);
-    let done = 0;
-    targets.forEach((k) => {
-      deleteKey(connId, k, activeDb)
-        .then(() => {
-          done += 1;
-          if (done === targets.length) {
-            message.success(`已删除 ${done} 个键`);
-            setSelectedKeys(new Set());
-            reload();
-          }
-        })
-        .catch((e) => toastError(e));
+    confirmDelete(Array.from(selectedKeys), () => {
+      setSelectedKeys(new Set());
+      reload();
     });
   };
 
@@ -483,10 +532,12 @@ export default function RedisPage() {
         <span className="font-mono text-xs text-content-muted">DB {activeDb}</span>
         <Select
           size="small"
-          value={typeFilter}
-          options={TYPE_OPTIONS}
-          onChange={(v) => setTypeFilter(v as string)}
-          style={{ width: 110 }}
+          value={typeFilter || undefined}
+          allowClear
+          placeholder="全部类型"
+          options={TYPE_OPTIONS.filter((o) => o.value)}
+          onChange={(v) => setTypeFilter((v as string) ?? "")}
+          style={{ width: 118 }}
         />
         <Input
           size="small"
@@ -518,8 +569,9 @@ export default function RedisPage() {
       <div className="flex min-h-0 flex-1">
         {/* 键空间树：库 → 键 */}
         <ResizableAside defaultWidth={288} persistKey="omni.pane.redis" className="py-1">
-          <div className="px-3 py-1.5 text-2xs uppercase tracking-wider text-content-faint">
+          <div className="flex items-center justify-between px-3 py-1.5 text-2xs uppercase tracking-wider text-content-faint">
             键空间
+            <span className="normal-case tracking-normal text-[10px] text-content-faint/80">勾选可批量删</span>
           </div>
           {dbs.length === 0 && (
             <div className="px-3 py-2 text-xs text-content-faint">加载中…</div>
@@ -599,30 +651,64 @@ export default function RedisPage() {
             {kv ? (
               <div className="flex min-h-0 flex-1 flex-col">
                 {/* 键名可能极长（如 Authorization:login:last-active:<jwt>），一律单行省略，悬停看全名 */}
-                <div className="mb-3 flex items-center gap-2">
+                {/* 键名、类型/体积、TTL 和操作合并到一行；空间不够时整体折行，不再单独占两行 */}
+                <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1.5">
                   <span
-                    className="min-w-0 flex-1 truncate font-mono text-base font-medium text-content"
+                    className="min-w-[120px] flex-1 truncate font-mono text-base font-medium text-content"
                     title={kv.key}
                   >
                     {kv.key}
                   </span>
                   <span className="flex shrink-0 items-center gap-2">
-                  <Tag color="blue">{kv.type}</Tag>
-                  {size !== null && (
-                    <span className="text-xs text-content-faint">
-                      {size} {kv.type === "string" ? "字节" : "项"}
-                    </span>
-                  )}
-                  {detail && (
-                    <span className="text-xs text-content-faint">
-                      {detail.encoding} · {formatMemory(detail.memory)}
-                    </span>
-                  )}
+                    <Tag color="blue">{kv.type}</Tag>
+                    {size !== null && (
+                      <span className="text-xs text-content-faint">
+                        {size} {kv.type === "string" ? "字节" : "项"}
+                      </span>
+                    )}
+                    {detail && (
+                      <span className="text-xs text-content-faint">
+                        {detail.encoding} · {formatMemory(detail.memory)}
+                      </span>
+                    )}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1 border-l border-line pl-2">
+                    <span className="text-2xs text-content-muted">TTL</span>
+                    <Input
+                      size="small"
+                      value={ttlInput}
+                      onChange={(e) => setTtlInput(e.target.value)}
+                      style={{ width: 72 }}
+                      className="font-mono"
+                    />
+                    <Button size="small" variant="outlined" onClick={saveTtl}>
+                      应用
+                    </Button>
+                    <Select
+                      size="small"
+                      value={undefined}
+                      placeholder="快捷"
+                      style={{ width: 84 }}
+                      popupMatchSelectWidth={false}
+                      options={[
+                        { value: -1, label: "永久" },
+                        { value: 3600, label: "1 小时" },
+                        { value: 86400, label: "1 天" },
+                        { value: 604800, label: "1 周" },
+                      ]}
+                      onChange={(v: number) => {
+                        setTtlInput(String(v));
+                        expireKey(connId, selected!, v, activeDb).then(() => selectKey(selected!));
+                      }}
+                    />
+                  </span>
+                  <span className="flex shrink-0 items-center gap-0.5 border-l border-line pl-1">
                   {(kv.type === "string" || kv.type === "none") && (
                     <button
                       type="button"
+                      title="切换十六进制查看"
                       onClick={() => setHexView(!hexView)}
-                      className={`cursor-pointer rounded-md px-2 py-1 text-xs transition-colors ${
+                      className={`cursor-pointer rounded-md px-1.5 py-1 font-mono text-2xs transition-colors ${
                         hexView
                           ? "bg-primary/15 text-primary"
                           : "text-content-muted hover:bg-surface-raised hover:text-content"
@@ -634,61 +720,36 @@ export default function RedisPage() {
                   {kv.type === "hash" && (
                     <button
                       type="button"
+                      title="编辑全部字段"
+                      aria-label="编辑全部字段"
                       onClick={startEdit}
-                      className="flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
+                      className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
                     >
-                      <Pencil className="h-3.5 w-3.5" /> 编辑
+                      <Pencil className="h-3.5 w-3.5" />
                     </button>
                   )}
                   <button
                     type="button"
+                    title="重命名键"
+                    aria-label="重命名键"
                     onClick={() => {
                       setNewKey(kv.key);
                       setRenameVisible(true);
                     }}
-                    className="flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
                   >
-                    重命名
+                    <PenLine className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
+                    title="删除键"
+                    aria-label="删除键"
                     onClick={removeKey}
-                    className="flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs text-content-muted transition-colors hover:bg-danger/10 hover:text-danger"
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-content-muted transition-colors hover:bg-danger/10 hover:text-danger"
                   >
-                    <Trash2 className="h-3.5 w-3.5" /> 删除
+                    <Trash2 className="h-3.5 w-3.5" />
                   </button>
                   </span>
-                </div>
-
-                {/* TTL */}
-                <div className="mb-3 flex items-center gap-2">
-                  <span className="text-xs text-content-muted">TTL:</span>
-                  <Input
-                    value={ttlInput}
-                    onChange={(e) => setTtlInput(e.target.value)}
-                    style={{ width: 100 }}
-                  />
-                  <Button size="small" variant="outlined" onClick={saveTtl}>
-                    应用
-                  </Button>
-                  {[
-                    { label: "永久", v: -1 },
-                    { label: "1h", v: 3600 },
-                    { label: "1d", v: 86400 },
-                    { label: "1w", v: 604800 },
-                  ].map((q) => (
-                    <Button
-                      key={q.label}
-                      size="small"
-                      type="text"
-                      onClick={() => {
-                        setTtlInput(String(q.v));
-                        expireKey(connId, selected!, q.v, activeDb).then(() => selectKey(selected!));
-                      }}
-                    >
-                      {q.label}
-                    </Button>
-                  ))}
                 </div>
 
                 {editing && kv.type === "hash" ? (
@@ -824,14 +885,16 @@ export default function RedisPage() {
                             placeholder="字段名"
                             style={{ width: 200 }}
                           />
-                          <Input
+                          <Input.TextArea
                             value={f.val}
                             onChange={(e) =>
                               setNkFields((prev) =>
                                 prev.map((x, idx) => (idx === i ? { ...x, val: e.target.value } : x))
                               )
                             }
-                            placeholder="值"
+                            placeholder="值（可多行，JSON 直接粘贴）"
+                            autoSize={{ minRows: 1, maxRows: 4 }}
+                            className="font-mono text-xs"
                           />
                           <Button
                             size="small"
@@ -860,8 +923,8 @@ export default function RedisPage() {
                         nkType === "string"
                           ? "字符串内容，JSON 可直接粘贴"
                           : nkType === "list" || nkType === "set"
-                            ? "每行一个元素"
-                            : "每行一条：member score"
+                            ? "每行一个元素，例如需要 1000 条就粘 1000 行"
+                            : "每行一条：成员 分数，例如 orbit-0001 1.37"
                       }
                     />
                   )}
@@ -922,6 +985,7 @@ function KeyTreeNode({
   depth = 0,
   selectedKeys,
   onToggleSelect,
+  showFullKey = false,
 }: {
   node: KeyNode;
   selected: string | null;
@@ -929,9 +993,15 @@ function KeyTreeNode({
   depth?: number;
   selectedKeys?: Set<string>;
   onToggleSelect?: (k: string) => void;
+  /** 父级是「只有一层前缀」的命名空间时，叶子直接用完整键名，省得靠缩进猜前缀 */
+  showFullKey?: boolean;
 }) {
-  const [open, setOpen] = useState(true);
   const hasChildren = node.children.length > 0;
+  // 只有一层、孩子全是键的命名空间没有继续下钻的必要，直接展开
+  const singleLevel = hasChildren && node.children.every((c) => c.children.length === 0);
+  // 多层层级默认收起：键多时先看命名空间，展开哪一层由用户决定
+  const [open, setOpen] = useState(singleLevel);
+  const label = node.isLeaf && showFullKey ? node.fullKey : node.name;
 
   return (
     <div>
@@ -947,6 +1017,8 @@ function KeyTreeNode({
             checked={selectedKeys?.has(node.fullKey) ?? false}
             onChange={() => onToggleSelect?.(node.fullKey)}
             onClick={(e) => e.stopPropagation()}
+            title="勾选后可在顶部批量删除"
+            aria-label={`选择 ${node.fullKey}`}
             className="shrink-0 cursor-pointer accent-primary"
           />
         )}
@@ -968,7 +1040,7 @@ function KeyTreeNode({
           ) : (
             <KeyRound className="h-3.5 w-3.5 shrink-0 text-content-muted" />
           )}
-          <span className="truncate">{node.name}</span>
+          <span className="truncate">{label}</span>
           {!node.isLeaf && hasChildren && (
             <span className="ml-auto text-xs text-content-faint">{node.children.length}</span>
           )}
@@ -985,6 +1057,7 @@ function KeyTreeNode({
             depth={depth + 1}
             selectedKeys={selectedKeys}
             onToggleSelect={onToggleSelect}
+            showFullKey={singleLevel}
           />
         ))}
     </div>
@@ -1208,7 +1281,7 @@ function CollectionView({
   db: string;
   onRefresh: () => void;
 }) {
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   // list/zset/stream 有真实下标，可以正反翻页；hash/set 无序，只能用会话令牌往后翻
   const cursorMode = kv.type === "hash" || kv.type === "set";
 
@@ -1230,6 +1303,12 @@ function CollectionView({
     truncated: boolean;
     ms: number;
   } | null>(null);
+  // hash 字段名就地改名：点字段名进编辑态，回车提交（HDEL 旧 + HSET 新）
+  const [fieldEdit, setFieldEdit] = useState<{ row: Row; text: string } | null>(null);
+  // zset 的 score 就地改：点分数进编辑态，回车提交（ZADD key XX score member）
+  const [scoreEdit, setScoreEdit] = useState<{ row: Row; text: string } | null>(null);
+  // hash 新增字段：在列表顶部新起一行填字段名和值
+  const [newField, setNewField] = useState<{ field: string; value: string } | null>(null);
 
   // 父组件给的 kv 就是第 0 页，换键/换库时按它的内容重置本地分页状态
   useEffect(() => {
@@ -1246,6 +1325,8 @@ function CollectionView({
     setKeyword("");
     setHits(null);
     setSearchMeta(null);
+    setFieldEdit(null);
+    setNewField(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kv.key, kv.type, db]);
 
@@ -1333,6 +1414,40 @@ function CollectionView({
     setSearchMeta(null);
   };
 
+  /** 就地改 zset 的分数：只接受十进制数字，改完只影响这一条 */
+  const applyScore = async (r: Row, text: string) => {
+    const v = text.trim();
+    if (!v) {
+      message.warning("分数不能为空");
+      return;
+    }
+    if (!isScore(v)) {
+      message.warning("分数只能是数字，比如 12、-3.5、1e3");
+      return;
+    }
+    if (v === (r.score ?? "")) {
+      setScoreEdit(null);
+      return;
+    }
+    if (r.clipped) {
+      message.warning("这个成员超过 64 KB 已被截断，在列表里改分数会写错成员，请用命令行 ZADD");
+      return;
+    }
+    try {
+      const res = await execRedis(connId, ["ZADD", kv.key, "XX", v, r.raw], db);
+      if (!Number(res.result)) {
+        message.warning("这个成员已不在集合里，刷新后再试");
+      } else {
+        message.success(`分数已改为 ${v}`);
+      }
+      setScoreEdit(null);
+      void reloadCurrent();
+      onRefresh();
+    } catch (e) {
+      toastError("改分数失败", e);
+    }
+  };
+
   const elementPayload = (row: Row, value: string, score?: string) => ({
     key: kv.key,
     type: kv.type,
@@ -1356,6 +1471,67 @@ function CollectionView({
     }
   };
 
+  /** 字段改名：服务端 HGET→HSET→HDEL，值不经前端，所以单条多大都能改。 */
+  const applyFieldRename = async (row: Row, nextName: string) => {
+    const old = row.left;
+    const name = nextName.trim();
+    if (!name) {
+      message.warning("字段名不能为空");
+      return;
+    }
+    if (name === old) {
+      setFieldEdit(null);
+      return;
+    }
+    try {
+      const dup = Number((await execRedis(connId, ["HEXISTS", kv.key, name], db)).result) === 1;
+      if (dup) {
+        const ok = await new Promise<boolean>((resolve) => {
+          modal.confirm({
+            title: `字段 ${name} 已存在`,
+            content: "继续会用当前这条的值覆盖它，原字段被删除，且不可撤销。",
+            okText: "覆盖",
+            okType: "danger",
+            cancelText: "取消",
+            onOk: () => resolve(true),
+            onCancel: () => resolve(false),
+          });
+        });
+        if (!ok) return;
+      }
+      const r = await renameHashField(connId, kv.key, old, name, db);
+      message.success(`字段已改名为 ${name}（搬迁 ${formatBytes(r.bytes)}）`);
+      setFieldEdit(null);
+      void reloadCurrent();
+      onRefresh();
+    } catch (e) {
+      toastError("字段改名失败", e);
+    }
+  };
+
+  const addHashField = async () => {
+    if (!newField) return;
+    const name = newField.field.trim();
+    if (!name) {
+      message.warning("请先填字段名");
+      return;
+    }
+    try {
+      const dup = Number((await execRedis(connId, ["HEXISTS", kv.key, name], db)).result) === 1;
+      if (dup) {
+        message.warning(`字段 ${name} 已存在，直接改它的值即可`);
+        return;
+      }
+      await execRedis(connId, ["HSET", kv.key, name, newField.value], db);
+      message.success(`已新增字段 ${name}`);
+      setNewField(null);
+      void reloadCurrent();
+      onRefresh();
+    } catch (e) {
+      toastError("新增字段失败", e);
+    }
+  };
+
   const canQuickEdit = (r: Row) => r.raw.length <= QUICK_EDIT_MAX && !r.raw.includes("\n");
   const hasScore = kv.type === "zset";
   const hasField = kv.type === "hash";
@@ -1366,6 +1542,7 @@ function CollectionView({
         left: h.field ?? h.member ?? "",
         right: clip(h.value),
         raw: h.value,
+        clipped: h.value.endsWith(CLIP_MARK),
         score: h.score === undefined ? undefined : String(h.score),
       }))
     : rows;
@@ -1382,9 +1559,17 @@ function CollectionView({
           allowClear
           style={{ width: 240 }}
           prefix={<Search className="h-3.5 w-3.5 text-content-faint" />}
-          placeholder="在值里搜索（子串，不分大小写）"
+          placeholder="在值里搜索（子串，不分大小写），回车执行"
           value={keyword}
-          onChange={(e) => setKeyword(e.target.value)}
+          onChange={(e) => {
+            const v = e.target.value;
+            setKeyword(v);
+            // 清空输入框等于退出搜索：列表立刻回到全量，不用再点一次「搜索」
+            if (!v) {
+              setHits(null);
+              setSearchMeta(null);
+            }
+          }}
           onPressEnter={() => void doSearch()}
         />
         <Button size="small" onClick={() => void doSearch()} loading={searching}>
@@ -1393,6 +1578,16 @@ function CollectionView({
         {hits && (
           <Button size="small" type="text" onClick={clearSearch}>
             退出搜索
+          </Button>
+        )}
+        {hasField && (
+          <Button
+            size="small"
+            icon={<Plus className="h-3.5 w-3.5" />}
+            disabled={Boolean(newField) || Boolean(hits)}
+            onClick={() => setNewField({ field: "", value: "" })}
+          >
+            新增字段
           </Button>
         )}
         <span className="ml-auto flex items-center gap-1 text-2xs text-content-faint">
@@ -1454,99 +1649,192 @@ function CollectionView({
         <div className="rounded-lg border border-line px-3 py-6 text-center text-xs text-content-faint">
           {hits ? "没有命中的值" : "空集合"}
         </div>
-      ) : (
-        <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-line">
-          {displayRows.map((r, i) => {
-            const active = panel && panel.index === r.index && panel.left === r.left;
-            return (
-              <div
-                key={`${r.index}-${r.left}-${i}`}
-                className={`flex w-full items-start gap-3 border-b border-line-subtle px-3 py-1.5 text-left transition-colors last:border-b-0 ${
-                  active ? "bg-primary/10" : "hover:bg-surface-raised"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPanel(r);
-                    setQuick(null);
-                  }}
-                  onDoubleClick={() => {
-                    if (!canQuickEdit(r)) return;
-                    setQuick({ row: r, text: r.raw });
-                  }}
-                  title={
-                    canQuickEdit(r)
-                      ? "单击在下方编辑，双击行内改"
-                      : "点击在下方编辑这一条"
-                  }
-                  className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 text-left"
-                >
-                  <span className="w-10 shrink-0 text-right font-mono text-2xs leading-5 text-content-faint">
-                    {r.index}
-                  </span>
-                  {hasScore && (
-                    <span className="w-20 shrink-0 truncate text-right font-mono text-xs text-primary-light">
-                      {r.score}
-                    </span>
-                  )}
-                  {hasField && (
-                    <span
-                      className="w-1/4 shrink-0 truncate font-mono text-xs text-content-muted"
-                      title={r.left}
-                    >
-                      {r.left}
-                    </span>
-                  )}
-                  {quick && quick.row.index === r.index && quick.row.left === r.left ? (
-                    <span className="min-w-0 flex-1">
-                      <Input
-                        size="small"
-                        autoFocus
-                        value={quick.text}
-                        onChange={(e) => setQuick({ ...quick, text: e.target.value })}
-                        onPressEnter={() => void saveQuick()}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") setQuick(null);
-                        }}
-                        onClick={(e) => e.stopPropagation()}
-                      />
-                    </span>
-                  ) : (
-                    <span
-                      className="min-w-0 flex-1 truncate font-mono text-xs leading-5 text-content"
-                      title={r.right}
-                    >
-                      {r.right}
-                    </span>
-                  )}
-                </button>
-              </div>
-            );
-          })}
+      ) : panel ? (
+        // 选中某一条时列表与编辑器左右并列：列表不被压扁，编辑器也能拿到整列高度
+        <div className="flex min-h-0 flex-1 gap-2">
+          <div className="min-h-0 min-w-0 flex-1 overflow-auto rounded-lg border border-line">
+            {renderRows()}
+          </div>
+          <ElementPanel
+            key={`${kv.key}:${kv.type}:${panel.index}:${panel.left}`}
+            kv={kv}
+            connId={connId}
+            db={db}
+            row={panel}
+            onCancel={() => setPanel(null)}
+            onSaved={() => {
+              setPanel(null);
+              void reloadCurrent();
+              onRefresh();
+            }}
+          />
         </div>
-      )}
-
-      {panel && (
-        <ElementPanel
-          key={`${kv.key}:${panel.index}:${panel.left}`}
-          kv={kv}
-          connId={connId}
-          db={db}
-          row={panel}
-          onCancel={() => setPanel(null)}
-          onSaved={() => {
-            setPanel(null);
-            void reloadCurrent();
-            onRefresh();
-          }}
-        />
+      ) : (
+        <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-line">{renderRows()}</div>
       )}
     </div>
   );
+
+  function renderNewFieldRow() {
+    if (!newField) return null;
+    return (
+      <div className="flex w-full items-center gap-3 border-b border-dashed border-primary/50 bg-primary/5 px-3 py-1.5">
+        <span className="w-10 shrink-0 text-right font-mono text-2xs text-primary">新</span>
+        <Input
+          size="small"
+          autoFocus
+          placeholder="字段名"
+          value={newField.field}
+          className="w-[30%] min-w-[104px] max-w-[240px] shrink-0 font-mono"
+          onChange={(e) => setNewField({ ...newField, field: e.target.value })}
+          onPressEnter={() => void addHashField()}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setNewField(null);
+          }}
+        />
+        <Input
+          size="small"
+          placeholder="值（长内容可以先留空，保存后在右侧面板里补）"
+          value={newField.value}
+          className="min-w-0 flex-1 font-mono"
+          onChange={(e) => setNewField({ ...newField, value: e.target.value })}
+          onPressEnter={() => void addHashField()}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setNewField(null);
+          }}
+        />
+        <Button size="small" type="primary" onClick={() => void addHashField()}>
+          保存
+        </Button>
+        <Button size="small" type="text" onClick={() => setNewField(null)}>
+          取消
+        </Button>
+      </div>
+    );
+  }
+
+  function renderRows() {
+    const body = displayRows.map((r, i) => {
+      const active = panel && panel.index === r.index && panel.left === r.left;
+      const editingField = fieldEdit && fieldEdit.row.index === r.index && fieldEdit.row.left === r.left;
+      return (
+        <div
+          key={`${r.index}-${r.left}-${i}`}
+          className={`flex w-full items-start gap-3 border-b border-line-subtle px-3 py-1.5 text-left transition-colors last:border-b-0 ${
+            active ? "bg-primary/10" : "hover:bg-surface-raised"
+          }`}
+        >
+          <span className="w-10 shrink-0 pt-0.5 text-right font-mono text-2xs leading-5 text-content-faint">
+            {r.index}
+          </span>
+          {hasScore &&
+            (scoreEdit && scoreEdit.row.index === r.index && scoreEdit.row.left === r.left ? (
+              <span className="w-20 shrink-0">
+                <Input
+                  size="small"
+                  autoFocus
+                  value={scoreEdit.text}
+                  inputMode="decimal"
+                  className="font-mono"
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    // 只放行数字、小数点、正负号，Redis 的 inf 不开放
+                    if (v === "" || /^[+-]?[\d.eE+-]*$/.test(v)) setScoreEdit({ row: r, text: v });
+                  }}
+                  onPressEnter={() => void applyScore(r, scoreEdit.text)}
+                  onBlur={() => setScoreEdit(null)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setScoreEdit(null);
+                  }}
+                />
+              </span>
+            ) : (
+              <button
+                type="button"
+                title={`${r.score ?? ""} · 点一下改分数（只能是数字）`}
+                onClick={() => {
+                  setScoreEdit({ row: r, text: r.score ?? "" });
+                  setQuick(null);
+                }}
+                className="w-20 shrink-0 cursor-text truncate pt-0.5 text-right font-mono text-xs text-primary-light underline decoration-dotted decoration-primary-light/30 underline-offset-2 hover:decoration-primary-light"
+              >
+                {r.score}
+              </button>
+            ))}
+          {hasField &&
+            (editingField ? (
+              <span className="w-[30%] min-w-[104px] max-w-[240px] shrink-0">
+                <Input
+                  size="small"
+                  autoFocus
+                  value={fieldEdit.text}
+                  className="font-mono"
+                  onChange={(e) => setFieldEdit({ row: r, text: e.target.value })}
+                  onPressEnter={() => void applyFieldRename(r, fieldEdit.text)}
+                  onBlur={() => setFieldEdit(null)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setFieldEdit(null);
+                  }}
+                />
+              </span>
+            ) : (
+              <button
+                type="button"
+                title={`${r.left} · 点一下改字段名`}
+                onClick={() => {
+                  // 只切到改名态，右侧值面板保持打开：两件事互不联动，由用户自己决定关不关
+                  setFieldEdit({ row: r, text: r.left });
+                  setQuick(null);
+                }}
+                className="w-[30%] min-w-[104px] max-w-[240px] shrink-0 cursor-text truncate pt-0.5 text-left font-mono text-xs text-content-muted underline decoration-dotted decoration-content-faint/50 underline-offset-2 hover:text-primary hover:decoration-primary"
+              >
+                {r.left}
+              </button>
+            ))}
+          <button
+            type="button"
+            onClick={() => {
+              setPanel(r);
+              setQuick(null);
+            }}
+            onDoubleClick={() => {
+              if (!canQuickEdit(r)) return;
+              setQuick({ row: r, text: r.raw });
+            }}
+            title={canQuickEdit(r) ? "单击在右侧编辑，双击行内改" : "点击在右侧编辑这一条"}
+            className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 text-left"
+          >
+            {quick && quick.row.index === r.index && quick.row.left === r.left ? (
+              <span className="min-w-0 flex-1">
+                <Input
+                  size="small"
+                  autoFocus
+                  value={quick.text}
+                  onChange={(e) => setQuick({ ...quick, text: e.target.value })}
+                  onPressEnter={() => void saveQuick()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setQuick(null);
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                />
+              </span>
+            ) : (
+              <span
+                className="min-w-0 flex-1 truncate pt-0.5 font-mono text-xs leading-5 text-content"
+                title={r.right}
+              >
+                {r.right}
+              </span>
+            )}
+          </button>
+        </div>
+      );
+    });
+    return hasField && newField ? [renderNewFieldRow(), ...body] : body;
+  }
 }
 
-/** 集合单条编辑：底部内联面板，不弹窗、不遮挡列表。 */
+/** 集合单条编辑：右侧并列面板，宽度可拖，长值铺满整列高度。 */
 function ElementPanel({
   kv,
   connId,
@@ -1563,9 +1851,105 @@ function ElementPanel({
   onSaved: () => void;
 }) {
   const { message } = App.useApp();
-  const [text, setText] = useState(row.raw);
+  const initial = row.clipped ? null : formatForEditor(row.raw);
+  const [text, setText] = useState(initial?.value ?? row.raw);
+  const [language, setLanguage] = useState<"json" | "plaintext">(initial?.language ?? "plaintext");
+  const [note, setNote] = useState<string | null>(initial?.note ?? null);
+  // 原值长度：格式化后比原文大时提示一下，免得静默把 2 MB 写成 2.6 MB
+  const [rawSize, setRawSize] = useState(row.raw.length);
   const [score, setScore] = useState(row.score ?? "");
+  const scoreOk = kv.type !== "zset" || isScore(score);
   const [saving, setSaving] = useState(false);
+  const [fetching, setFetching] = useState(false);
+  // 不允许保存的原因（截断内容写回 Redis 会毁数据）
+  const [blocked, setBlocked] = useState<string | null>(null);
+
+  const [width, setWidth] = useState(() => {
+    const raw = Number(localStorage.getItem(PANEL_WIDTH_KEY));
+    return Number.isFinite(raw) && raw >= PANEL_WIDTH_MIN && raw <= PANEL_WIDTH_MAX
+      ? raw
+      : PANEL_WIDTH_DEFAULT;
+  });
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  /** 面板能占多宽：受容器宽度约束，至少给列表留 LIST_MIN_WIDTH。 */
+  const maxWidth = () => {
+    const host = panelRef.current?.parentElement;
+    const avail = host ? host.clientWidth : window.innerWidth;
+    return Math.max(PANEL_WIDTH_MIN, Math.min(PANEL_WIDTH_MAX, avail - LIST_MIN_WIDTH));
+  };
+
+  // 挂载和窗口变化时把存下来的宽度夹回可用范围，别把列表挤没
+  useEffect(() => {
+    const clamp = () => setWidth((w) => Math.min(Math.max(w, PANEL_WIDTH_MIN), maxWidth()));
+    clamp();
+    window.addEventListener("resize", clamp);
+    return () => window.removeEventListener("resize", clamp);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 列表里的单条被裁到 64 KB，编辑前先回读完整值；set/zset 没有按元素读取的通道，只能禁用保存
+  useEffect(() => {
+    if (!row.clipped) return;
+    if (kv.type === "set" || kv.type === "zset") {
+      setBlocked(
+        "这条成员超过 64 KB，列表里已被截断，保存会把截断内容写回 Redis；请用命令行（SMEMBERS / ZRANGE）查看或修改"
+      );
+      return;
+    }
+    setFetching(true);
+    getElementValue(
+      connId,
+      {
+        key: kv.key,
+        type: kv.type,
+        index: kv.type === "list" ? row.index - 1 : undefined,
+        field: kv.type === "hash" ? row.left : undefined,
+      },
+      db
+    )
+      .then((r) => {
+        const f = formatForEditor(r.value);
+        setRawSize(r.value.length);
+        setText(f.value);
+        setLanguage(f.language);
+        setNote(f.note);
+        if (r.truncated) {
+          setBlocked(
+            `单条 ${formatBytes(r.size)}，超过 ${formatBytes(8 << 20)} 读取上限，无法安全编辑`
+          );
+        }
+      })
+      .catch((e) => toastError("读取原值失败", e))
+      .finally(() => setFetching(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 拖左边缘调宽，宽度记忆到 localStorage
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = width;
+    let latest = startW;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const move = (ev: PointerEvent) => {
+      const cap = maxWidth();
+      latest = Math.min(Math.max(startW - (ev.clientX - startX), PANEL_WIDTH_MIN), cap);
+      setWidth(latest);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      localStorage.setItem(PANEL_WIDTH_KEY, String(latest));
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    // 拖分隔条时别把列表里的文字一起选中
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+  };
 
   const title =
     kv.type === "hash"
@@ -1574,7 +1958,22 @@ function ElementPanel({
         ? `第 ${row.index} 个成员`
         : `第 ${row.index} 项`;
 
+  /** 手动格式化：不在输入时自动做，否则大文档每敲一个字符就要重排一遍 */
+  const doFormat = () => {
+    const f = formatForEditor(text);
+    setText(f.value);
+    setLanguage(f.language);
+    setNote(f.note);
+    if (f.language === "json") message.success("已格式化");
+    else message.warning(f.note ?? "这段内容不是合法 JSON，未格式化");
+  };
+
   const doSave = async () => {
+    if (blocked) return;
+    if (!scoreOk) {
+      message.warning("分数只能是数字");
+      return;
+    }
     setSaving(true);
     try {
       await setElement(
@@ -1600,8 +1999,27 @@ function ElementPanel({
   };
 
   return (
-    <div className="flex shrink-0 flex-col gap-2 rounded-lg border border-line bg-surface-raised/40 p-3">
-      <div className="flex items-center gap-2">
+    <div
+      ref={panelRef}
+      style={{ width }}
+      className="relative flex shrink-0 flex-col gap-2 rounded-lg border border-line bg-surface-raised/40 p-3"
+    >
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整编辑面板宽度（双击复位）"
+        title="拖动调整宽度，双击复位"
+        onPointerDown={onPointerDown}
+        onDoubleClick={() => {
+          setWidth(PANEL_WIDTH_DEFAULT);
+          localStorage.setItem(PANEL_WIDTH_KEY, String(PANEL_WIDTH_DEFAULT));
+        }}
+        className="group absolute inset-y-0 -left-1 z-10 flex w-2 cursor-col-resize items-center justify-center"
+      >
+        {/* 抓手上常驻一根细线：不给提示的话没人知道这里能拖 */}
+        <span className="h-14 w-[3px] rounded-full bg-line transition-colors group-hover:bg-primary/70" />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
         <span className="shrink-0 text-xs font-medium text-content">编辑 {title}</span>
         {kv.type === "zset" && (
           <>
@@ -1609,28 +2027,61 @@ function ElementPanel({
             <Input
               size="small"
               value={score}
-              onChange={(e) => setScore(e.target.value)}
-              style={{ width: 120 }}
+              inputMode="decimal"
+              status={scoreOk ? undefined : "error"}
+              title="只能是数字"
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === "" || /^[+-]?[\d.eE+-]*$/.test(v)) setScore(v);
+              }}
+              style={{ width: 110 }}
             />
+            {!scoreOk && <span className="shrink-0 text-2xs text-danger">分数必须是数字</span>}
           </>
         )}
         <span className="ml-auto flex shrink-0 items-center gap-2">
-          <span className="text-2xs text-content-faint">Ctrl+S 保存</span>
+          <span className="text-2xs text-content-faint">
+            {language === "json" ? "JSON" : "纯文本"} · {formatBytes(text.length)}
+            {text.length !== rawSize ? `（原文 ${formatBytes(rawSize)}）` : ""} · Ctrl+S 保存
+          </span>
+          <Button size="small" onClick={doFormat} disabled={fetching || Boolean(blocked)}>
+            格式化
+          </Button>
           <Button size="small" onClick={onCancel}>
             取消
           </Button>
-          <Button size="small" type="primary" loading={saving} onClick={() => void doSave()}>
+          <Button
+            size="small"
+            type="primary"
+            loading={saving}
+            disabled={Boolean(blocked) || fetching || !scoreOk}
+            onClick={() => void doSave()}
+          >
             保存
           </Button>
         </span>
       </div>
-      <div className="flex h-[220px] flex-col">
+      {blocked && (
+        <div className="rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-2xs text-warning">
+          {blocked}
+        </div>
+      )}
+      {!blocked && note && <div className="text-2xs text-content-faint">{note}</div>}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {fetching && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center gap-2 bg-surface/60">
+            <Loader2 className="h-4 w-4 animate-spin text-primary-light" />
+            <span className="text-2xs text-content-muted">正在读取完整内容…</span>
+          </div>
+        )}
         <CodeEditor
-          path={`redis://db${db}/${kv.key}/elem-${row.index}`}
-          language={prettyJson(text) ? "json" : "plaintext"}
-          value={prettyJson(text) ?? text}
+          path={`redis://db${db}/${kv.key}/elem-${kv.type}-${row.index}-${row.left}`}
+          language={language}
+          value={text}
           onChange={setText}
           onSave={() => void doSave()}
+          // 大文档自动折行明显掉帧，格式化后的 JSON 本身按行组织，横向滚动就够了
+          wordWrap={text.length <= 256 * 1024}
         />
       </div>
     </div>
@@ -1641,29 +2092,82 @@ function clip(s: string, max = 2000): string {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
-/** 集合里的一行：序号 + （hash 字段名 / zset score）+ 值。raw 是未截断的原值，编辑用。 */
-type Row = { index: number; left: string; right: string; raw: string; score?: string };
+/** 集合里的一行：序号 + （hash 字段名 / zset score）+ 值。raw 是列表视图里的值，可能已被截断。 */
+type Row = {
+  index: number;
+  left: string;
+  right: string;
+  raw: string;
+  score?: string;
+  /** raw 命中引擎的截断标记，不能拿它保存 */
+  clipped?: boolean;
+};
+
+/** 引擎对超长单条的截断标记。 */
+const CLIP_MARK = "…(已截断)";
+
+/** zset 的 score 只认十进制数字：可带正负号、小数、科学计数，inf/nan 一律不收。 */
+const SCORE_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+
+function isScore(s: string): boolean {
+  const v = s.trim();
+  return SCORE_RE.test(v) && Number.isFinite(Number(v));
+}
+
+/**
+ * 编辑器初始内容：合法的 JSON 一律格式化后再交给 Monaco。
+ * 只有超过 4 MB 输入 / 8 MB 输出才退回纯文本——那时卡的是编辑器渲染，不是解析。
+ */
+function formatForEditor(raw: string): {
+  value: string;
+  language: "json" | "plaintext";
+  note: string | null;
+} {
+  if (raw.length > MAX_FORMAT_INPUT) {
+    return {
+      value: raw,
+      language: "plaintext",
+      note: `单条 ${formatBytes(raw.length)}，超过 ${formatBytes(MAX_FORMAT_INPUT)} 格式化上限，已按原文显示`,
+    };
+  }
+  const pretty = prettyJson(raw);
+  if (pretty === null) return { value: raw, language: "plaintext", note: null };
+  if (pretty.length > MAX_FORMAT_OUTPUT) {
+    return {
+      value: raw,
+      language: "plaintext",
+      note: `格式化后约 ${formatBytes(pretty.length)}，超过上限，已按原文显示`,
+    };
+  }
+  return { value: pretty, language: "json", note: null };
+}
 
 /** base 是本页之前已加载的条数：list 的绝对下标、hash/set 的累计序号都靠它算。 */
 function buildRows(kv: KeyValue, base = 0): Row[] {
   const v = kv.value;
+  const clippedOf = (raw: string) => raw.endsWith(CLIP_MARK);
   if (kv.type === "hash" && v && typeof v === "object") {
     return Object.entries(v as Record<string, unknown>).map(([k, val], i) => ({
       index: base + i + 1,
       left: k,
       right: clip(String(val)),
       raw: String(val),
+      clipped: clippedOf(String(val)),
     }));
   }
   if (Array.isArray(v)) {
     if (kv.type === "zset") {
-      return v.map((m, i) => ({
-        index: base + i + 1,
-        left: String((m as ZMember).member ?? ""),
-        right: clip(String((m as ZMember).member ?? "")),
-        raw: String((m as ZMember).member ?? ""),
-        score: String((m as ZMember).score ?? ""),
-      }));
+      return v.map((m, i) => {
+        const member = String((m as ZMember).member ?? "");
+        return {
+          index: base + i + 1,
+          left: member,
+          right: clip(member),
+          raw: member,
+          clipped: clippedOf(member),
+          score: String((m as ZMember).score ?? ""),
+        };
+      });
     }
     if (kv.type === "stream") {
       return v.map((m, i) => {
@@ -1677,11 +2181,12 @@ function buildRows(kv: KeyValue, base = 0): Row[] {
       left: "",
       right: clip(String(item)),
       raw: String(item),
+      clipped: clippedOf(String(item)),
     }));
   }
   if (v === null || v === undefined) return [];
   const raw = typeof v === "string" ? v : JSON.stringify(v, null, 2);
-  return [{ index: base + 1, left: "", right: clip(raw), raw }];
+  return [{ index: base + 1, left: "", right: clip(raw), raw, clipped: clippedOf(raw) }];
 }
 
 function toHex(s: string): string {

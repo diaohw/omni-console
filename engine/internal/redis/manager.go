@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -89,6 +90,11 @@ const MaxCollectionItems int64 = 200
 
 // MaxElementBytes 单个成员的字节上限，超出部分截断并加省略标记。
 const MaxElementBytes = 64 << 10
+
+// MaxElementReadBytes 单条明细读取的上限。
+// 列表视图里的单条是截断过的，编辑前要在明细接口里回读原值；这里给到 8 MB，
+// 覆盖 satelliteList 这种单条 2–3 MB 的 JSON，再大就只读展示。
+const MaxElementReadBytes int64 = 8 << 20
 
 func clipElement(s string) string {
 	if len(s) <= MaxElementBytes {
@@ -803,6 +809,86 @@ func (m *Manager) Delete(ctx context.Context, cfg *conn.ConnConfig, key string) 
 	return c.Del(ctx, key).Result()
 }
 
+// ElementRef 指定集合里的某一个元素。
+type ElementRef struct {
+	Type   string `json:"type"`
+	Index  int64  `json:"index"`  // list 用：元素下标（从 0 开始）
+	Field  string `json:"field"`  // hash 用：字段名
+	Member string `json:"member"` // set/zset 用：成员值
+}
+
+// ElementValue 单个元素的完整内容。
+type ElementValue struct {
+	Value     string `json:"value"`
+	Size      int64  `json:"size"`      // 真实字节数；truncated 时大于已返回长度
+	Truncated bool   `json:"truncated"` // 超过 MaxElementReadBytes，只返回前缀
+}
+
+// GetElement 读集合里单个元素的**完整**值。
+// 列表视图为了控制传输量把每个元素裁到 64 KB，编辑时必须回读原值，
+// 否则一保存就把截断内容写回了 Redis。
+func (m *Manager) GetElement(ctx context.Context, cfg *conn.ConnConfig, key string, ref ElementRef) (ElementValue, error) {
+	var out ElementValue
+	c := m.getClient(cfg)
+	actual, err := c.Type(ctx, key).Result()
+	if err != nil {
+		return out, err
+	}
+	if actual == "none" {
+		return out, fmt.Errorf("键不存在或已过期")
+	}
+	if actual != ref.Type {
+		return out, fmt.Errorf("键类型已变为 %s，请刷新后重试", actual)
+	}
+
+	var raw string
+	switch ref.Type {
+	case "list":
+		raw, err = c.LIndex(ctx, key, ref.Index).Result()
+	case "hash":
+		raw, err = c.HGet(ctx, key, ref.Field).Result()
+	case "set":
+		// set 没有下标，只能扫成员找原值；命中不了就是已被删掉
+		var members []string
+		members, err = c.SMembers(ctx, key).Result()
+		if err == nil {
+			found := false
+			for _, s := range members {
+				if s == ref.Member {
+					raw, found = s, true
+					break
+				}
+			}
+			if !found {
+				return out, fmt.Errorf("成员已不存在，请刷新后重试")
+			}
+		}
+	case "zset":
+		raw = ref.Member
+	default:
+		return out, fmt.Errorf("类型 %s 暂不支持逐条读取", ref.Type)
+	}
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return out, fmt.Errorf("这一条已不存在，请刷新后重试")
+		}
+		return out, err
+	}
+
+	out.Size = int64(len(raw))
+	if out.Size > MaxElementReadBytes {
+		cut := MaxElementReadBytes
+		for cut > 0 && (raw[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		out.Value = raw[:cut]
+		out.Truncated = true
+		return out, nil
+	}
+	out.Value = raw
+	return out, nil
+}
+
 // ElementEdit 描述一次「改集合里单个元素」的请求。
 type ElementEdit struct {
 	Type   string  `json:"type"`
@@ -855,6 +941,45 @@ func (m *Manager) SetElement(ctx context.Context, cfg *conn.ConnConfig, key stri
 	default:
 		return fmt.Errorf("类型 %s 暂不支持逐条编辑", e.Type)
 	}
+}
+
+// RenameHashField 给 hash 的字段改名，返回搬迁的值的字节数。
+// Redis 没有 HRENAME：服务端 HGET 全值 → HSET 新字段 → HDEL 旧字段，值不经过 HTTP，
+// 因此单条多大都能改；先写后删，中途失败最坏留下一个副本，不会丢数据。
+func (m *Manager) RenameHashField(ctx context.Context, cfg *conn.ConnConfig, key, field, newField string) (int64, error) {
+	if strings.TrimSpace(newField) == "" {
+		return 0, fmt.Errorf("新字段名不能为空")
+	}
+	if field == newField {
+		return 0, nil
+	}
+	c := m.getClient(cfg)
+	actual, err := c.Type(ctx, key).Result()
+	if err != nil {
+		return 0, err
+	}
+	if actual == "none" {
+		return 0, fmt.Errorf("键不存在或已过期")
+	}
+	if actual != "hash" {
+		return 0, fmt.Errorf("键类型已变为 %s，请刷新后重试", actual)
+	}
+	val, err := c.HGet(ctx, key, field).Result()
+	if err == redis.Nil {
+		return 0, fmt.Errorf("字段 %s 不存在，可能已被他人修改", field)
+	}
+	if err != nil {
+		return 0, err
+	}
+	_, err = c.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.HSet(ctx, key, newField, val)
+		p.HDel(ctx, key, field)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int64(len(val)), nil
 }
 
 // Expire 设置键的 TTL（秒），ttl<=0 表示移除过期时间。

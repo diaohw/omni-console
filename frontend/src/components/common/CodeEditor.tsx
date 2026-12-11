@@ -90,6 +90,8 @@ export default function CodeEditor({
           scrollbar: { alwaysConsumeMouseWheel: false },
           automaticLayout: false,
           padding: { top: 8, bottom: 8 },
+          // Redis 里的 JSON 经常混排中文/全角标点，逐字符高亮歧义字符只会干扰阅读
+          unicodeHighlight: { ambiguousCharacters: false, invisibleCharacters: false },
           ariaLabel,
         }}
       />

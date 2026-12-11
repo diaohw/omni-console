@@ -189,6 +189,41 @@ export async function setElement(id: string, edit: ElementEdit, db?: string): Pr
   await http.post(`/redis/${id}/element`, edit, { params: withDb({}, db) });
 }
 
+/** 单个元素的完整内容（列表里的那条被裁到 64 KB，编辑前要回读）。 */
+export interface ElementValue {
+  value: string;
+  size: number;
+  /** 超过引擎 8 MB 读取上限，只返回了前缀 */
+  truncated: boolean;
+}
+
+export async function getElementValue(
+  id: string,
+  ref: { key: string; type: string; index?: number; field?: string; member?: string },
+  db?: string
+): Promise<ElementValue> {
+  const { data } = await http.get<ElementValue>(`/redis/${id}/element`, {
+    params: withDb({ ...ref }, db),
+  });
+  return data;
+}
+
+/** 给 hash 的字段改名：值由引擎侧搬迁，不经过 HTTP，大字段不受 8 MB 回读上限影响。 */
+export async function renameHashField(
+  id: string,
+  key: string,
+  field: string,
+  newField: string,
+  db?: string
+): Promise<{ bytes: number }> {
+  const { data } = await http.post<{ ok: boolean; bytes: number }>(
+    `/redis/${id}/element/rename`,
+    { key, field, newField },
+    { params: withDb({}, db) }
+  );
+  return { bytes: data.bytes };
+}
+
 export async function renameKey(
   id: string,
   oldKey: string,
