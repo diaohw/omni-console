@@ -12,6 +12,7 @@ import {
   Moon,
 } from "lucide-react";
 import { useConnectionStore } from "../../stores/connectionStore";
+import { useConnectionsQuery } from "../../hooks/useConnections";
 import { useThemeStore } from "../../stores/themeStore";
 import { typeMeta, connIconType } from "../ui/typeMeta";
 import BrandIcon from "../ui/BrandIcon";
@@ -33,6 +34,9 @@ const COLLAPSE_KEY = "omni.sidebarCollapsed";
 
 export default function Sidebar() {
   const connections = useConnectionStore((s) => s.connections);
+  // 连接列表取数失败时 store 里仍是上一次成功的快照（localStorage），必须标出来
+  const connQuery = useConnectionsQuery();
+  const stale = connQuery.isError && connections.length > 0;
   const dark = useThemeStore((s) => s.dark);
   const toggleTheme = useThemeStore((s) => s.toggle);
   const navigate = useNavigate();
@@ -233,6 +237,18 @@ export default function Sidebar() {
               <Plus className="h-3.5 w-3.5" />
             </button>
           </div>
+        )}
+
+        {stale && !isCollapsed && (
+          <button
+            type="button"
+            onClick={() => void connQuery.refetch()}
+            title="连接列表来自本机缓存，服务端未响应；点击重试"
+            className="mb-1.5 flex w-full cursor-pointer items-center gap-1.5 rounded-md border border-warning/30 bg-warning/5 px-2 py-1 text-left text-[11px] leading-4 text-warning"
+          >
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+            <span className="min-w-0 flex-1 truncate">离线快照 · 点此重试</span>
+          </button>
         )}
 
         {groups.length === 0 && (

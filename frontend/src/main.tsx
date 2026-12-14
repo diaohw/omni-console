@@ -22,6 +22,7 @@ import extensionHostWorkerUrl from "@codingame/monaco-vscode-api/workers/extensi
 import textMateWorkerUrl from "@codingame/monaco-vscode-textmate-service-override/worker?worker&url";
 import App from "./App";
 import ErrorBoundary from "./components/ErrorBoundary";
+import EngineGate from "./components/layout/EngineGate";
 import ToastBridge from "./components/ToastBridge";
 import { queryClient } from "./api/queryClient";
 import { useThemeStore } from "./stores/themeStore";
@@ -120,7 +121,9 @@ function Root() {
         <QueryClientProvider client={queryClient}>
           <ErrorBoundary>
             <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-              <App />
+              <EngineGate>
+                <App />
+              </EngineGate>
             </BrowserRouter>
           </ErrorBoundary>
         </QueryClientProvider>

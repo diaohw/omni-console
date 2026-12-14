@@ -1,4 +1,5 @@
 import axios from "axios";
+import { useEngineStore } from "../stores/engineStore";
 
 // 检测是否运行在 Tauri 桌面壳内。
 const isTauri =
@@ -30,12 +31,24 @@ http.interceptors.request.use((config) => {
   return config;
 });
 
-// 未授权时跳转登录页。
+// 未授权时跳转登录页；顺带把「引擎是否还活着」记进全局状态。
 http.interceptors.response.use(
-  (res) => res,
+  (res) => {
+    useEngineStore.getState().markOk();
+    return res;
+  },
   (error) => {
     const status = error.response?.status;
     const isLogin = error.config?.url?.includes("/auth/login");
+    // 没有 response = 连接被拒/超时；5xx = 引擎活着但内部出错（dev 下 vite 代理连不上后端也是 5xx）
+    if (error.response ? status >= 500 : true) {
+      const reason = error.response
+        ? `HTTP ${status}`
+        : error.code === "ECONNABORTED"
+          ? "请求超时"
+          : "连不上引擎";
+      useEngineStore.getState().markFail(reason);
+    }
     if (status === 401 && !isLogin) {
       localStorage.removeItem("omni.auth.token");
       if (typeof window !== "undefined" && !window.location.pathname.includes("/login")) {
