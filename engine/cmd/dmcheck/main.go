@@ -1,14 +1,14 @@
 // Command dmcheck 是达梦（DM8）接入的能力探针。
 //
 // 用途：在真实达梦环境上逐项验证 Omni Console 引擎对达梦的假设是否成立，
-// 而不是等用户点了「测试连接」才发现协议层根本不兼容。
+// 而不是等用户点了「测试连接」才发现某条元数据 SQL 在达梦上跑不通。
 //
 // 它复用产品同一套代码路径（dialect.DMDialect + sqlexec.Executor），
 // 因此通过即代表引擎侧功能可用，失败也能定位到具体能力项。
 //
 // 用法：
 //
-//	go run ./cmd/dmcheck -host 10.0.0.9 -port 5236 -user SYSDBA -pass SYSDBA
+//	go run ./cmd/dmcheck -host 127.0.0.1 -port 5236 -user SYSDBA -pass SYSDBA
 //	go run ./cmd/dmcheck -host 127.0.0.1 -schema SYSDBA -table T_USER -verbose
 package main
 
@@ -73,7 +73,7 @@ func main() {
 	}
 	db, err := d.Open(cfg)
 	if err != nil {
-		fail("构造连接（达梦按 PostgreSQL 协议接入）", err)
+		fail("构造连接（达梦 DM 协议驱动）", err)
 		summarize(0, 1)
 		os.Exit(1)
 	}
@@ -104,10 +104,7 @@ func main() {
 			fmt.Println("\n结论：连不上目标端口，属于网络/实例问题，尚未触及协议层。")
 			fmt.Println("请先确认实例已启动、端口（默认 5236）与防火墙策略，再重跑本探针。")
 		} else {
-			fmt.Println("\n结论：达梦未接受 PostgreSQL 线协议连接，现有 dialect.DMDialect（复用 pgx）不可用。")
-			fmt.Println("可选路线：① 达梦官方 Go 驱动（需 CGO，注意三平台交叉编译成本）")
-			fmt.Println("          ② JDBC/ODBC 桥接进程（多一个运行时，但兼容性最好）")
-			fmt.Println("          ③ 桌面端暂不支持达梦，仅 Web 版通过桥接接入")
+			fmt.Println("\n结论：达梦拒绝了 DM 协议握手，请检查账号密码、实例状态与驱动版本。")
 		}
 		os.Exit(1)
 	}
@@ -171,11 +168,11 @@ func main() {
 		return "绑定参数往返正常", nil
 	})
 
-	// 7. information_schema：方言层元数据查询的基础
-	c.check("information_schema", func(ctx context.Context) (string, error) {
+	// 7. 元数据视图：方言层元数据查询的基础（达梦走 Oracle 风格 DBA_*）
+	c.check("DBA_TABLES 元数据视图", func(ctx context.Context) (string, error) {
 		var n int
 		err := db.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM information_schema.tables").Scan(&n)
+			"SELECT COUNT(*) FROM DBA_TABLES").Scan(&n)
 		return fmt.Sprintf("可见表数=%d", n), err
 	})
 
@@ -193,6 +190,90 @@ func main() {
 			names = append(names, t.Name)
 		}
 		return fmt.Sprintf("%d 张表，例如 %s", len(list), strings.Join(names, ", ")), nil
+	})
+
+	// 8.1 模式列表：达梦的 schema 即用户
+	c.check("方言层 Schemas()", func(ctx context.Context) (string, error) {
+		list, err := d.Schemas(ctx, db)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%d 个模式：%s", len(list), strings.Join(head(list, 5), ", ")), nil
+	})
+
+	// 8.2 切模式：SQL 里裸表名要靠它命中目标模式
+	c.check("SET SCHEMA 切模式", func(ctx context.Context) (string, error) {
+		// SET SCHEMA 是非查询语句，只能用 Exec（用 Query 会返回「非查询SQL语句」）
+		if _, err := db.ExecContext(ctx, `SET SCHEMA "`+c.schema+`"`); err != nil {
+			return "", err
+		}
+		var now string
+		if err := db.QueryRowContext(ctx,
+			"SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA')").Scan(&now); err != nil {
+			return "", err
+		}
+		if now != c.schema {
+			return "", fmt.Errorf("切模式未生效：期望 %s，实际 %s", c.schema, now)
+		}
+		if c.cfg.Schema != "" {
+			_, _ = db.ExecContext(ctx, `SET SCHEMA "`+c.cfg.Schema+`"`)
+		}
+		return "当前模式=" + now, nil
+	})
+
+	// 8.3 列 / 索引 / 视图 / 过程 / 统计：设计表与结构树都要用
+	if c.table != "" {
+		c.check("方言层 Columns()", func(ctx context.Context) (string, error) {
+			cols, err := d.Columns(ctx, db, c.schema, c.table)
+			if err != nil {
+				return "", err
+			}
+			desc := make([]string, 0, 3)
+			for i, col := range cols {
+				if i >= 3 {
+					break
+				}
+				desc = append(desc, fmt.Sprintf("%s %s", col.Name, col.DataType))
+			}
+			return fmt.Sprintf("%d 列：%s", len(cols), strings.Join(desc, ", ")), nil
+		})
+		c.check("方言层 Indexes()", func(ctx context.Context) (string, error) {
+			list, err := d.Indexes(ctx, db, c.schema, c.table)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%d 个索引", len(list)), nil
+		})
+		c.check("方言层 ForeignKeys()", func(ctx context.Context) (string, error) {
+			list, err := d.ForeignKeys(ctx, db, c.schema, c.table)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%d 个外键", len(list)), nil
+		})
+	} else {
+		fmt.Println("[SKIP] Columns / Indexes / ForeignKeys（未指定 -table）")
+	}
+	c.check("方言层 Views()", func(ctx context.Context) (string, error) {
+		list, err := d.Views(ctx, db, c.schema)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%d 个视图", len(list)), nil
+	})
+	c.check("方言层 Procedures()", func(ctx context.Context) (string, error) {
+		list, err := d.Procedures(ctx, db, c.schema)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%d 个过程/函数", len(list)), nil
+	})
+	c.check("方言层 Stats()", func(ctx context.Context) (string, error) {
+		info, err := d.Stats(ctx, db, c.cfg)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("版本=%s，%d 个模式有容量数据", info.Version, len(info.Databases)), nil
 	})
 
 	// 9. 流式游标：分块拉取在达梦上必须同样成立
@@ -229,6 +310,12 @@ func main() {
 			if err != nil {
 				return "", err
 			}
+			if c.verbose {
+				fmt.Println("\n--- 重建出的 DDL（可人工核对）---")
+				fmt.Println(ddl)
+				fmt.Println("--- DDL 结束 ---")
+				fmt.Println()
+			}
 			return fmt.Sprintf("采集到 %d 个字段，重建 DDL %d 字符", len(def.Columns), len(ddl)), nil
 		})
 	} else {
@@ -238,11 +325,10 @@ func main() {
 	fmt.Println(strings.Repeat("-", 64))
 	summarize(c.passed, c.failed)
 	if c.failed > 0 {
-		fmt.Println("\n结论：达梦接入存在阻塞项。若「协议握手」失败，说明达梦未提供 PostgreSQL 线协议，")
-		fmt.Println("需改走 达梦官方 Go 驱动（CGO）或 JDBC 桥；其余项失败则按方言层逐个覆盖。")
+		fmt.Println("\n结论：达梦接入存在阻塞项，按上面 [FAIL] 的条目逐个修方言实现。")
 		os.Exit(1)
 	}
-	fmt.Println("\n结论：全部通过，达梦可沿用当前方言实现接入。")
+	fmt.Println("\n结论：全部通过，达梦方言实现可用。")
 }
 
 func (c *checker) check(name string, fn func(context.Context) (string, error)) bool {
@@ -304,4 +390,12 @@ func firstLine(s string) string {
 		return s[:i]
 	}
 	return s
+}
+
+// head 截取切片前 n 个元素。
+func head[T any](in []T, n int) []T {
+	if len(in) <= n {
+		return in
+	}
+	return in[:n]
 }

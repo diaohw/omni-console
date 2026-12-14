@@ -76,16 +76,16 @@ func (e *Executor) SnapshotTable(
 		colCharset := c.Charset
 
 		def.Columns = append(def.Columns, ColumnChange{
-			Index:      i,
-			Action:     ActionAdd,
-			Name:       c.Name,
-			Type:       spec.Type,
-			Length:     spec.Length,
-			Scale:      spec.Scale,
-			Nullable:   c.Nullable,
-			PrimaryKey: c.PrimaryKey,
-			Default:    normalizeDefault(c.DataType, c.Default),
-			Comment:    c.Comment,
+			Index:         i,
+			Action:        ActionAdd,
+			Name:          c.Name,
+			Type:          spec.Type,
+			Length:        spec.Length,
+			Scale:         spec.Scale,
+			Nullable:      c.Nullable,
+			PrimaryKey:    c.PrimaryKey,
+			Default:       normalizeDefault(c.DataType, c.Default),
+			Comment:       c.Comment,
 			RawType:       c.RawType,
 			Collation:     colCollation,
 			Charset:       colCharset,
@@ -219,17 +219,23 @@ func parseColumnMetaType(raw string) ColumnChange {
 		s = s[:i]
 	}
 	alias := map[string]string{
-		"character varying":            "varchar",
-		"character":                    "char",
-		"integer":                      "int",
-		"double precision":             "double",
-		"numeric":                      "decimal",
-		"timestamp without time zone":  "timestamp",
-		"timestamp with time zone":     "timestamptz",
-		"time without time zone":       "time",
-		"time with time zone":          "timetz",
-		"boolean":                      "boolean",
-		"jsonb":                        "json",
+		"character varying":           "varchar",
+		"character":                   "char",
+		"integer":                     "int",
+		"double precision":            "double",
+		"numeric":                     "decimal",
+		"timestamp without time zone": "timestamp",
+		"timestamp with time zone":    "timestamptz",
+		"time without time zone":      "time",
+		"time with time zone":         "timetz",
+		"boolean":                     "boolean",
+		"jsonb":                       "json",
+		// 达梦（Oracle 风格类型名）
+		"number":        "decimal",
+		"varchar2":      "varchar",
+		"nvarchar2":     "nvarchar",
+		"binary_float":  "float",
+		"binary_double": "double",
 	}
 	if a, ok := alias[s]; ok {
 		s = a

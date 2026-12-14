@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	_ "gitee.com/chunanyong/dm" // 达梦 DM8 驱动
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
@@ -42,8 +43,19 @@ func pgDSN(cfg *conn.ConnConfig) string {
 	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s", cfg.User, cfg.Password, cfg.Host, cfg.Port, cfg.Database)
 }
 
-// RegisterDatabase 注册 MySQL / PostgreSQL 的连接测试能力。
+// dmDSN 达梦连接串：dm://user:pass@host:port?schema=xxx（驱动不做 URL 解码，按原样拼接）。
+// 注意不要拿 Database 当模式：达梦的 Database 是库名（如 DAMENG）。
+func dmDSN(cfg *conn.ConnConfig) string {
+	dsn := fmt.Sprintf("dm://%s:%s@%s:%d", cfg.User, cfg.Password, cfg.Host, cfg.Port)
+	if cfg.Schema != "" {
+		dsn += "?schema=" + cfg.Schema
+	}
+	return dsn
+}
+
+// RegisterDatabase 注册 MySQL / PostgreSQL / 达梦的连接测试能力。
 func RegisterDatabase(r *Registry) {
 	r.Register(pingCapability{typ: conn.TypeMySQL, driver: "mysql", dsn: mysqlDSN})
 	r.Register(pingCapability{typ: conn.TypePostgres, driver: "pgx", dsn: pgDSN})
+	r.Register(pingCapability{typ: conn.TypeDM, driver: "dm", dsn: dmDSN})
 }

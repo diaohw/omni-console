@@ -58,11 +58,13 @@ var Capabilities = map[string]map[string]Capability{
 			Label:    "达梦",
 			Category: "database",
 			Supports: Supports{
-				Schema: true, View: true, Matview: true, Function: true,
+				// 达梦是「单库 + 多模式」模型，模式层对应 Oracle 的 schema
+				Schema: true, View: true, Matview: false, Function: true,
 				Procedure: true, Trigger: true, Check: true, UserMgr: true,
 				DDL: true, Query: true,
 			},
 			Labels: map[string]string{"schema": "模式", "function": "函数"},
+			Quote:  "double",
 		},
 	},
 

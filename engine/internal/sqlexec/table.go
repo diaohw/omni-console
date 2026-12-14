@@ -26,16 +26,24 @@ func (e *Executor) PageTable(ctx context.Context, cfg *conn.ConnConfig, schema, 
 	if err != nil {
 		return nil, err
 	}
+	// 达梦这类「库≠模式」的方言：前端可能把库名当 schema 传下来，
+	// 直接拼进 SQL 会报「无效的模式名」，这里先归一化（无效则不限模式）
+	schema = dialect.SchemaFor(ctx, d, db, schema)
 	qualified := qualify(d, schema, table)
-
-	// 用户手写的 WHERE 条件：拒绝多语句，其余交给数据库解析
-	customWhere := ""
+	// 用户手写的条件：允许「WHERE 之后的部分 + 可选 ORDER BY」。
+	// 排序子句要单独摘出来——COUNT(*) 带上 ORDER BY 有的库直接报错，
+	// 而且排序对计数没有意义。
+	customWhere, orderBy := splitOrderBy("")
 	if len(rawWhere) > 0 {
 		customWhere = strings.TrimSpace(rawWhere[0])
 		customWhere = strings.TrimSuffix(customWhere, ";")
 		if strings.Contains(customWhere, ";") {
 			return nil, fmt.Errorf("筛选条件不能包含分号（不支持多语句）")
 		}
+		customWhere, orderBy = splitOrderBy(customWhere)
+	}
+	if orderBy != "" && strings.Contains(orderBy, ";") {
+		return nil, fmt.Errorf("排序条件不能包含分号（不支持多语句）")
 	}
 
 	cols, err := d.Columns(ctx, db, schema, table)
@@ -71,8 +79,11 @@ func (e *Executor) PageTable(ctx context.Context, cfg *conn.ConnConfig, schema, 
 		return nil, err
 	}
 
-	query := d.Paginate("SELECT * FROM "+qualified+where, offset, limit)
-	rows, err := db.QueryContext(ctx, query)
+	query := "SELECT * FROM " + qualified + where
+	if orderBy != "" {
+		query += " ORDER BY " + orderBy
+	}
+	rows, err := db.QueryContext(ctx, d.Paginate(query, offset, limit))
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +112,75 @@ func (e *Executor) PageTable(ctx context.Context, cfg *conn.ConnConfig, schema, 
 		out.Rows = append(out.Rows, row)
 	}
 	return out, rows.Err()
+}
+
+// CountRows 精确统计表行数。
+//
+// 达梦的 DBA_TABLES.NUM_ROWS 只有跑过 DBMS_STATS 才有值（实测业务库全是 NULL），
+// 所以表列表的「行数」得按表实时数；实测 count(*) 走段扫描，几百万行也就几秒。
+func (e *Executor) CountRows(ctx context.Context, cfg *conn.ConnConfig, schema, table string) (int64, error) {
+	if !safeIdent(schema) || !safeIdent(table) {
+		return 0, fmt.Errorf("非法的表标识符")
+	}
+	db, d, err := e.dialectDB(cfg)
+	if err != nil {
+		return 0, err
+	}
+	schema = dialect.SchemaFor(ctx, d, db, schema)
+	var n int64
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+qualify(d, schema, table)).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// safeIdent 复用 ddl.go 的标识符校验，避免把请求参数直接拼进 SQL 造成注入。
+func safeIdent(name string) bool { return name == "" || identRe.MatchString(name) }
+
+// splitOrderBy 把用户输入拆成「过滤条件」和「ORDER BY 之后的部分」。
+// 只认顶层（不在引号/括号内）的最后一个 ORDER BY：
+// 这样 where 里出现 'order by' 字面量、或函数参数里带括号，都不会被误拆。
+func splitOrderBy(cond string) (string, string) {
+	s := strings.TrimSpace(cond)
+	if s == "" {
+		return "", ""
+	}
+	lower := strings.ToLower(s)
+	idx := -1
+	depth := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				if i+1 < len(s) && s[i+1] == quote { // '' / "" 转义的连续引号
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		}
+		if depth == 0 && quote == 0 && strings.HasPrefix(lower[i:], "order by") {
+			if i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r' || s[i-1] == ')' {
+				idx = i
+			}
+		}
+	}
+	if idx < 0 {
+		return s, ""
+	}
+	return strings.TrimSpace(s[:idx]), strings.TrimSpace(s[idx+len("order by"):])
 }
 
 // UpdateRow 按 where 条件更新表数据。

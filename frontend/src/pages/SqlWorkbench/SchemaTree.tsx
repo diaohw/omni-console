@@ -111,8 +111,12 @@ interface SchemaTreeProps {
   database?: string;
   /** 当前库（用于高亮） */
   activeDb?: string;
+  /** 当前模式（用于高亮 + 自动展开） */
+  activeSchema?: string;
   onSelectTable?: (schema: string, table: string) => void;
   onSelectDatabase?: (db: string) => void;
+  /** 选中某个模式：右侧展示该模式的表列表 */
+  onSelectSchema?: (db: string, schema: string) => void;
   onDesignTable?: (schema: string, table: string) => void;
   /** 在指定库/模式上开一个新的查询页（工作台会把查询绑定到该库/模式） */
   onNewQuery?: (opts: { db?: string; schema?: string }) => void;
@@ -156,8 +160,10 @@ const emptyDbState = (): DbState => ({
 export default function SchemaTree({
   connId,
   activeDb,
+  activeSchema,
   onSelectTable,
   onSelectDatabase,
+  onSelectSchema,
   onDesignTable,
   onNewQuery,
   onNewTable,
@@ -190,8 +196,8 @@ export default function SchemaTree({
       .catch(() => setDbList([]));
   }, [connId]);
 
-  const loadDb = async (db: string) => {
-    if (dbState[db]?.loaded || dbState[db]?.loading) return;
+  const loadDb = async (db: string, force = false) => {
+    if (!force && (dbState[db]?.loaded || dbState[db]?.loading)) return;
     setDbState((s) => ({ ...s, [db]: { ...(s[db] ?? emptyDbState()), loading: true } }));
     const [schemas, tables, views, matviews, procedures] = await Promise.all([
       listSchemas(connId, db).catch(() => [] as string[]),
@@ -215,21 +221,40 @@ export default function SchemaTree({
     }));
   };
 
-  // 外部切库（查询页工具条的「库」下拉）→ 自动展开并加载该库的表。
-  // 首次挂载、以及 activeDb 从空解析出值时都不展开：进工作台先看库列表，由用户自己点开。
+  // 当前库变化（工具条切库 / 概览点模式 / 打开表回填）→ 展开该库并加载对象。
+  // 之前只在 prev 非空且变化时才展开，导致从概览点模式进来时树是折叠的。
   const prevActiveDb = useRef("");
   useEffect(() => {
-    const prev = prevActiveDb.current;
-    prevActiveDb.current = activeDb || "";
     if (!activeDb) return;
-    if (!prev || prev === activeDb) return;
-    if (expandedDb[activeDb]) return;
-    setDbState({});
+    const prev = prevActiveDb.current;
+    prevActiveDb.current = activeDb;
+    // 当前库必须展开：折叠状态下看得到高亮却看不到内容，用户会以为丢了
     setExpandedDb({ [activeDb]: true });
+    if (prev !== activeDb) {
+      // 换库：清掉上一个库的对象缓存与模式展开状态，避免串库
+      setDbState({});
+      setExpandedSchema({});
+      void loadDb(activeDb, true);
+      return;
+    }
     void loadDb(activeDb);
     // 仅在 activeDb 变化时响应；不回调 onSelectDatabase（避免跳走）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDb]);
+
+  /**
+   * 达梦：单实例单库 + 多模式，没有「多库」这一层。
+   * 树里再套一个 DAMENG 只会多一层无意义的折叠（用户看不到「库」的语义），
+   * 所以把模式直接提到顶层，观感对齐 MySQL 直接列出库。
+   */
+  const flatSingleDb =
+    conn?.type === "dm" && dbList.length === 1 ? dbList[0] : null;
+
+  useEffect(() => {
+    // 没有 DAMENG 这一行可点，进工作台就得把模式列表拉起来
+    if (flatSingleDb) void loadDb(flatSingleDb);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flatSingleDb]);
 
   const toggleDb = (db: string) => {
     const willOpen = !expandedDb[db];
@@ -244,12 +269,6 @@ export default function SchemaTree({
       setExpandedDb({});
     }
     onSelectDatabase?.(db);
-  };
-
-  /** 多模式库（PG）里给对象名加 schema 前缀，避免同名混淆 */
-  const withSchema = (db: string, schema: string | undefined) => {
-    const multi = (dbState[db]?.schemas?.length ?? 0) > 1;
-    return multi && schema ? `${schema}.` : "";
   };
 
   /** 渲染「表 / 视图 / 实体化视图 / 函数」四组；schema 非空时只显示该模式 */
@@ -270,33 +289,45 @@ export default function SchemaTree({
                                     {withTableMenu(
                                       t.schema || db,
                                       t.name,
-                                      <button
-                                        type="button"
-                                        onClick={() => void toggleTable(db, t)}
-                                        onDoubleClick={() =>
-                                          onSelectTable?.(t.schema || db, t.name)
-                                        }
+                                      <div
                                         title={t.comment || undefined}
-                                        className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-content transition-colors hover:bg-surface-raised"
+                                        className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-content transition-colors hover:bg-surface-raised"
                                       >
-                                        {ts.open ? (
-                                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-content-muted" />
-                                        ) : (
-                                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-content-muted" />
-                                        )}
-                                        <Table className="h-4 w-4 shrink-0 text-primary-light" />
-                                        <span className="truncate">
-                                          <span className="text-content-faint">
-                                            {withSchema(db, t.schema)}
-                                          </span>
-                                          {t.name}
-                                        </span>
-                                        {t.rows !== undefined && t.rows >= 0 && (
-                                          <span className="ml-auto shrink-0 font-mono text-xs text-content-faint">
-                                            {t.rows}
-                                          </span>
-                                        )}
-                                      </button>
+                                        {/* 小箭头只负责展开/收起字段，跟「打开表」解耦：
+                                            之前单击被用来展开字段，点表名没有任何反应 */}
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void toggleTable(db, t);
+                                          }}
+                                          className="flex shrink-0 cursor-pointer items-center text-content-muted"
+                                          title={ts.open ? "收起字段" : "展开字段"}
+                                          aria-label={ts.open ? "收起字段" : "展开字段"}
+                                        >
+                                          {ts.open ? (
+                                            <ChevronDown className="h-3.5 w-3.5" />
+                                          ) : (
+                                            <ChevronRight className="h-3.5 w-3.5" />
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => onSelectTable?.(t.schema || db, t.name)}
+                                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                                          title={`${t.schema || db}.${t.name}（单击打开数据）`}
+                                        >
+                                          <Table className="h-4 w-4 shrink-0 text-primary-light" />
+                                          {/* 模式和表是父子层级，表名再加模式前缀会读成「RY-CLOUD.SYS_USER」，
+                                              既拖长又不便扫读；完整限定名放 title 里 */}
+                                          <span className="truncate">{t.name}</span>
+                                          {t.rows !== undefined && t.rows >= 0 && (
+                                            <span className="ml-auto shrink-0 font-mono text-xs text-content-faint">
+                                              {t.rows}
+                                            </span>
+                                          )}
+                                        </button>
+                                      </div>
                                     )}
 
                                     {ts.open && (
@@ -430,6 +461,7 @@ export default function SchemaTree({
                                   <button
                                     key={v.name}
                                     type="button"
+                                    onClick={() => onSelectTable?.(v.schema || db, v.name)}
                                     onDoubleClick={() => onSelectTable?.(v.schema || db, v.name)}
                                     className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-content transition-colors hover:bg-surface-raised"
                                   >
@@ -450,17 +482,13 @@ export default function SchemaTree({
                                   <button
                                     key={`${v.schema}.${v.name}`}
                                     type="button"
+                                    onClick={() => onSelectTable?.(v.schema || db, v.name)}
                                     onDoubleClick={() => onSelectTable?.(v.schema || db, v.name)}
                                     title={v.comment || undefined}
                                     className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-content transition-colors hover:bg-surface-raised"
                                   >
                                     <Eye className="h-4 w-4 shrink-0 text-warning" />
-                                    <span className="truncate">
-                                      <span className="text-content-faint">
-                                        {withSchema(db, v.schema)}
-                                      </span>
-                                      {v.name}
-                                    </span>
+                                    <span className="truncate">{v.name}</span>
                                   </button>
                                 ))}
                               </Group>
@@ -947,10 +975,61 @@ export default function SchemaTree({
 
   const curDb = () => localStorage.getItem("omni.currentDb") || conn?.database || undefined;
 
+  /** 渲染某个库下的模式列表（DM 顶层、PG 库下一层都用它） */
+  const renderSchemaList = (db: string, st: DbState) =>
+    st.schemas.map((sch) => {
+      const key = `${db}.${sch}`;
+      const isActiveSchema = activeSchema === sch;
+      const sopen =
+        !!expandedSchema[key] || st.schemas.length === 1 || isActiveSchema;
+      const cnt = st.tables.filter((t) => (t.schema || db) === sch).length;
+      return (
+        <div key={sch} onContextMenu={(e) => e.stopPropagation()}>
+          <Dropdown trigger={["contextMenu"]} menu={schemaMenu(db, sch)}>
+            <button
+              type="button"
+              onClick={() => {
+                // 选中模式：右侧切到该模式的表列表；
+                // 只有一个模式时不允许折叠，其它情况顺手展开
+                if (st.schemas.length > 1) {
+                  setExpandedSchema((m) => ({ ...m, [key]: !m[key] }));
+                }
+                onSelectSchema?.(db, sch);
+              }}
+              className={`flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-sm transition-colors hover:bg-surface-raised ${
+                isActiveSchema
+                  ? "bg-primary-subtle font-medium text-primary"
+                  : "text-content"
+              }`}
+              title={`模式 ${sch}`}
+            >
+              {sopen ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-content-muted" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-content-muted" />
+              )}
+              <Layers className="h-4 w-4 shrink-0 text-primary-light" />
+              <span className="truncate">{sch}</span>
+              <span className="ml-auto shrink-0 font-mono text-xs text-content-faint">
+                {cnt}
+              </span>
+            </button>
+          </Dropdown>
+          {sopen && (
+            <div className="ml-3 border-l border-line-subtle pl-2">
+              {renderObjectGroups(db, st, sch)}
+            </div>
+          )}
+        </div>
+      );
+    });
+
   /** 渲染单个连接节点；compact=true 时只渲染库列表（连接已在左栏选中，不再重复一层） */
   const renderConn = (c: ConnConfig, depth: number, compact = false) => {
     const isCurrent = c.id === connId;
     const connOpen = expandedConn[c.id] ?? isCurrent;
+    // 达梦只在当前连接上抹掉「库」这一层
+    const flatDb = isCurrent ? flatSingleDb : null;
     const meta = TYPE_ICON[c.type] ?? { icon: ServerIcon, className: "text-content-muted" };
     const ConnIcon = meta.icon;
     return (
@@ -989,11 +1068,21 @@ export default function SchemaTree({
 
         {/* compact 模式直接展开当前连接的库列表 */}
         {(compact || (connOpen && isCurrent)) && (
-          <div className="ml-3 border-l border-line-subtle pl-2">
-            {dbList.length === 0 && (
+          <div className={flatDb ? "" : "ml-3 border-l border-line-subtle pl-2"}>
+            {!flatDb && dbList.length === 0 && (
               <p className="px-2 py-3 text-center text-xs text-content-faint">暂无数据库</p>
             )}
-            {dbList.map((db) => {
+            {flatDb &&
+              (() => {
+                const st = dbState[flatDb];
+                if (!st || st.loading) {
+                  return <p className="px-2 py-1.5 text-xs text-content-faint">加载中…</p>;
+                }
+                return st.schemas.length > 0
+                  ? renderSchemaList(flatDb, st)
+                  : renderObjectGroups(flatDb, st);
+              })()}
+            {(flatDb ? [] : dbList).map((db) => {
               const open = !!expandedDb[db];
               const st = dbState[db];
               return (
@@ -1032,45 +1121,7 @@ export default function SchemaTree({
                       {st?.loaded &&
                         ((st.schemas?.length ?? 0) > 0 ? (
                           // 库 → 模式（可展开）→ 表/视图/实体化视图/函数
-                          st.schemas.map((sch) => {
-                            const key = `${db}.${sch}`;
-                            const sopen = !!expandedSchema[key] || st.schemas.length === 1;
-                            const cnt = st.tables.filter(
-                              (t) => (t.schema || db) === sch
-                            ).length;
-                            return (
-                              <div key={sch} onContextMenu={(e) => e.stopPropagation()}>
-                                <Dropdown trigger={["contextMenu"]} menu={schemaMenu(db, sch)}>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      // 只有一个模式时不允许折叠
-                                      if (st.schemas.length === 1) return;
-                                      setExpandedSchema((m) => ({ ...m, [key]: !m[key] }));
-                                    }}
-                                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-sm text-content transition-colors hover:bg-surface-raised"
-                                    title={`模式 ${sch}`}
-                                  >
-                                    {sopen ? (
-                                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-content-muted" />
-                                    ) : (
-                                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-content-muted" />
-                                    )}
-                                    <Layers className="h-4 w-4 shrink-0 text-primary-light" />
-                                    <span className="truncate">{sch}</span>
-                                    <span className="ml-auto shrink-0 font-mono text-xs text-content-faint">
-                                      {cnt}
-                                    </span>
-                                  </button>
-                                </Dropdown>
-                                {sopen && (
-                                  <div className="ml-3 border-l border-line-subtle pl-2">
-                                    {renderObjectGroups(db, st, sch)}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })
+                          renderSchemaList(db, st)
                         ) : (
                           // MySQL 等无模式概念：对象直接挂在库下
                           renderObjectGroups(db, st)

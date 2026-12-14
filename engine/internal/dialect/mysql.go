@@ -420,8 +420,8 @@ SELECT VERSION(), @@version_comment, @@hostname, @@port, @@socket,
 		&out.Charset, &out.Collation, &pool, &maxConn,
 	)
 	out.Port = strconv.FormatInt(port, 10)
-	out.BufferPoolSize = pool
-	out.MaxConnections = maxConn
+	out.BufferPoolSize = int64Ptr(pool)
+	out.MaxConnections = int64Ptr(maxConn)
 
 	// 运行态：Uptime / 连接数 / 查询量 / 慢查询
 	rows, err := db.QueryContext(ctx, `
@@ -436,13 +436,13 @@ SHOW GLOBAL STATUS WHERE Variable_name IN ('Uptime','Threads_connected','Questio
 			n, _ := strconv.ParseInt(val, 10, 64)
 			switch name {
 			case "Uptime":
-				out.UptimeSeconds = n
+				out.UptimeSeconds = int64Ptr(n)
 			case "Threads_connected":
-				out.ThreadsConnected = n
+				out.ThreadsConnected = int64Ptr(n)
 			case "Questions":
-				out.Questions = n
+				out.Questions = int64Ptr(n)
 			case "Slow_queries":
-				out.SlowQueries = n
+				out.SlowQueries = int64Ptr(n)
 			}
 		}
 	}

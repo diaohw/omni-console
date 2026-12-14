@@ -10,16 +10,20 @@ export default function PageHeader({
   badge,
   extra,
   icon,
+  leading,
 }: {
   title: ReactNode;
   description?: ReactNode;
   badge?: ReactNode;
   extra?: ReactNode;
   icon?: ReactNode;
+  /** 标题左侧的导航位（返回按钮等），与标题同基线对齐 */
+  leading?: ReactNode;
 }) {
   return (
     <div className="flex items-start justify-between gap-4 px-5 pb-4 pt-5">
       <div className="flex min-w-0 items-start gap-2.5">
+        {leading}
         {icon && (
           <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary-subtle text-primary">
             {icon}

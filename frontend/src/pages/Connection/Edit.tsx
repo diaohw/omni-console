@@ -1,7 +1,15 @@
-import { toastError } from "../../lib/toast";
+import { toastError, errText } from "../../lib/toast";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { ArrowLeft, Plus, Save } from "lucide-react";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Loader2,
+  Plus,
+  PlugZap,
+  Save,
+  XCircle,
+} from "lucide-react";
 import {
   App,
   Button,
@@ -18,7 +26,9 @@ import { useConnectionStore } from "../../stores/connectionStore";
 import { useCreateConnection, useUpdateConnection } from "../../hooks/useConnections";
 import { CONN_TYPE_OPTIONS } from "../../api/client";
 import { createGroup, listGroups } from "../../api/groups";
+import { testConnection } from "../../api/connections";
 import BrandIcon from "../../components/ui/BrandIcon";
+import PageHeader from "../../components/ui/PageHeader";
 import { CATEGORY_OPTIONS } from "../../components/ui/typeMeta";
 import { cn } from "../../lib/cn";
 import type {
@@ -58,10 +68,50 @@ const CATEGORY_DEFAULT_TYPE: Record<string, ConnType> = {
   ssh: "ssh",
 };
 
-// 具体类型 → 大类型
+/** 具体类型 → 大类型 */
 function categoryOf(t: ConnType): string {
   return DB_TYPES.includes(t) ? "database" : t;
 }
+
+/**
+ * 「库名」这个字段在各能力域里含义完全不同，只有真正有意义的类型才显示：
+ * Redis 是 DB 索引、MongoDB 是认证库、ES 是默认索引、RabbitMQ 是 VHost；
+ * Kafka / ZooKeeper / SSH 没有对应概念，一律不显示（之前统一叫「数据库 / 索引 / VHost」是 bug）。
+ */
+const DATA_SCOPE: Partial<
+  Record<ConnType, { label: string; placeholder: string; help?: string; numeric?: boolean }>
+> = {
+  redis: {
+    label: "DB 索引",
+    placeholder: "0",
+    help: "0-15，留空默认 0；不同索引的数据互相隔离",
+    numeric: true,
+  },
+  mongodb: {
+    label: "认证数据库",
+    placeholder: "admin",
+    help: "用于校验账号的库，留空默认 admin",
+  },
+  elasticsearch: {
+    label: "默认索引",
+    placeholder: "my-index",
+    help: "进入工作台后默认展开的索引，留空则不预选",
+  },
+  rabbitmq: {
+    label: "VHost",
+    placeholder: "/",
+    help: "留空为默认虚拟主机 /",
+  },
+};
+
+const SASL_MECHANISMS = [
+  { label: "PLAIN（默认）", value: "plain" },
+  { label: "SCRAM-SHA-256", value: "scram-sha-256" },
+  { label: "SCRAM-SHA-512", value: "scram-sha-512" },
+  { label: "OAUTHBEARER", value: "oauthbearer" },
+  { label: "Kerberos (GSSAPI)", value: "kerberos" },
+  { label: "无认证（免密码集群）", value: "none" },
+];
 
 const emptySSL = (): SSLConfig => ({ enabled: false, mode: "preferred" });
 const emptyHTTP = (): HTTPConfig => ({ enabled: false, host: "", port: 8080 });
@@ -94,6 +144,8 @@ const emptyForm = (type: ConnType = "mysql"): ConnConfig => ({
   advanced: emptyAdvanced(),
 });
 
+type TestState = { ok: boolean; text: string; ms: number };
+
 export default function ConnectionEditPage() {
   const { message } = App.useApp();
   const { id } = useParams<{ id: string }>();
@@ -116,6 +168,8 @@ export default function ConnectionEditPage() {
 
   const [form, setForm] = useState<ConnConfig>(() => emptyForm(typeParam));
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testState, setTestState] = useState<TestState | null>(null);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
 
   useEffect(() => {
@@ -140,24 +194,75 @@ export default function ConnectionEditPage() {
   }, [existing]);
 
   const isDb = form.category === "database" || DB_TYPES.includes(form.type);
-
-  // 切换大类（新建时在页头选，编辑时也允许换类型）：保留名称/主机/凭据，只换类型与默认端口
-  const switchCategory = (cat: string) => {
-    const t = (CATEGORY_DEFAULT_TYPE[cat] ?? "mysql") as ConnType;
-    setForm((f) => ({ ...f, type: t, category: cat, port: DEFAULT_PORT[t] ?? f.port }));
-  };
+  // 非数据库类型里，除 SSH 本身外都支持 TLS 与 SSH 隧道（Redis / MongoDB / ES / Kafka / RabbitMQ / ZooKeeper）
+  const hasNetTabs = !isDb && form.type !== "ssh";
+  const typeLabel =
+    CONN_TYPE_OPTIONS.find((o) => o.value === form.type)?.label ?? form.type;
   const activeCategory = DB_TYPES.includes(form.type) ? "database" : form.category;
 
   const back = () => navigate("/connections");
 
+  // 切换大类（新建时在页头选，编辑时也允许换类型）：保留名称/主机/凭据，
+  // 只换类型与默认端口；库名/索引/VHost 的语义随类型变化，必须清空避免张冠李戴。
+  const switchCategory = (cat: string) => {
+    const t = (CATEGORY_DEFAULT_TYPE[cat] ?? "mysql") as ConnType;
+    setTestState(null);
+    setForm((f) => ({
+      ...f,
+      type: t,
+      category: cat,
+      port: DEFAULT_PORT[t] ?? f.port,
+      database: "",
+    }));
+  };
+
   const onTypeChange = (v: string) => {
     const t = v as ConnType;
+    setTestState(null);
     setForm((f) => ({
       ...f,
       type: t,
       category: categoryOf(t),
       port: DEFAULT_PORT[v] ?? f.port,
+      database: "",
     }));
+  };
+
+  const setExtra = (key: string, value: string) =>
+    setForm((f) => ({ ...f, extra: { ...(f.extra ?? {}), [key]: value } }));
+
+  /** 测试失败文案统一为「连接失败：原因」；原因里已有的“连接 XX 失败：”前缀先去掉，避免重复。 */
+  const failText = (detail?: string) => {
+    const d = (detail ?? "").replace(/^\s*连接[\u4e00-\u9fa5]{0,8}?失败\s*[：:]\s*/, "").trim();
+    return d ? `连接失败：${d}` : "连接失败";
+  };
+
+  /** 测试连接：直接用当前表单（未保存也能测），失败原因原样展示 */
+  const runTest = () => {
+    if (!form.host.trim()) {
+      message.warning("请先填写主机地址");
+      return;
+    }
+    setTesting(true);
+    setTestState(null);
+    const started = performance.now();
+    // 未保存的连接不带 ID，服务端不会为它缓存客户端
+    testConnection({ ...form, id: isEdit ? form.id : "" })
+      .then((r) => {
+        const ms = Math.round(performance.now() - started);
+        const ok = !!r.success;
+        const text = ok ? r.message || "连接成功" : failText(r.message);
+        setTestState({ ok, text, ms });
+        if (ok) message.success(`连接成功（${ms} ms）`);
+        else message.error(text);
+      })
+      .catch((e) => {
+        const ms = Math.round(performance.now() - started);
+        const text = failText(errText(e));
+        setTestState({ ok: false, text, ms });
+        message.error(text);
+      })
+      .finally(() => setTesting(false));
   };
 
   const save = () => {
@@ -206,125 +311,217 @@ export default function ConnectionEditPage() {
   }
 
   return (
-    <div className="mx-auto max-w-4xl p-6">
-      {/* 顶部：返回 + 标题 */}
-      <div className="mb-6 flex items-center gap-3">
-        <button
-          type="button"
-          onClick={back}
-          className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-line text-content-secondary transition-colors hover:bg-surface-raised hover:text-content"
-          aria-label="返回"
-          title="返回连接列表"
-        >
-          <ArrowLeft className="h-4 w-4" />
-        </button>
-        <div>
-          <h1 className="text-xl font-semibold text-content">
-            {isEdit ? "编辑连接" : "新建连接"}
-          </h1>
-          <p className="mt-0.5 text-sm text-content-muted">
-            {CONN_TYPE_OPTIONS.find((o) => o.value === form.type)?.label ?? form.type}
-            {isDb ? " · 数据库连接（含 SSL / SSH / HTTP / 高级参数）" : ""}
-          </p>
-        </div>
-      </div>
+    <div className="mx-auto w-full max-w-5xl pb-10">
+      <PageHeader
+        leading={
+          <button
+            type="button"
+            onClick={back}
+            aria-label="返回连接列表"
+            title="返回连接列表"
+            className="mt-1 flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+          </button>
+        }
+        title={isEdit ? "编辑连接" : "新建连接"}
+        description={
+          <>
+            {typeLabel}
+            <span className="mx-1.5 text-content-faint">·</span>
+            默认端口 {DEFAULT_PORT[form.type] ?? "—"}
+            {isDb && (
+              <>
+                <span className="mx-1.5 text-content-faint">·</span>
+                支持 SSL / SSH / HTTP 隧道与高级连接参数
+              </>
+            )}
+            {!isDb && hasNetTabs && (
+              <>
+                <span className="mx-1.5 text-content-faint">·</span>
+                支持 TLS 与 SSH 隧道
+              </>
+            )}
+          </>
+        }
+        extra={
+          isEdit && form.id ? (
+            <span className="hidden font-mono text-[11px] text-content-faint sm:inline">
+              ID {form.id}
+            </span>
+          ) : null
+        }
+      />
 
-      {/* 连接类型：在这里选，不再靠前置弹窗，少一次跳转也不会有误触 */}
-      <div className="mb-4 rounded-xl border border-line bg-surface-panel p-3">
-        <div className="mb-2 text-[11px] font-medium uppercase tracking-[0.08em] text-content-faint">
-          连接类型
-        </div>
-        <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
-          {CATEGORY_OPTIONS.map((opt) => {
-            const active = activeCategory === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => switchCategory(opt.value)}
-                aria-pressed={active}
-                className={cn(
-                  "flex cursor-pointer flex-col items-center gap-1.5 rounded-lg border p-2 transition-colors",
-                  active
-                    ? "border-primary/50 bg-surface-raised ring-1 ring-primary/25"
-                    : "border-line hover:border-primary/35 hover:bg-surface-raised"
-                )}
-              >
-                <BrandIcon type={opt.value} size={20} />
-                <span
+      <div className="px-5">
+        {/* 连接类型：与连接管理页的磁贴同一套卡片语言（1px 边框 + 抬升悬停） */}
+        <div className="rounded-lg border border-line bg-surface-panel">
+          <div className="border-b border-line-subtle px-4 py-2.5 text-[11px] font-medium uppercase tracking-[0.08em] text-content-faint">
+            连接类型
+          </div>
+          <div className="grid grid-cols-4 gap-1.5 p-3 sm:grid-cols-8">
+            {CATEGORY_OPTIONS.map((opt) => {
+              const active = activeCategory === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => switchCategory(opt.value)}
+                  aria-pressed={active}
                   className={cn(
-                    "text-[11px] leading-4",
-                    active ? "font-medium text-content" : "text-content-muted"
+                    "flex cursor-pointer flex-col items-center gap-1.5 rounded-md border px-1 py-2 transition-colors",
+                    active
+                      ? "border-primary/50 bg-primary-subtle text-primary"
+                      : "border-transparent text-content-muted hover:border-line hover:bg-surface-raised hover:text-content"
                   )}
                 >
-                  {opt.label}
-                </span>
-              </button>
-            );
-          })}
+                  <BrandIcon type={opt.value} size={20} />
+                  <span className={cn("text-[11px] leading-4", active && "font-medium")}>
+                    {opt.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
 
-      <div className="rounded-xl border border-line bg-surface-panel p-6">
-        {isDb ? (
-          <Tabs
-            destroyInactiveTabPane={false}
-            items={[
-              {
-                key: "general",
-                label: "常规",
-                children: (
-                  <GeneralTab
-                    form={form}
-                    setForm={setForm}
-                    onTypeChange={onTypeChange}
-                    groups={groups}
-                    setGroups={setGroups}
-                  />
-                ),
-              },
-              {
-                key: "ssl",
-                label: "SSL",
-                children: <SSLTab form={form} setForm={setForm} />,
-              },
-              {
-                key: "ssh",
-                label: "SSH",
-                children: <SSHTab form={form} setForm={setForm} />,
-              },
-              {
-                key: "http",
-                label: "HTTP",
-                children: <HTTPTab form={form} setForm={setForm} />,
-              },
-              {
-                key: "advanced",
-                label: "高级",
-                children: <AdvancedTab form={form} setForm={setForm} />,
-              },
-            ]}
-          />
-        ) : (
-          <StandardForm
-            form={form}
-            setForm={setForm}
-            groups={groups}
-            setGroups={setGroups}
-          />
-        )}
+        <div className="mt-3 rounded-lg border border-line bg-surface-panel">
+          <div className={cn(isDb || hasNetTabs ? "px-4 pt-1" : "p-4 sm:p-5")}>
+            {isDb ? (
+              <Tabs
+                destroyInactiveTabPane={false}
+                items={[
+                  {
+                    key: "general",
+                    label: "常规",
+                    children: (
+                      <GeneralTab
+                        form={form}
+                        setForm={setForm}
+                        onTypeChange={onTypeChange}
+                        groups={groups}
+                        setGroups={setGroups}
+                        onChange={() => setTestState(null)}
+                      />
+                    ),
+                  },
+                  {
+                    key: "ssl",
+                    label: "SSL",
+                    children: <SSLTab form={form} setForm={setForm} />,
+                  },
+                  {
+                    key: "ssh",
+                    label: "SSH",
+                    children: <SSHTab form={form} setForm={setForm} />,
+                  },
+                  {
+                    key: "http",
+                    label: "HTTP",
+                    children: <HTTPTab form={form} setForm={setForm} />,
+                  },
+                  {
+                    key: "advanced",
+                    label: "高级",
+                    children: <AdvancedTab form={form} setForm={setForm} />,
+                  },
+                ]}
+              />
+            ) : hasNetTabs ? (
+              <Tabs
+                destroyInactiveTabPane={false}
+                items={[
+                  {
+                    key: "general",
+                    label: "常规",
+                    children: (
+                      <StandardForm
+                        form={form}
+                        setForm={setForm}
+                        groups={groups}
+                        setGroups={setGroups}
+                        setExtra={setExtra}
+                        onChange={() => setTestState(null)}
+                      />
+                    ),
+                  },
+                  {
+                    key: "tls",
+                    label: "TLS",
+                    children: <SSLTab form={form} setForm={setForm} variant="generic" />,
+                  },
+                  {
+                    key: "ssh",
+                    label: "SSH",
+                    children: (
+                      <SSHTab
+                        form={form}
+                        setForm={setForm}
+                        desc="通过跳板机转发连接（内网实例没有公网入口时使用）"
+                      />
+                    ),
+                  },
+                ]}
+              />
+            ) : (
+              <StandardForm
+                form={form}
+                setForm={setForm}
+                groups={groups}
+                setGroups={setGroups}
+                setExtra={setExtra}
+                onChange={() => setTestState(null)}
+              />
+            )}
+          </div>
 
-        {/* 底部操作 */}
-        <div className="mt-6 flex items-center justify-end gap-2 border-t border-line pt-5">
-          <Button onClick={back}>取消</Button>
-          <Button
-            type="primary"
-            icon={<Save className="h-4 w-4" />}
-            loading={saving}
-            onClick={save}
-          >
-            保存
-          </Button>
+          {/* 底部操作：左侧测试（含结果回显），右侧取消/保存 */}
+          <div className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
+            <Button
+              icon={
+                testing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <PlugZap className="h-4 w-4" />
+                )
+              }
+              onClick={runTest}
+              loading={testing}
+            >
+              测试连接
+            </Button>
+            {testState && (
+              <span
+                className={cn(
+                  "flex min-w-0 max-w-[320px] items-center gap-1.5 text-xs sm:max-w-[520px]",
+                  testState.ok ? "text-success" : "text-danger"
+                )}
+              >
+                {testState.ok ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <XCircle className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span className="truncate" title={testState.text}>
+                  {testState.text}
+                </span>
+                <span className="shrink-0 font-mono text-content-faint">
+                  {testState.ms} ms
+                </span>
+              </span>
+            )}
+            <div className="ml-auto flex items-center gap-2">
+              <Button onClick={back}>取消</Button>
+              <Button
+                type="primary"
+                icon={<Save className="h-4 w-4" />}
+                loading={saving}
+                onClick={save}
+              >
+                保存
+              </Button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -338,21 +535,26 @@ function GeneralTab({
   onTypeChange,
   groups,
   setGroups,
+  onChange,
 }: {
   form: ConnConfig;
   setForm: React.Dispatch<React.SetStateAction<ConnConfig>>;
   onTypeChange: (v: string) => void;
   groups: GroupInfo[];
   setGroups: React.Dispatch<React.SetStateAction<GroupInfo[]>>;
+  onChange: () => void;
 }) {
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 pb-1">
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label="名称">
           <Input
             value={form.name}
             placeholder="例如：生产 MySQL"
-            onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+            onChange={(e) => {
+              onChange();
+              setForm((f) => ({ ...f, name: e.target.value }));
+            }}
           />
         </Field>
         <Field label="数据库类型">
@@ -419,18 +621,20 @@ function GeneralTab({
         />
       </div>
 
-      <Checkbox
-        checked={form.rememberPassword ?? true}
-        onChange={(e) => setForm((f) => ({ ...f, rememberPassword: e.target.checked }))}
-      >
-        记住密码
-      </Checkbox>
-      <Checkbox
-        checked={form.readOnly ?? false}
-        onChange={(e) => setForm((f) => ({ ...f, readOnly: e.target.checked }))}
-      >
-        只读连接（禁止执行写操作）
-      </Checkbox>
+      <div className="flex flex-col gap-2">
+        <Checkbox
+          checked={form.rememberPassword ?? true}
+          onChange={(e) => setForm((f) => ({ ...f, rememberPassword: e.target.checked }))}
+        >
+          记住密码
+        </Checkbox>
+        <Checkbox
+          checked={form.readOnly ?? false}
+          onChange={(e) => setForm((f) => ({ ...f, readOnly: e.target.checked }))}
+        >
+          只读连接（禁止执行写操作）
+        </Checkbox>
+      </div>
     </div>
   );
 }
@@ -458,41 +662,67 @@ function EnableCard({
   );
 }
 
-// ---------------- SSL ----------------
+// ---------------- SSL / TLS ----------------
+// 数据库方言有完整的 pg 风格模式（preferred / required / verify-*）；
+// 中间件客户端只有「加不加密」和「校不校验证书」两件事，所以通用类型用简化选项。
+const GENERIC_TLS_MODES = [
+  { label: "加密，不校验证书（自签证书常用）", value: "require" },
+  { label: "加密并校验证书", value: "verify-full" },
+];
+
 function SSLTab({
   form,
   setForm,
+  variant = "db",
 }: {
   form: ConnConfig;
   setForm: React.Dispatch<React.SetStateAction<ConnConfig>>;
+  variant?: "db" | "generic";
 }) {
   const ssl = form.ssl ?? emptySSL();
   const patch = (p: Partial<SSLConfig>) =>
     setForm((f) => ({ ...f, ssl: { ...(f.ssl ?? emptySSL()), ...p } }));
   const disabled = !ssl.enabled;
+  const generic = variant === "generic";
+  // 通用类型：把 verify* 统一显示成「校验」，其余显示成「不校验」
+  const genericMode = (ssl.mode || "").startsWith("verify") ? "verify-full" : "require";
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 py-1">
       <EnableCard
-        title="SSL 加密"
-        desc="启用后使用 SSL/TLS 加密连接数据库"
+        title={generic ? "TLS 加密" : "SSL 加密"}
+        desc={
+          generic
+            ? "启用后使用 TLS 加密连接（云上实例通常要求加密）"
+            : "启用后使用 SSL/TLS 加密连接数据库"
+        }
         checked={ssl.enabled}
-        onChange={(v) => patch({ enabled: v })}
+        onChange={(v) => patch({ enabled: v, mode: generic ? "require" : ssl.mode })}
       />
-      <Field label="SSL 模式">
-        <Select
-          value={ssl.mode || "preferred"}
-          onChange={(v) => patch({ mode: v })}
-          disabled={disabled}
-          style={{ width: "100%" }}
-          options={[
-            { label: "Preferred（优先）", value: "preferred" },
-            { label: "Required（必需）", value: "required" },
-            { label: "Verify CA（校验 CA）", value: "verify-ca" },
-            { label: "Verify Full（完全校验）", value: "verify-full" },
-            { label: "Disabled（禁用）", value: "disabled" },
-          ]}
-        />
+      <Field label={generic ? "证书校验" : "SSL 模式"}>
+        {generic ? (
+          <Select
+            value={genericMode}
+            onChange={(v) => patch({ mode: v })}
+            disabled={disabled}
+            style={{ width: "100%" }}
+            options={GENERIC_TLS_MODES}
+          />
+        ) : (
+          <Select
+            value={ssl.mode || "preferred"}
+            onChange={(v) => patch({ mode: v })}
+            disabled={disabled}
+            style={{ width: "100%" }}
+            options={[
+              { label: "Preferred（优先）", value: "preferred" },
+              { label: "Required（必需）", value: "required" },
+              { label: "Verify CA（校验 CA）", value: "verify-ca" },
+              { label: "Verify Full（完全校验）", value: "verify-full" },
+              { label: "Disabled（禁用）", value: "disabled" },
+            ]}
+          />
+        )}
       </Field>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <CertUpload
@@ -525,18 +755,20 @@ function SSLTab({
 function SSHTab({
   form,
   setForm,
+  desc = "通过跳板机转发连接数据库",
 }: {
   form: ConnConfig;
   setForm: React.Dispatch<React.SetStateAction<ConnConfig>>;
+  desc?: string;
 }) {
   const enabled = form.sshEnabled ?? !!form.sshHost;
   const disabled = !enabled;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 py-1">
       <EnableCard
         title="SSH 隧道"
-        desc="通过跳板机转发连接数据库"
+        desc={desc}
         checked={enabled}
         onChange={(v) => setForm((f) => ({ ...f, sshEnabled: v }))}
       />
@@ -594,7 +826,7 @@ function HTTPTab({
   const disabled = !http.enabled;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 py-1">
       <EnableCard
         title="HTTP 隧道"
         desc="通过 HTTP 代理隧道连接数据库"
@@ -654,7 +886,7 @@ function AdvancedTab({
     setForm((f) => ({ ...f, advanced: { ...(f.advanced ?? emptyAdvanced()), ...p } }));
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 py-1">
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label="客户端字符集">
           <Select
@@ -709,8 +941,7 @@ function AdvancedTab({
           />
         </Field>
       </div>
-
-      </div>
+    </div>
   );
 }
 
@@ -720,19 +951,30 @@ function StandardForm({
   setForm,
   groups,
   setGroups,
+  setExtra,
+  onChange,
 }: {
   form: ConnConfig;
   setForm: React.Dispatch<React.SetStateAction<ConnConfig>>;
   groups: GroupInfo[];
   setGroups: React.Dispatch<React.SetStateAction<GroupInfo[]>>;
+  setExtra: (key: string, value: string) => void;
+  onChange: () => void;
 }) {
+  const scope = DATA_SCOPE[form.type];
+  const isKafka = form.type === "kafka";
+
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label="名称">
           <Input
             value={form.name}
-            onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+            placeholder={`例如：生产 ${CONN_TYPE_OPTIONS.find((o) => o.value === form.type)?.label ?? ""}`}
+            onChange={(e) => {
+              onChange();
+              setForm((f) => ({ ...f, name: e.target.value }));
+            }}
           />
         </Field>
         {/* 类型只由页头那行图标决定，这里只做只读回显，避免两个入口互相打架 */}
@@ -743,11 +985,19 @@ function StandardForm({
           </div>
         </Field>
       </div>
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Field label="主机">
+        <Field
+          label={isKafka ? "Broker 地址（支持多个，逗号分隔）" : "主机"}
+          help={
+            isKafka
+              ? "集群填任意 2~3 个 broker 即可，例如 broker1,broker2,broker3（共用下方端口）；单个地址也可写成 host:port 覆盖端口。客户端不需要填 ZooKeeper。"
+              : undefined
+          }
+        >
           <Input
             value={form.host}
-            placeholder="127.0.0.1"
+            placeholder={isKafka ? "broker1,broker2,broker3" : "127.0.0.1"}
             onChange={(e) => setForm((f) => ({ ...f, host: e.target.value }))}
           />
         </Field>
@@ -761,45 +1011,184 @@ function StandardForm({
           />
         </Field>
       </div>
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Field label="用户名">
+        <Field label={isKafka ? "SASL 用户名" : "用户名"}>
           <Input
             value={form.user}
+            placeholder={isKafka ? "留空表示免认证集群" : undefined}
             onChange={(e) => setForm((f) => ({ ...f, user: e.target.value }))}
           />
         </Field>
-        <Field label="密码">
+        <Field label={isKafka ? "SASL 密码" : "密码"}>
           <Input.Password
             value={form.password}
             onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
           />
         </Field>
       </div>
+
+      {isKafka && (
+        <>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label="SASL 认证机制">
+              <Select
+                value={form.extra?.saslMechanism || (form.user ? "plain" : "none")}
+                options={SASL_MECHANISMS}
+                onChange={(v) => setExtra("saslMechanism", v)}
+                style={{ width: "100%" }}
+              />
+            </Field>
+            <Field label="连接超时（秒）">
+              <InputNumber
+                value={Number(form.extra?.connectTimeout ?? 8)}
+                min={1}
+                max={30}
+                onChange={(v) => setExtra("connectTimeout", String(v ?? 8))}
+                style={{ width: "100%" }}
+              />
+            </Field>
+          </div>
+
+          {(form.extra?.saslMechanism === "oauthbearer" ||
+            form.extra?.saslMechanism === "oauth") && (
+            <div className="space-y-3 rounded-lg border border-line-subtle bg-surface-panel p-3">
+             
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label="静态 Token" help="从 OIDC 平台拿到的 access_token，可留空">
+                  <Input.Password
+                    value={form.extra?.oauthToken ?? ""}
+                    onChange={(e) => setExtra("oauthToken", e.target.value)}
+                    className="font-mono"
+                  />
+                </Field>
+                <Field label="Token 端点" help="例如 https://idp/realms/x/protocol/openid-connect/token">
+                  <Input
+                    value={form.extra?.oauthTokenUrl ?? ""}
+                    onChange={(e) => setExtra("oauthTokenUrl", e.target.value)}
+                  />
+                </Field>
+                <Field label="Client ID">
+                  <Input
+                    value={form.extra?.oauthClientId ?? ""}
+                    onChange={(e) => setExtra("oauthClientId", e.target.value)}
+                  />
+                </Field>
+                <Field label="Client Secret">
+                  <Input.Password
+                    value={form.extra?.oauthClientSecret ?? ""}
+                    onChange={(e) => setExtra("oauthClientSecret", e.target.value)}
+                  />
+                </Field>
+                <Field label="Scope（可选）">
+                  <Input
+                    value={form.extra?.oauthScope ?? ""}
+                    onChange={(e) => setExtra("oauthScope", e.target.value)}
+                  />
+                </Field>
+              </div>
+            </div>
+          )}
+
+          {(form.extra?.saslMechanism === "kerberos" ||
+            form.extra?.saslMechanism === "gssapi") && (
+            <div className="space-y-3 rounded-lg border border-line-subtle bg-surface-panel p-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label="krb5.conf 路径">
+                  <Input
+                    value={form.extra?.krb5ConfPath ?? ""}
+                    placeholder="C:\kerberos\krb5.conf"
+                    onChange={(e) => setExtra("krb5ConfPath", e.target.value)}
+                    className="font-mono"
+                  />
+                </Field>
+                <Field label="Keytab 路径" help="留空则用上方 SASL 密码登录">
+                  <Input
+                    value={form.extra?.krb5KeytabPath ?? ""}
+                    placeholder="C:\kerberos\user.keytab"
+                    onChange={(e) => setExtra("krb5KeytabPath", e.target.value)}
+                    className="font-mono"
+                  />
+                </Field>
+                <Field label="Principal" help="例如 kafka-user@EXAMPLE.COM">
+                  <Input
+                    value={form.extra?.krb5Principal ?? ""}
+                    onChange={(e) => setExtra("krb5Principal", e.target.value)}
+                    className="font-mono"
+                  />
+                </Field>
+                <Field label="Realm">
+                  <Input
+                    value={form.extra?.krb5Realm ?? ""}
+                    placeholder="EXAMPLE.COM"
+                    onChange={(e) => setExtra("krb5Realm", e.target.value)}
+                    className="font-mono"
+                  />
+                </Field>
+                <Field label="服务名" help="broker 的 Kerberos 服务名，默认 kafka">
+                  <Input
+                    value={form.extra?.krb5Service ?? ""}
+                    placeholder="kafka"
+                    onChange={(e) => setExtra("krb5Service", e.target.value)}
+                  />
+                </Field>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <Field label="Schema Registry（可选）" help="填了之后在 Kafka 页面出现「Schema」页签">
+              <Input
+                value={form.extra?.schemaRegistry ?? ""}
+                placeholder="http://127.0.0.1:8081"
+                onChange={(e) => setExtra("schemaRegistry", e.target.value)}
+              />
+            </Field>
+            <Field label="SR 用户名（可选）">
+              <Input
+                value={form.extra?.schemaRegistryUser ?? ""}
+                onChange={(e) => setExtra("schemaRegistryUser", e.target.value)}
+              />
+            </Field>
+            <Field label="SR 密码（可选）">
+              <Input.Password
+                value={form.extra?.schemaRegistryPass ?? ""}
+                onChange={(e) => setExtra("schemaRegistryPass", e.target.value)}
+              />
+            </Field>
+          </div>
+        </>
+      )}
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Field label="数据库 / 索引 / VHost（可选）">
-          <Input
-            value={form.database}
-            onChange={(e) => setForm((f) => ({ ...f, database: e.target.value }))}
-          />
-        </Field>
-        <GroupField
-          form={form}
-          setForm={setForm}
-          groups={groups}
-          setGroups={setGroups}
-        />
+        {scope && (
+          <Field label={`${scope.label}（可选）`} help={scope.help}>
+            {scope.numeric ? (
+              <InputNumber
+                value={form.database ? Number(form.database) : null}
+                min={0}
+                max={15}
+                placeholder={scope.placeholder}
+                onChange={(v) => setForm((f) => ({ ...f, database: v == null ? "" : String(v) }))}
+                style={{ width: "100%" }}
+              />
+            ) : (
+              <Input
+                value={form.database}
+                placeholder={scope.placeholder}
+                onChange={(e) => setForm((f) => ({ ...f, database: e.target.value }))}
+              />
+            )}
+          </Field>
+        )}
+        <GroupField form={form} setForm={setForm} groups={groups} setGroups={setGroups} />
       </div>
+
       <Checkbox
         checked={form.rememberPassword ?? true}
         onChange={(e) => setForm((f) => ({ ...f, rememberPassword: e.target.checked }))}
       >
         记住密码
-      </Checkbox>
-      <Checkbox
-        checked={form.readOnly ?? false}
-        onChange={(e) => setForm((f) => ({ ...f, readOnly: e.target.checked }))}
-      >
-        只读连接（禁止执行写操作）
       </Checkbox>
     </div>
   );
@@ -981,11 +1370,20 @@ function GroupField({
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+function Field({
+  label,
+  help,
+  children,
+}: {
+  label: string;
+  help?: string;
+  children: React.ReactNode;
+}) {
   return (
     <div>
       <label className="mb-1.5 block text-sm text-content-secondary">{label}</label>
       {children}
+      {help && <p className="mt-1 text-[11px] leading-4 text-content-faint">{help}</p>}
     </div>
   );
 }

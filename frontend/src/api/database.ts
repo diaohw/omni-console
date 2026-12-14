@@ -266,6 +266,18 @@ export async function pageTable(
   return data;
 }
 
+/** 精确统计单表行数（达梦等没有统计信息的库用）。 */
+export async function tableRowCount(
+  id: string,
+  schema: string,
+  table: string
+): Promise<number> {
+  const { data } = await http.get<{ count: number }>(`/database/${id}/table/count`, {
+    params: { schema, table },
+  });
+  return data.count;
+}
+
 /** 备份表结构（保存前调用），返回备份文件路径。 */
 export async function backupTableDDL(
   id: string,

@@ -80,6 +80,7 @@ func (h *DatabaseHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/database/{id}/triggers", h.triggers)
 	mux.HandleFunc("GET /api/database/{id}/stats", h.stats)
 	mux.HandleFunc("GET /api/database/{id}/table/data", h.tableData)
+	mux.HandleFunc("GET /api/database/{id}/table/count", h.tableCount)
 	mux.HandleFunc("GET /api/database/{id}/table/ddl", h.tableDDL)
 	mux.HandleFunc("POST /api/database/{id}/table/ddl/backup", h.backupTableDDL)
 	mux.HandleFunc("POST /api/database/{id}/table/alter", h.alterTable)
@@ -449,6 +450,31 @@ func (h *DatabaseHandler) tableData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, data)
+}
+
+// tableCount 精确统计单表行数（表列表的「行数」列）。
+func (h *DatabaseHandler) tableCount(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	cfg = cfgWithDatabase(r, cfg)
+	schema := r.URL.Query().Get("schema")
+	if schema != "" {
+		cfg.Schema = schema
+	}
+	table := r.URL.Query().Get("table")
+	if table == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少 table 参数"))
+		return
+	}
+	n, err := h.exec.CountRows(r.Context(), cfg, schema, table)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"count": n})
 }
 
 type rowEditReq struct {

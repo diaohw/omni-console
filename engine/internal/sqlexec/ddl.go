@@ -119,6 +119,7 @@ type TableAlterReq struct {
 // 安全性由 quote() 的引号转义保证，这里只排除控制字符与语句分隔符。
 var identRe = regexp.MustCompile("^[^\x00-\x1f`\";\\\\/]+$")
 var typeRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_ ]*$`)
+
 // 默认值允许除控制字符与反斜杠外的字符：字符串值已由 normalizeDefault
 // 统一加引号，引号内特殊字符（#、/、空格等）是安全的。
 var defaultRe = regexp.MustCompile("^[^\\x00-\\x1f\\\\]+$")
@@ -205,10 +206,16 @@ func defaultExpr(v *string) string {
 	return " DEFAULT " + d
 }
 
-// autoIncExpr MySQL 的 AUTO_INCREMENT（其它方言通过 SERIAL/IDENTITY 表达）。
+// autoIncExpr MySQL 的 AUTO_INCREMENT / 达梦的 IDENTITY（PG 走 serial/identity 语义由类型表达）。
 func autoIncExpr(typ conn.ConnType, c ColumnChange) string {
-	if typ == conn.TypeMySQL && c.AutoIncrement {
+	if !c.AutoIncrement {
+		return ""
+	}
+	switch typ {
+	case conn.TypeMySQL:
 		return " AUTO_INCREMENT"
+	case conn.TypeDM:
+		return " IDENTITY(1, 1)"
 	}
 	return ""
 }
@@ -252,9 +259,9 @@ func mergeColumns(in []ColumnChange) []ColumnChange {
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Index < sorted[j].Index })
 
 	type grp struct {
-		dropIdx  int // -1 表示没有 drop
-		nonIdx   int // -1 表示没有 add/modify
-		nonDrop  ColumnChange
+		dropIdx int // -1 表示没有 drop
+		nonIdx  int // -1 表示没有 add/modify
+		nonDrop ColumnChange
 	}
 	groups := map[string]*grp{}
 	var order []string
@@ -397,6 +404,7 @@ func BuildAlterStatements(typ conn.ConnType, req *TableAlterReq) ([]string, erro
 	}
 
 	isMySQL := typ == conn.TypeMySQL
+	isDM := typ == conn.TypeDM
 	tbl := qualified(typ, req.Schema, req.Table)
 	var out []string
 
@@ -423,11 +431,18 @@ func BuildAlterStatements(typ conn.ConnType, req *TableAlterReq) ([]string, erro
 					return nil, err
 				}
 			}
-			d := quote(typ, c.Name) + " " + typeExpr(c) + nullableExpr(c.Nullable) + defaultExpr(c.Default)
-			if isMySQL && c.Nullable && d == quote(typ, c.Name)+" "+typeExpr(c)+" NULL" {
-				d += " DEFAULT NULL"
+			// 达梦要求 IDENTITY 紧跟类型，放在 NOT NULL / DEFAULT 之前
+			var d string
+			if isDM {
+				d = quote(typ, c.Name) + " " + typeExpr(c) + autoIncExpr(typ, c) +
+					nullableExpr(c.Nullable) + defaultExpr(c.Default)
+			} else {
+				d = quote(typ, c.Name) + " " + typeExpr(c) + nullableExpr(c.Nullable) + defaultExpr(c.Default)
+				if isMySQL && c.Nullable && d == quote(typ, c.Name)+" "+typeExpr(c)+" NULL" {
+					d += " DEFAULT NULL"
+				}
+				d += autoIncExpr(typ, c) + onUpdateExpr(c)
 			}
-			d += autoIncExpr(typ, c) + onUpdateExpr(c)
 			if isMySQL && c.Comment != "" {
 				d += " COMMENT " + sqlStr(c.Comment)
 			}
@@ -559,6 +574,16 @@ func BuildAlterStatements(typ conn.ConnType, req *TableAlterReq) ([]string, erro
 				s += " COMMENT " + sqlStr(c.Comment)
 			}
 			out = append(out, s)
+			continue
+		}
+		if isDM {
+			// 达梦沿 Oracle 语义：一条 MODIFY 同时改类型/可空/默认值
+			out = append(out, fmt.Sprintf("ALTER TABLE %s MODIFY %s %s%s%s",
+				tbl, quote(typ, c.Name), typeExpr(c), nullableExpr(c.Nullable), defaultExpr(c.Default)))
+			if c.Comment != "" {
+				out = append(out, fmt.Sprintf("COMMENT ON COLUMN %s.%s IS %s",
+					tbl, quote(typ, c.Name), sqlStr(c.Comment)))
+			}
 			continue
 		}
 		out = append(out, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s",
@@ -739,7 +764,8 @@ func BuildAlterStatements(typ conn.ConnType, req *TableAlterReq) ([]string, erro
 		if err := checkIdent("触发器名", trg.Name); err != nil {
 			return nil, err
 		}
-		if isMySQL {
+		if isMySQL || isDM {
+			// 达梦的触发器挂在模式上（没有 PG 的 ON table 子句）
 			out = append(out, fmt.Sprintf("DROP TRIGGER %s", quote(typ, trg.Name)))
 		} else {
 			out = append(out, fmt.Sprintf("DROP TRIGGER %s ON %s", quote(typ, trg.Name), tbl))
@@ -833,6 +859,10 @@ func BuildRenameStatements(typ conn.ConnType, schema, table, newName string) ([]
 	if typ == conn.TypeMySQL {
 		return []string{fmt.Sprintf("RENAME TABLE %s TO %s", old, nw)}, nil
 	}
+	if typ == conn.TypeDM {
+		// 达梦的 RENAME 只接受新表名（不带模式前缀）
+		return []string{fmt.Sprintf("ALTER TABLE %s RENAME TO %s", old, quote(typ, newName))}, nil
+	}
 	return []string{fmt.Sprintf("ALTER TABLE %s RENAME TO %s", old, quote(typ, newName))}, nil
 }
 
@@ -849,9 +879,18 @@ func BuildDuplicateStatements(typ conn.ConnType, schema, table, newName string, 
 	nw := qualByType(typ, schema, newName)
 
 	var out []string
-	if typ == conn.TypeMySQL {
+	switch typ {
+	case conn.TypeMySQL:
 		out = append(out, fmt.Sprintf("CREATE TABLE %s LIKE %s", nw, old))
-	} else {
+	case conn.TypeDM:
+		// 达梦没有 LIKE 复制语法，用 CTAS：只要结构时加恒假条件
+		if withData {
+			out = append(out, fmt.Sprintf("CREATE TABLE %s AS SELECT * FROM %s", nw, old))
+			withData = false
+		} else {
+			out = append(out, fmt.Sprintf("CREATE TABLE %s AS SELECT * FROM %s WHERE 1 = 0", nw, old))
+		}
+	default:
 		out = append(out, fmt.Sprintf("CREATE TABLE %s (LIKE %s INCLUDING ALL)", nw, old))
 	}
 	if withData {

@@ -8,6 +8,7 @@ import type { SqlLanguageClientHandle } from "../../lib/sqlLsp";
 import {
   Archive,
   ArrowLeft,
+  ArrowLeftRight,
   Home,
   X,
   Clock,
@@ -36,6 +37,7 @@ import {
   listDatabases,
   listSchemas,
   getDatabaseStats,
+  tableRowCount,
 } from "../../api/database";
 import type { DatabaseStat, ServerInfo, StreamChunk } from "../../api/database";
 import type { ResultSet, ExecResult, TableMeta } from "../../api/database";
@@ -44,6 +46,7 @@ import SchemaTree from "./SchemaTree";
 import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import ResultGrid from "./ResultGrid";
 import TableDataGrid from "./TableDataGrid";
+import ImportExportWizard from "./ImportExportWizard";
 import TableDesigner from "./TableDesigner";
 import { useTableActions } from "./useTableActions";
 import { useThemeStore } from "../../stores/themeStore";
@@ -240,18 +243,26 @@ export default function SqlWorkbenchPage() {
   }, [connId]);
   // 左侧选中数据库 → 右侧显示表列表
   const [selectedDb, setSelectedDb] = useState<string | null>(null);
+  /** 选中的模式（PG / 达梦多模式；为空表示整个库） */
+  const [selectedSchema, setSelectedSchema] = useState<string | null>(null);
   const [dbTables, setDbTables] = useState<TableMeta[]>([]);
   const [dbTablesLoading, setDbTablesLoading] = useState(false);
+  // 导入/导出向导（顶部对象导航的全局入口）
+  const [transferOpen, setTransferOpen] = useState(false);
 
-  const handleSelectDb = (db: string) => {
+  const handleSelectDb = (db: string, schema?: string) => {
+    // 达梦是单实例单库 + 多模式，树里没有「库」这一层：
+    // 传下来的 db 其实是库名（DAMENG），当库用只会查出 0 张表，这里一律置空
+    const useDb = conn?.type === "dm" ? "" : db;
     // 记录当前库：表级接口会自动带上它（PostgreSQL 跨库）
-    localStorage.setItem("omni.currentDb", db);
+    localStorage.setItem("omni.currentDb", useDb);
     setActiveObjId(null); // 回到该库的表列表
-    setSelectedDb(db);
-    if (db) setCurrentDb(db);
-    setActiveObjId(null);
+    setSelectedDb(db || useDb);
+    setSelectedSchema(schema || null);
+    if (useDb) setCurrentDb(useDb);
     setDbTablesLoading(true);
-    listTables(connId || "", db)
+    // 表清单按整个库拉（切换模式只是前端过滤，不必重复请求）
+    listTables(connId || "", useDb)
       .then((d) => setDbTables(d ?? []))
       .catch(() => setDbTables([]))
       .finally(() => setDbTablesLoading(false));
@@ -488,11 +499,13 @@ export default function SqlWorkbenchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId]);
 
-  // 切库 / 切连接后重置默认模式：PostgreSQL 用 public，MySQL 无模式概念
+  // 切库 / 切连接后重置默认模式：PostgreSQL 用 public，MySQL 无模式概念。
+  // 达梦不预设：它的模式是业务自己的（SYSDBA/OMNI/…），猜一个不存在的 public
+  // 只会在界面上挂个假模式名；留空表示「不限定模式」，用户选中哪个才按哪个执行。
   useEffect(() => {
     const t = conn?.type;
     if (!t) return;
-    setCurrentSchema(t === "postgresql" || t === "dm" ? "public" : "");
+    setCurrentSchema(t === "postgresql" ? "public" : "");
   }, [conn?.type, currentDb, connId]);
 
   // 模式下拉（PG 才有；MySQL 返回空）
@@ -584,6 +597,10 @@ export default function SqlWorkbenchPage() {
   // 首页概览汇总
   const totalSize = serverInfo?.databases.reduce((s, d) => s + d.totalSize, 0) ?? 0;
   const totalTables = serverInfo?.databases.reduce((s, d) => s + d.tables, 0) ?? 0;
+  // 达梦是「单实例单库 + 多模式」，统计里的每一行其实是模式不是库，
+  // 沿用「数据库」这个标题会让人以为实例里真有十几个库
+  const isDM = conn?.type === "dm";
+  const scopeLabel = isDM ? "模式" : "数据库";
   // 各库字符集是否一致：一致就没必要在每行重复列一遍
   const charsetVariants = new Set(
     (serverInfo?.databases ?? []).map((d) => d.charset || "")
@@ -594,7 +611,7 @@ export default function SqlWorkbenchPage() {
     conn?.category === "database" || ["mysql", "postgresql", "dm"].includes(conn?.type ?? "");
 
   // 对象导航（参考 Navicat 的图标工具栏）
-  // 导入/导出必须绑定具体表，只在数据页的「⋯」菜单里提供。
+  // 导入/导出是全局入口（向导内再选表），紧跟在「备份」后面。
   // ready=false 的项还没实现：直接标灰禁用，不再让用户点了只弹「即将支持」。
   const navItems = [
     { key: "newTable", label: "新建表", icon: Table, ready: true },
@@ -603,6 +620,7 @@ export default function SqlWorkbenchPage() {
     { key: "user", label: "用户", icon: Users, ready: false },
     { key: "query", label: "查询", icon: FileSearch, ready: true },
     { key: "backup", label: "备份", icon: Archive, ready: false },
+    { key: "transfer", label: "导入/导出", icon: ArrowLeftRight, ready: true },
     { key: "auto", label: "自动运行", icon: Clock, ready: false },
     { key: "model", label: "模型", icon: Network, ready: false },
   ] as const;
@@ -615,6 +633,9 @@ export default function SqlWorkbenchPage() {
       case "query":
         newQueryTab();
         setTimeout(() => editorRef.current?.focus(), 50);
+        return;
+      case "transfer":
+        setTransferOpen(true);
         return;
       default:
         return;
@@ -661,8 +682,10 @@ export default function SqlWorkbenchPage() {
             connId={connId}
             database={conn.database}
             activeDb={currentDb}
+            activeSchema={selectedSchema ?? undefined}
             onSelectTable={handleSelectTable}
-            onSelectDatabase={handleSelectDb}
+            onSelectDatabase={(db) => handleSelectDb(db)}
+            onSelectSchema={(db, schema) => handleSelectDb(db, schema)}
             onDesignTable={(schema, table) => openDesigner(table, schema)}
             onNewQuery={openQueryOn}
             onNewTable={({ schema }) => openDesigner(null, schema)}
@@ -814,16 +837,19 @@ export default function SqlWorkbenchPage() {
               connId={connId || ""}
               conn={conn}
               db={selectedDb}
+              hideDbName={isDM}
+              initialSchema={selectedSchema ?? ""}
               tables={dbTables}
               loading={dbTablesLoading}
               onBack={() => {
                 // 回到数据库概览（首页统计）
                 setSelectedDb(null);
+                setSelectedSchema(null);
                 setShowEditor(false);
               }}
               onOpenTable={(schema, table) => handleSelectTable(schema, table)}
               onDesignTable={(schema, table) => openDesigner(table, schema)}
-              onReload={(schema) => handleSelectDb(schema)}
+              onReload={() => handleSelectDb(selectedDb, selectedSchema ?? undefined)}
             />
           ) : !showEditor && !activeObj ? (
             <div className="h-full overflow-auto">
@@ -850,7 +876,11 @@ export default function SqlWorkbenchPage() {
                 {/* 概览 */}
                 <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
                   <StatCard label="服务端版本" value={serverInfo?.version ?? "—"} mono />
-                  <StatCard label="运行时长" value={formatUptime(serverInfo?.uptimeSeconds)} />
+                  <StatCard
+                    label="运行时长"
+                    value={formatUptime(serverInfo?.uptimeSeconds)}
+                    hint={isDM ? "取自 V$INSTANCE 的启动时间（DATEDIFF 到当前）" : undefined}
+                  />
                   <StatCard
                     label="连接数"
                     value={
@@ -858,13 +888,18 @@ export default function SqlWorkbenchPage() {
                         ? `${serverInfo.threadsConnected ?? 0} / ${serverInfo.maxConnections}`
                         : "—"
                     }
+                    hint={
+                      isDM
+                        ? "当前会话数取自 V$SESSIONS，上限取自参数 MAX_SESSIONS"
+                        : undefined
+                    }
                   />
                   <StatCard label="总占用" value={formatSize(totalSize)} />
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
                   <StatCard
-                    label="数据库"
+                    label={scopeLabel}
                     value={serverInfo ? `${serverInfo.databases.length} 个` : "—"}
                   />
                   <StatCard label="表总数" value={totalTables > 0 ? `${totalTables}` : "—"} />
@@ -875,6 +910,11 @@ export default function SqlWorkbenchPage() {
                         ? serverInfo.questions.toLocaleString()
                         : "—"
                     }
+                    hint={
+                      isDM
+                        ? "V$SYSSTAT 的 sql executed count：实例启动以来累计执行次数"
+                        : undefined
+                    }
                   />
                   <StatCard
                     label="慢查询"
@@ -882,6 +922,11 @@ export default function SqlWorkbenchPage() {
                       serverInfo?.slowQueries !== undefined
                         ? serverInfo.slowQueries.toLocaleString()
                         : "—"
+                    }
+                    hint={
+                      isDM
+                        ? "V$SQL_HISTORY 中耗时 ≥ 1 秒的语句条数；该视图只滚动保留最近约 1 万条"
+                        : undefined
                     }
                   />
                 </div>
@@ -918,12 +963,17 @@ export default function SqlWorkbenchPage() {
                     pagination={false}
                     scroll={{ x: "max-content" }}
                     onRow={(d) => ({
-                      onClick: () => handleSelectDb(d.name),
+                      // 达梦/PG 的这张表列的是「模式」，点进去要带上库名，
+                      // 否则模式名会被当成库名（左树跟着折叠、表清单为空）
+                      onClick: () =>
+                        isDM
+                          ? handleSelectDb(currentDb || dbOptions[0] || "", d.name)
+                          : handleSelectDb(d.name),
                       style: { cursor: "pointer" },
                     })}
                     columns={[
                       {
-                        title: "数据库",
+                        title: scopeLabel,
                         dataIndex: "name",
                         render: (v: string) => <span className="font-mono text-content">{v}</span>,
                       },
@@ -1149,6 +1199,13 @@ export default function SqlWorkbenchPage() {
         <span className="ml-auto">SQL IDE · 选中片段执行 / Ctrl+Enter 执行全部</span>
       </div>
 
+      <ImportExportWizard
+        open={transferOpen}
+        onClose={() => setTransferOpen(false)}
+        connId={connId}
+        db={currentDb ?? ""}
+        defaultSchema={selectedSchema ?? undefined}
+      />
     </div>
   );
 }
@@ -1158,14 +1215,19 @@ function StatCard({
   label,
   value,
   mono,
+  hint,
 }: {
   label: string;
   value: string;
   mono?: boolean;
+  /** 指标口径说明：不同数据库取数来源不同，悬停 label 能看到 */
+  hint?: string;
 }) {
   return (
     <div className="rounded-lg border border-line bg-surface-panel px-4 py-3">
-      <div className="text-xs text-content-muted">{label}</div>
+      <div className="text-xs text-content-muted" title={hint}>
+        {label}
+      </div>
       <div
         className={`mt-1 truncate text-base font-medium text-content ${mono ? "font-mono text-sm" : ""}`}
         title={value}
@@ -1205,6 +1267,7 @@ function DatabaseTablesPanel({
   connId,
   conn,
   db,
+  initialSchema = "",
   dbStat,
   tables,
   loading,
@@ -1212,10 +1275,15 @@ function DatabaseTablesPanel({
   onOpenTable,
   onDesignTable,
   onReload,
+  hideDbName = false,
 }: {
   connId: string;
   conn?: ConnConfig;
   db: string;
+  /** 单库多模式的库（如达梦）：标题不重复显示库名 */
+  hideDbName?: boolean;
+  /** 进入时预选的模式（从左树点模式进来时带上） */
+  initialSchema?: string;
   dbStat?: DatabaseStat;
   tables: TableMeta[];
   loading: boolean;
@@ -1237,18 +1305,59 @@ function DatabaseTablesPanel({
     () => Array.from(new Set<string>(tables.map((t) => t.schema).filter(Boolean))).sort(),
     [tables]
   );
-  const [schemaFilter, setSchemaFilter] = useState("");
+  const [schemaFilter, setSchemaFilter] = useState(initialSchema);
 
   // 切库 / 切连接时必须清掉旧模式，否则新库没有该 schema 会显示空列表
   useEffect(() => {
     setSchemaFilter("");
   }, [db, connId]);
 
+  // 从左树点模式进来时，把面板的过滤切到该模式
+  useEffect(() => {
+    setSchemaFilter(initialSchema);
+  }, [initialSchema]);
+
   // 模式被清掉后若旧值仍存在（异步渲染间隙），回退到全部
   const effectiveSchema = schemas.includes(schemaFilter) ? schemaFilter : "";
   const shownTables = effectiveSchema
     ? tables.filter((t) => t.schema === effectiveSchema)
     : tables;
+
+  /**
+   * 行数：MySQL / PG 的元数据自带估算行数，直接用；
+   * 达梦的 DBA_TABLES.NUM_ROWS 不跑 DBMS_STATS 就是空，只能按表实时数，
+   * 这里并发 4 个逐个补，数到一个显示一个（失败的保持「—」，不放大压力）。
+   */
+  const [rowCounts, setRowCounts] = useState<Record<string, number>>({});
+  const missing = useMemo(
+    () => shownTables.filter((t) => (t.rows ?? -1) < 0),
+    [shownTables]
+  );
+
+  useEffect(() => {
+    if (missing.length === 0) return;
+    let cancelled = false;
+    const queue = missing
+      .map((t) => ({ key: `${t.schema || ""}.${t.name}`, schema: t.schema || "", table: t.name }))
+      .filter((x) => !(x.key in rowCounts));
+    const worker = async () => {
+      for (;;) {
+        const job = queue.shift();
+        if (!job || cancelled) return;
+        try {
+          const n = await tableRowCount(connId, job.schema, job.table);
+          if (!cancelled) setRowCounts((s) => ({ ...s, [job.key]: n }));
+        } catch {
+          /* 数不出来就保持「—」，不打断列表 */
+        }
+      }
+    };
+    void Promise.all([worker(), worker(), worker(), worker()]);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [missing.map((t) => t.name).join(","), connId]);
 
   return (
     <div className="flex h-full flex-col">
@@ -1262,10 +1371,21 @@ function DatabaseTablesPanel({
         >
           <ArrowLeft className="h-4 w-4" />
         </button>
-        <span className="text-sm font-medium text-content">{db}</span>
+        <span className="text-sm font-medium text-content">
+          {effectiveSchema ? (
+            <>
+              {!hideDbName && <span className="text-content-faint">{db} · </span>}
+              {effectiveSchema}
+            </>
+          ) : hideDbName ? (
+            "全部模式"
+          ) : (
+            db
+          )}
+        </span>
         <span className="text-xs text-content-faint">{shownTables.length} 张表</span>
 
-        {/* 模式切换（PG 有多个 schema 时显示；MySQL 通常只有库本身） */}
+        {/* 模式切换（PG / 达梦有多个 schema 时显示；MySQL 通常只有库本身） */}
         {schemas.length > 1 && (
           <div className="ml-auto flex items-center gap-1">
             <span className="text-xs text-content-muted">模式</span>
@@ -1346,13 +1466,25 @@ function DatabaseTablesPanel({
               title: "行数",
               dataIndex: "rows",
               align: "right",
-              width: 100,
-              sorter: (a, b) => (a.rows ?? -1) - (b.rows ?? -1),
-              render: (v?: number) => (
-                <span className="font-mono text-xs text-content-faint">
-                  {(v ?? -1) >= 0 ? v : "—"}
-                </span>
-              ),
+              width: 110,
+              sorter: (a, b) => {
+                const n = (t: TableMeta) =>
+                  (t.rows ?? -1) >= 0
+                    ? (t.rows as number)
+                    : rowCounts[`${t.schema || ""}.${t.name}`] ?? -1;
+                return n(a) - n(b);
+              },
+              render: (v: number | undefined, t) => {
+                const n = (v ?? -1) >= 0 ? v : rowCounts[`${t.schema || ""}.${t.name}`];
+                if (n === undefined) {
+                  return <span className="font-mono text-xs text-content-faint">…</span>;
+                }
+                return (
+                  <span className="font-mono text-xs text-content-secondary">
+                    {n.toLocaleString("zh-CN")}
+                  </span>
+                );
+              },
             },
             {
               title: "操作",

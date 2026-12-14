@@ -13,6 +13,28 @@ export function bindToast(instance: MessageInstance) {
   api = instance;
 }
 
+/** 只有状态码、没有服务端文案时，把状态码翻成人话，避免界面出现「HTTP 500」这类无信息量提示。 */
+const STATUS_HINT: Record<number, string> = {
+  400: "请求参数有误",
+  401: "未授权或登录已过期",
+  403: "没有访问权限",
+  404: "接口不存在（引擎版本不匹配）",
+  409: "资源冲突",
+  413: "请求体过大",
+  422: "参数校验未通过",
+  429: "请求过于频繁",
+  500: "引擎内部错误",
+  501: "引擎不支持该操作",
+  502: "网关异常，引擎可能已退出",
+  503: "引擎未就绪或正在重启",
+  504: "引擎响应超时",
+};
+
+export function statusText(status: number): string {
+  const hint = STATUS_HINT[status] ?? (status >= 500 ? "服务端错误" : "请求失败");
+  return `${hint}（状态码 ${status}）`;
+}
+
 /** 从 axios/引擎错误里抽出可读文案：优先服务端 error 字段，其次网络层信息。 */
 export function errText(e: unknown): string {
   const anyE = e as any;
@@ -24,7 +46,7 @@ export function errText(e: unknown): string {
     return "引擎未就绪或网络不可达";
   }
   if (anyE?.code === "ECONNABORTED") return "请求超时";
-  if (anyE?.response?.status) return `HTTP ${anyE.response.status}`;
+  if (anyE?.response?.status) return statusText(anyE.response.status);
   if (anyE?.message) return String(anyE.message);
   return "未知错误";
 }

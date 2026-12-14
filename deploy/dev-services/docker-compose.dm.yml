@@ -1,0 +1,45 @@
+version: "3.8"
+
+# 达梦 DM8（国产关系库）本地联调容器，跑在 WSL 的 Docker 里。
+#
+# 镜像：xuxuclassmate/dameng（基于 DM8 8.1.2.128 重打包，内置开发版授权）
+#   国内直连 Docker Hub 不通时，用镜像站拉再打回本地 tag：
+#     docker pull docker.1ms.run/xuxuclassmate/dameng:latest
+#     docker tag  docker.1ms.run/xuxuclassmate/dameng:latest dm8:2025
+#   注意：ghcr.io/renfei/dm8 的授权已于 2022 过期，启动即 "License has already expired"。
+#
+# 启动：docker compose -f docker-compose.dm.yml up -d
+# 端口：5236（达梦默认端口）
+# 账号：SYSDBA / SYSDBA001
+#
+# 页大小 / 大小写敏感 / 字符集这些初始化参数建库后不可改，
+# 这里显式固定成「16K 页 + 字符为单位 + UTF-8 + 大小写敏感」；
+# 要改只能删卷重建实例。
+
+services:
+  dm8:
+    image: dm8:2025
+    container_name: omni-dm8
+    privileged: true
+    ports:
+      - "5236:5236"
+    environment:
+      - PAGE_SIZE=16
+      - EXTENT_SIZE=32
+      - CASE_SENSITIVE=1
+      - UNICODE_FLAG=1
+      - LENGTH_IN_CHAR=1
+      - INSTANCE_NAME=DAMENG
+      - LD_LIBRARY_PATH=/opt/dmdbms/bin
+    volumes:
+      - dm8-data:/opt/dmdbms/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/dmdbms/bin/disql SYSDBA/SYSDBA001@localhost:5236 -e 'select 1;' || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  dm8-data:

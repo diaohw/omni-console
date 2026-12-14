@@ -26,7 +26,7 @@
 | 层 | 选型 |
 | --- | --- |
 | 核心引擎 | Go 1.22+ |
-| 数据库驱动 | `pgx` + `go-sql-driver/mysql`（国产库协议兼容复用） |
+| 数据库驱动 | `pgx` + `go-sql-driver/mysql` + `chunanyong/dm`（达梦独立协议） |
 | Redis | `go-redis/v9` |
 | MongoDB | `go.mongodb.org/mongo-driver` |
 | Elasticsearch | `go-elasticsearch/v8` |
@@ -93,34 +93,70 @@ useCreateConnection / useUpdateConnection / useDeleteConnection
 组件的读点（SqlWorkbench、SchemaTree、七个能力域页面）保持同步读取，不需要 loading 分支；
 新增/修改/删除只发一次 mutate，缓存失效后自动重取并回填 store。侧边栏右键「刷新」同样走失效重取。
 
-## 达梦接入验证
+## 达梦（DM8）接入
 
-达梦目前复用 PostgreSQL 方言骨架（`dialect/dm.go` 嵌入 `PostgresDialect`，走 pgx）。
-这条假设必须先验证再接生产，仓库内提供了一键探针：
+达梦走自己的 DM 协议（默认 5236），既不是 PostgreSQL 线协议也不兼容 MySQL，因此：
+
+- **驱动**：`gitee.com/chunanyong/dm`（纯 Go，无 CGO），DSN 形如
+  `dm://SYSDBA:密码@host:5236?schema=OMNI&compatibleMode=oracle`
+- **元数据**：Oracle 风格的 `DBA_*` / `V$*` 视图（不是 `information_schema`），
+  在 `internal/dialect/dm.go` 里逐项实现，能力面与 pg / mysql 对齐
+- **模型映射**：达梦是「单实例单库 + 多模式」，库层返回当前库名、模式层等价于 Oracle 的 schema；
+  SQL 里不带模式前缀的表名靠 `SET SCHEMA` 命中目标模式
+- **自增列**：`DBA_TAB_COLUMNS` 不标识自增，读 `SYSCOLUMNS.INFO2` 最低位，DDL 还原成 `IDENTITY(1, 1)`
+- **概览指标取数**（工作台首页四张卡片）：
+
+  | 指标 | 来源 |
+  | --- | --- |
+  | 服务端版本 | `V$VERSION.BANNER` |
+  | 运行时长 | `V$INSTANCE.START_TIME` → `DATEDIFF(SS, START_TIME, SYSDATE)` |
+  | 连接数 | `COUNT(*) FROM V$SESSIONS` / 参数 `MAX_SESSIONS` |
+  | 查询总量 | `V$SYSSTAT` 中 `sql executed count`（实例启动以来累计） |
+  | 慢查询 | `V$SQL_HISTORY` 中 `TIME_USED >= 1000000`（微秒，即 ≥1 秒）的条数，该视图只滚动保留最近约 1 万条 |
+  | 模式 / 表总数 / 占用 | 模式清单（`DBA_USERS ∪ SYSOBJECTS(TYPE$='SCH')`）左连 `DBA_SEGMENTS` 汇总字节，表数单独取 `DBA_TABLES` |
+
+  实例级数值用指针返回：**读不到就是 `null`（界面显示 —），真值是 0 就显示 0**，不会把「拿不到」和「没有」混为一谈。
+- **不要拿库名当模式**：达梦没有 MySQL 那种「库 = schema」的对应关系，前端历史上会把库名
+  （`DAMENG`）当 `schema` 传给 `/tables`、`/views`，直接过滤 `OWNER` 会得到空列表（结构树里每个模式
+  都显示 0）。方言层用 `dmSchemaFilter` 校验：传入的不是真实模式名就按「不过滤」处理。
+
+本地实例（WSL + Docker）一键起：
+
+```bash
+cd deploy/dev-services
+./dm8.sh            # 拉镜像、起容器、等实例 OPEN
+./dm8.sh --seed     # 额外灌入 OMNI 模式的 demo 数据
+./dm8.sh --status   # 看容器与实例状态
+```
+
+连上后可以用探针把整条链路逐项验一遍（复用产品同一套代码路径）：
 
 ```bash
 cd engine
-go run ./cmd/dmcheck -host 10.0.0.9 -port 5236 -user SYSDBA -pass SYSDBA -schema SYSDBA
-# 需要验证结构树「设计表」时追加：-table T_USER
+go run ./cmd/dmcheck -host 127.0.0.1 -port 5236 -user SYSDBA -pass SYSDBA001 -schema OMNI -table T_ORDER -verbose
 ```
 
-探针复用产品同一套代码路径（`dialect.DMDialect` + `sqlexec.Executor`），逐项检查：
-协议握手、`SELECT 1`、`v$version`、`LIMIT/OFFSET` 分页、双引号标识符、`?` 参数绑定、
-`information_schema`、方言层 `Tables()`、流式游标分块、DDL 采集回环。
+探针覆盖 18 项：握手、`SELECT 1`、`v$version`、`LIMIT/OFFSET` 分页、双引号标识符、`?` 绑定、
+`DBA_TABLES`、方言层 `Tables/Schemas/Columns/Indexes/ForeignKeys/Views/Procedures/Stats`、
+`SET SCHEMA` 切模式、流式游标分块、DDL 采集回环（`-verbose` 会打印重建出的建表语句）。
 
-- 握手失败且报 `dial tcp`：网络/端口问题，未触及协议层。
-- 握手失败但网络通：说明达梦未提供 PostgreSQL 线协议，需改走官方 Go 驱动（CGO）或 JDBC/ODBC 桥。
-- 其余项失败：按方言层逐项覆写，不影响其它库。
+灌 SQL 脚本用附带的小执行器（走产品同一条驱动链路，不依赖容器里的 disql）：
+
+```bash
+cd engine
+go run ./cmd/dmsql -file ../deploy/dev-services/dm8-seed.sql
+go run ./cmd/dmsql -e "select count(*) from OMNI.T_USER"
+```
 
 ## 能力域实现状态
 
 各中间件均为真实协议实现（非桩）。下表为代码落点与实测结论：全部能力域都在 WSL 里起了真实
-服务跑过一遍（Windows 侧连 WSL IP），除达梦外均已闭环。
+服务跑过一遍（Windows 侧连 WSL IP）。
 
 | 能力域 | 实现落点 | 接口数 | 实测结论（WSL 真实实例） |
 | --- | --- | --- | --- |
 | MySQL / PostgreSQL | `dialect` + `sqlexec` | 30+ | 查询、流式取数、12 路并发通过 |
-| 达梦 | `dialect/dm.go` + `cmd/dmcheck` | 同上 | 仅探针工具，无实例；协议握手待现场验证 |
+| 达梦 DM8 | `dialect/dm.go` + `cmd/dmcheck` | 同上 | WSL Docker 实例 18 项探针全通过（含 DDL 回环建表） |
 | Redis | `internal/redis` | 11 | info/keys/value/detail/expire/set/exec/delete 全通过 |
 | Kafka | `internal/kafka` | 6 | 34 主题、分区、生产→消费回环、30 路并发首连通过 |
 | MongoDB 7.0 | `internal/mongo` | 6 | databases/collections/find/insert/update/delete 全通过 |

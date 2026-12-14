@@ -120,21 +120,47 @@ type DatabaseStat struct {
 }
 
 // ServerInfo 服务端信息（实例级 + 各库容量）。
+//
+// 数值指标用指针：nil 表示「这个方言/账号拿不到」（前端显示 —），
+// 0 是真实值（例如慢查询确实 0 条）。用 omitempty + 指针才分得清两者。
 type ServerInfo struct {
 	Version          string         `json:"version"`
 	VersionComment   string         `json:"versionComment,omitempty"`
 	Hostname         string         `json:"hostname,omitempty"`
 	Port             string         `json:"port,omitempty"`
 	Socket           string         `json:"socket,omitempty"`
-	UptimeSeconds    int64          `json:"uptimeSeconds,omitempty"`
-	ThreadsConnected int64          `json:"threadsConnected,omitempty"`
-	MaxConnections   int64          `json:"maxConnections,omitempty"`
-	Questions        int64          `json:"questions,omitempty"`
-	SlowQueries      int64          `json:"slowQueries,omitempty"`
-	BufferPoolSize   int64          `json:"bufferPoolSize,omitempty"` // 字节
+	UptimeSeconds    *int64         `json:"uptimeSeconds,omitempty"`
+	ThreadsConnected *int64         `json:"threadsConnected,omitempty"`
+	MaxConnections   *int64         `json:"maxConnections,omitempty"`
+	Questions        *int64         `json:"questions,omitempty"`
+	SlowQueries      *int64         `json:"slowQueries,omitempty"`
+	BufferPoolSize   *int64         `json:"bufferPoolSize,omitempty"` // 字节
 	Charset          string         `json:"charset,omitempty"`
 	Collation        string         `json:"collation,omitempty"`
 	Databases        []DatabaseStat `json:"databases"`
+}
+
+// int64Ptr 取指针，用于区分「拿不到」与「值就是 0」。
+func int64Ptr(v int64) *int64 { return &v }
+
+// SchemaChecker 由「库和模式不是一回事」的方言实现（如达梦：一个实例一个库、
+// 库下挂多个模式）。前端习惯把库名当 schema 传下来，拼进 SQL 会报
+// 「无效的模式名」，所以这类方言要能回答「这个名字到底是不是模式」。
+type SchemaChecker interface {
+	// IsSchema 判断 name 是否为本实例真实存在的模式名。
+	IsSchema(ctx context.Context, db *sql.DB, name string) bool
+}
+
+// SchemaFor 把前端传来的 schema 归一化成可安全拼进 SQL 的值：
+// 实现了 SchemaChecker 且名字不是真实模式时返回空串（= 不限定模式）。
+func SchemaFor(ctx context.Context, d Dialect, db *sql.DB, schema string) string {
+	if schema == "" {
+		return ""
+	}
+	if chk, ok := d.(SchemaChecker); ok && !chk.IsSchema(ctx, db, schema) {
+		return ""
+	}
+	return schema
 }
 
 // Dialect 数据库方言适配接口。

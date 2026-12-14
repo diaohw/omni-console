@@ -128,11 +128,16 @@ func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database [
 		return nil, nil, err
 	}
 
-	// 模式（PostgreSQL schema）：绑定单连接后 SET search_path，
-	// 这样 SQL 里的裸表名（无 schema 前缀）也能命中目标模式。
-	if cfg.Schema != "" && cfg.Type == conn.TypePostgres {
+	// 模式（PostgreSQL schema / 达梦模式）：绑定单连接后切默认模式，
+	// 这样 SQL 里的裸表名（无模式前缀）也能命中目标模式。
+	if cfg.Schema != "" && (cfg.Type == conn.TypePostgres || cfg.Type == conn.TypeDM) {
 		if c, cerr := db.Conn(ctx); cerr == nil {
-			stmt := `SET search_path TO "` + strings.ReplaceAll(cfg.Schema, `"`, `""`) + `"`
+			var stmt string
+			if cfg.Type == conn.TypeDM {
+				stmt = `SET SCHEMA "` + strings.ReplaceAll(cfg.Schema, `"`, `""`) + `"`
+			} else {
+				stmt = `SET search_path TO "` + strings.ReplaceAll(cfg.Schema, `"`, `""`) + `"`
+			}
 			if _, uerr := c.ExecContext(ctx, stmt); uerr == nil {
 				return c, func() { _ = c.Close() }, nil
 			}
@@ -152,9 +157,13 @@ func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database [
 		return db, func() {}, nil
 	}
 	var use string
-	if cfg.Type == conn.TypePostgres {
+	switch cfg.Type {
+	case conn.TypePostgres:
 		use = `SET search_path TO "` + strings.ReplaceAll(want, `"`, `""`) + `"`
-	} else {
+	case conn.TypeDM:
+		// 达梦没有「切库」，database 位传过来的是模式名
+		use = `SET SCHEMA "` + strings.ReplaceAll(want, `"`, `""`) + `"`
+	default:
 		use = "USE `" + strings.ReplaceAll(want, "`", "``") + "`"
 	}
 	if _, err := c.ExecContext(ctx, use); err != nil {
@@ -264,14 +273,14 @@ func (e *Executor) Columns(ctx context.Context, cfg *conn.ConnConfig, schema, ta
 	if err != nil {
 		return nil, err
 	}
-	return d.Columns(ctx, db, schema, table)
+	return d.Columns(ctx, db, dialect.SchemaFor(ctx, d, db, schema), table)
 }
 
 // TableDDL 返回建表语句。
-// MySQL 用原生 SHOW CREATE TABLE（全保真）；PostgreSQL 没有等价语句，
+// MySQL 用原生 SHOW CREATE TABLE（全保真）；PostgreSQL / 达梦没有等价语句，
 // 改用结构化采集重建（比原来实现多了长度、注释、索引、外键与约束）。
 func (e *Executor) TableDDL(ctx context.Context, cfg *conn.ConnConfig, schema, table string) (string, error) {
-	if cfg.Type == conn.TypePostgres {
+	if cfg.Type == conn.TypePostgres || cfg.Type == conn.TypeDM {
 		def, err := e.SnapshotTable(ctx, cfg, schema, table)
 		if err != nil {
 			return "", err
@@ -283,7 +292,7 @@ func (e *Executor) TableDDL(ctx context.Context, cfg *conn.ConnConfig, schema, t
 	if err != nil {
 		return "", err
 	}
-	return d.TableDDL(ctx, db, schema, table)
+	return d.TableDDL(ctx, db, dialect.SchemaFor(ctx, d, db, schema), table)
 }
 
 // MaterializedViews 列出物化视图（PG）。
@@ -358,7 +367,6 @@ func (e *Executor) Stats(ctx context.Context, cfg *conn.ConnConfig) (*dialect.Se
 	return d.Stats(ctx, db, cfg)
 }
 
-
 // dialectDBFor 返回「指定库」的连接与方言。
 // PostgreSQL 的连接绑定单库，跨库时克隆配置并以独立缓存键重连；
 // MySQL/达梦无此概念，database 即 schema，直接复用原连接。
@@ -423,6 +431,11 @@ func scanRow(rows *sql.Rows, n int) ([]any, error) {
 	return row, nil
 }
 
+// JSMaxSafeInt 是 JSON 数字在浏览器里能精确表示的上界（Number.MAX_SAFE_INTEGER）。
+// 超过它就转成字符串：否则前端 JSON.parse 之后末几位会被截断
+// （达梦 NUMBER(19) 的主键 ID、MySQL BIGINT 雪花 ID 都会踩到）。
+const JSMaxSafeInt = 1 << 53
+
 // normalize 将驱动返回的值归一化为 JSON 友好类型。
 func normalize(v any) any {
 	switch t := v.(type) {
@@ -432,6 +445,21 @@ func normalize(v any) any {
 		return t.Format(time.RFC3339Nano)
 	case nil:
 		return nil
+	case int64:
+		if t > JSMaxSafeInt || t < -JSMaxSafeInt {
+			return strconv.FormatInt(t, 10)
+		}
+		return t
+	case uint64:
+		if t > JSMaxSafeInt {
+			return strconv.FormatUint(t, 10)
+		}
+		return t
+	case int:
+		if t > JSMaxSafeInt || t < -JSMaxSafeInt {
+			return strconv.FormatInt(int64(t), 10)
+		}
+		return t
 	default:
 		return v
 	}
