@@ -80,6 +80,10 @@ func (s *Swappable) DeleteGroup(id string) error {
 	return s.Current().DeleteGroup(id)
 }
 
+func (s *Swappable) ReorderGroups(parentID string, ids []string) error {
+	return s.Current().ReorderGroups(parentID, ids)
+}
+
 func (s *Swappable) CountConnectionsInGroup(groupID string) (int, error) {
 	return s.Current().CountConnectionsInGroup(groupID)
 }

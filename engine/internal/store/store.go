@@ -60,6 +60,7 @@ type GroupRecord struct {
 	ID        string    `json:"id"`
 	ParentID  string    `json:"parentId"` // 父分组 ID（空 = 根级节点）
 	Name      string    `json:"name"`
+	Sort      int       `json:"sort"` // 同级排序号（小的在前，拖拽排序写入）
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
 }
@@ -151,6 +152,8 @@ type Store interface {
 	CountConnectionsInGroup(groupID string) (int, error)
 	// MoveConnectionsToGroup 把某分组下的连接迁移到另一个分组。
 	MoveConnectionsToGroup(fromID, toID string) error
+	// ReorderGroups 按 ids 的顺序重写同父级分组的排序号。
+	ReorderGroups(parentID string, ids []string) error
 
 	ListUsers() ([]*UserRecord, error)
 	GetUser(username string) (*UserRecord, error)

@@ -31,6 +31,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/groups", h.listGroups)
 	mux.HandleFunc("POST /api/groups", h.createGroup)
 	mux.HandleFunc("PUT /api/groups/{id}", h.updateGroup)
+	mux.HandleFunc("PUT /api/groups/order", h.reorderGroups)
 	mux.HandleFunc("DELETE /api/groups/{id}", h.deleteGroup)
 }
 
@@ -127,6 +128,22 @@ func (h *Handler) updateGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, g)
+}
+
+func (h *Handler) reorderGroups(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ParentID string   `json:"parentId"`
+		IDs      []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := h.conns.ReorderGroups(req.ParentID, req.IDs); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (h *Handler) deleteGroup(w http.ResponseWriter, r *http.Request) {

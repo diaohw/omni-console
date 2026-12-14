@@ -41,6 +41,7 @@ export interface GroupInfo {
   id: string;
   parentId?: string; // 父分组 ID（空 = 根级）
   name: string;
+  sort?: number; // 同级排序号（后端持久化，拖拽排序写入）
   createdAt?: string;
   updatedAt?: string;
 }

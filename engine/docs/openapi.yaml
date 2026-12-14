@@ -255,6 +255,35 @@ paths:
               schema:
                 $ref: '#/components/schemas/Group'
 
+  /api/groups/order:
+    put:
+      tags: [分组]
+      summary: 保存同级分组顺序（拖拽排序）
+      description: ids 为同一 parentId 下分组的完整先后顺序，服务端按顺序写入 sort_order。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [parentId, ids]
+              properties:
+                parentId:
+                  type: string
+                  description: 父分组 ID，根级传空串
+                ids:
+                  type: array
+                  items: { type: string }
+      responses:
+        '200':
+          description: 已保存
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+
   /api/groups/{id}:
     parameters:
       - name: id

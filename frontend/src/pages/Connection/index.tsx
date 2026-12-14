@@ -326,15 +326,6 @@ export default function ConnectionPage() {
             {view === "tile" ? (
               <div className="mt-6 grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(180px,1fr))]">
                 {ordered.map(tile)}
-                {/* 末尾留一个新建位，网格不会在最后一行留缺口 */}
-                <button
-                  type="button"
-                  onClick={openCreate}
-                  className="flex min-h-[100px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-line bg-transparent text-content-faint transition-colors hover:border-primary/50 hover:bg-surface-panel hover:text-primary"
-                >
-                  <Plus className="h-4 w-4" />
-                  <span className="text-[11px]">新建连接</span>
-                </button>
               </div>
             ) : (
               <div className="mt-6 space-y-6">

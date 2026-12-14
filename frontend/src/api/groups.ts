@@ -19,3 +19,8 @@ export async function updateGroup(id: string, name: string): Promise<GroupInfo> 
 export async function deleteGroup(id: string): Promise<void> {
   await http.delete(`/groups/${id}`);
 }
+
+/** 保存同级分组的先后顺序（拖拽排序）：ids 为该层级分组的完整顺序 */
+export async function reorderGroups(parentId: string, ids: string[]): Promise<void> {
+  await http.put("/groups/order", { parentId, ids });
+}

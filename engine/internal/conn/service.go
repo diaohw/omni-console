@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -292,6 +293,7 @@ func (svc *Service) CreateGroup(name, parentID string) (*store.GroupRecord, erro
 		ID:        "g_" + newID(),
 		ParentID:  parentID,
 		Name:      name,
+		Sort:      svc.nextGroupSort(parentID),
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -299,6 +301,60 @@ func (svc *Service) CreateGroup(name, parentID string) (*store.GroupRecord, erro
 		return nil, err
 	}
 	return g, nil
+}
+
+// nextGroupSort 取同级最大排序号 +1，让新建分组排在最后。
+// 取不到（查询失败）时回落 0，不影响建组。
+func (svc *Service) nextGroupSort(parentID string) int {
+	groups, err := svc.store.ListGroups()
+	if err != nil {
+		return 0
+	}
+	max := -1
+	for _, g := range groups {
+		if g.ParentID == parentID && g.Sort > max {
+			max = g.Sort
+		}
+	}
+	return max + 1
+}
+
+// ReorderGroups 保存拖拽后的同级顺序：ids 为同级分组的完整先后顺序。
+func (svc *Service) ReorderGroups(parentID string, ids []string) error {
+	if len(ids) == 0 {
+		return errors.New("分组顺序不能为空")
+	}
+	// 只接受属于该父级的分组，避免前端传错把别的层也改了
+	groups, err := svc.store.ListGroups()
+	if err != nil {
+		return err
+	}
+	valid := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		if g.ParentID == parentID {
+			valid[g.ID] = true
+		}
+	}
+	for _, id := range ids {
+		if !valid[id] {
+			return fmt.Errorf("分组 %s 不属于该层级", id)
+		}
+	}
+	for _, g := range groups {
+		if g.ParentID == parentID && !contains(ids, g.ID) {
+			return errors.New("分组顺序不完整，请刷新后重试")
+		}
+	}
+	return svc.store.ReorderGroups(parentID, ids)
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteGroup 删除分组（默认分组不可删；有子分组或连接时禁止删除）。

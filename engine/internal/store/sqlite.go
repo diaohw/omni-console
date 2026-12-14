@@ -101,6 +101,8 @@ func (s *SQLStore) migrate() error {
 	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN db_type TEXT NOT NULL DEFAULT ''")
 	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN before_json TEXT NOT NULL DEFAULT ''")
 	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN after_json TEXT NOT NULL DEFAULT ''")
+	// 分组排序号（拖拽排序）：老库补列，列已存在时报错忽略
+	_, _ = s.Exec("ALTER TABLE connection_group ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
 
 	// ---- 数据迁移 ----
 	// 1) 回填 connection.category：数据库类 → database，其余 → 自身 type
@@ -385,10 +387,13 @@ func (s *SQLStore) DeleteDBConnection(id string) error {
 
 // ---- 连接分组（独立表 connection_group）----
 
-const groupColumns = "id,parent_id,name,created_at,updated_at"
+const groupColumns = "id,parent_id,name,sort_order,created_at,updated_at"
 
 func (s *SQLStore) ListGroups() ([]*GroupRecord, error) {
-	rows, err := s.Query("SELECT " + groupColumns + " FROM connection_group ORDER BY created_at")
+	// 同级按 sort_order 排；同号（老数据都是 0）时退回创建时间，保证顺序稳定
+	rows, err := s.Query(
+		"SELECT " + groupColumns + " FROM connection_group ORDER BY parent_id, sort_order, created_at",
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -416,15 +421,45 @@ func (s *SQLStore) GetGroupByName(name string) (*GroupRecord, error) {
 
 func (s *SQLStore) SaveGroup(r *GroupRecord) error {
 	const upsert = `
-INSERT INTO connection_group (id, parent_id, name, created_at, updated_at)
-VALUES (?,?,?,?,?)
+INSERT INTO connection_group (id, parent_id, name, sort_order, created_at, updated_at)
+VALUES (?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
-    parent_id=excluded.parent_id, name=excluded.name, updated_at=excluded.updated_at`
+    parent_id=excluded.parent_id, name=excluded.name,
+    sort_order=excluded.sort_order, updated_at=excluded.updated_at`
 	_, err := s.Exec(upsert,
-		r.ID, r.ParentID, r.Name,
+		r.ID, r.ParentID, r.Name, r.Sort,
 		r.CreatedAt.UTC().Format(timeLayout), r.UpdatedAt.UTC().Format(timeLayout),
 	)
 	return err
+}
+
+// ReorderGroups 按 ids 的先后把同父级分组的 sort_order 重写为 0..n-1。
+// 不在 ids 里的同父级分组不会被动到，排在被重排的这些之后。
+func (s *SQLStore) ReorderGroups(parentID string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	// 走 s.fix 把 ? 换成 Postgres 的 $N（SQLite/MySQL 原样）
+	stmt, err := tx.Prepare(s.fix(
+		"UPDATE connection_group SET sort_order = ?, updated_at = ? WHERE id = ? AND parent_id = ?",
+	))
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now().UTC().Format(timeLayout)
+	for i, id := range ids {
+		if _, err := stmt.Exec(i, now, id, parentID); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLStore) DeleteGroup(id string) error {
@@ -446,7 +481,7 @@ func (s *SQLStore) MoveConnectionsToGroup(fromID, toID string) error {
 func scanGroup(sc scanner) (*GroupRecord, error) {
 	var r GroupRecord
 	var createdAt, updatedAt string
-	err := sc.Scan(&r.ID, &r.ParentID, &r.Name, &createdAt, &updatedAt)
+	err := sc.Scan(&r.ID, &r.ParentID, &r.Name, &r.Sort, &createdAt, &updatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -514,6 +549,8 @@ func (s *SQLStore) migratePostgres() error {
 	}
 	// 老库平滑升级：列已存在时忽略错误（CREATE TABLE IF NOT EXISTS 不会补列）
 	_, _ = s.Exec("ALTER TABLE db_connection ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
+	// 分组排序号
+	_, _ = s.Exec("ALTER TABLE connection_group ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN database_name TEXT NOT NULL DEFAULT ''")
 	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN result TEXT NOT NULL DEFAULT ''")
 	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN db_type TEXT NOT NULL DEFAULT ''")

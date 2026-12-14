@@ -105,8 +105,9 @@ var columnComments = map[string]string{
 
 	// connection_group
 	"connection_group.id":         "分组 ID",
-	"connection_group.parent_id":  "父分组 ID（预留，当前为平铺一层）",
+	"connection_group.parent_id":  "父分组 ID（空 = 根级，支持多层嵌套）",
 	"connection_group.name":       "分组名",
+	"connection_group.sort_order": "同级排序号（小的在前，拖拽排序写入）",
 	"connection_group.created_at": "创建时间",
 	"connection_group.updated_at": "更新时间",
 
