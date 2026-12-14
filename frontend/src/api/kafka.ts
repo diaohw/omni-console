@@ -3,6 +3,245 @@ import { http } from "./client";
 export interface TopicInfo {
   name: string;
   partitions: number;
+  internal: boolean;
+}
+
+export interface TopicStat {
+  topic: string;
+  partitions: number;
+  replicas: number;
+  messages: number;
+  internal: boolean;
+}
+
+export interface PartitionAssignment {
+  topic: string;
+  partition: number;
+  replicas: number[];
+  current: number[];
+}
+
+export async function getTopicStats(id: string): Promise<TopicStat[]> {
+  const { data } = await http.get<TopicStat[]>(`/kafka/${id}/topicstats`);
+  return data;
+}
+
+export async function reassignPartitions(
+  id: string,
+  req: { topic: string; assignments?: PartitionAssignment[]; dryRun?: boolean }
+): Promise<{ assignments: PartitionAssignment[]; dryRun: boolean }> {
+  const { data } = await http.post(`/kafka/${id}/topics/reassign`, req);
+  return data;
+}
+
+export async function electLeaders(
+  id: string,
+  req: { topic: string; partitions?: number[]; preferred?: boolean }
+): Promise<{ partitions: string[]; error?: string }> {
+  const { data } = await http.post(`/kafka/${id}/topics/elect`, req);
+  return data;
+}
+
+export async function batchDeleteTopics(
+  id: string,
+  topics: string[]
+): Promise<{ deleted: string[]; failed: Record<string, string> }> {
+  const { data } = await http.post(`/kafka/${id}/topics/batchdelete`, { topics });
+  return data;
+}
+
+export interface PartitionHealth {
+  topic: string;
+  partition: number;
+  leader: number;
+  replicas: number[];
+  isr: number[];
+  offline: boolean;
+}
+
+export interface ClusterHealth {
+  totalPartitions: number;
+  underReplicated: PartitionHealth[];
+  offline: PartitionHealth[];
+  isrShrunk: PartitionHealth[];
+}
+
+export interface BrokerConfig {
+  broker: number;
+  key: string;
+  value: string;
+  source: string;
+  readOnly: boolean;
+  sensitive: boolean;
+}
+
+export interface LogDir {
+  broker: number;
+  path: string;
+  total: number;
+  free: number;
+  used: number;
+}
+
+export interface ACLRule {
+  principal: string;
+  host: string;
+  resourceType: string;
+  resourceName: string;
+  operation: string;
+  permission: string;
+  pattern: string;
+}
+
+export interface ACLRequest {
+  principal: string;
+  host?: string;
+  resourceType: "topic" | "group" | "cluster";
+  resourceName?: string;
+  operation: string;
+  permission: "allow" | "deny";
+  pattern?: "literal" | "prefixed";
+}
+
+export async function getClusterHealth(id: string): Promise<ClusterHealth> {
+  const { data } = await http.get<ClusterHealth>(`/kafka/${id}/health`);
+  return data;
+}
+
+export async function getBrokerConfigs(id: string, brokers: number[]): Promise<BrokerConfig[]> {
+  const qs = brokers.map((b) => `broker=${b}`).join("&");
+  const { data } = await http.get<BrokerConfig[]>(
+    `/kafka/${id}/brokerconfigs${qs ? `?${qs}` : ""}`
+  );
+  return data;
+}
+
+export async function alterBrokerConfigs(
+  id: string,
+  broker: number,
+  configs: { name: string; value: string | null }[]
+): Promise<void> {
+  await http.post(`/kafka/${id}/brokerconfigs`, { broker, configs });
+}
+
+export async function getLogDirs(id: string): Promise<LogDir[]> {
+  const { data } = await http.get<LogDir[]>(`/kafka/${id}/logdirs`);
+  return data;
+}
+
+export async function getACLs(id: string): Promise<ACLRule[]> {
+  const { data } = await http.get<ACLRule[]>(`/kafka/${id}/acls`);
+  return data;
+}
+
+export async function createACL(id: string, req: ACLRequest): Promise<void> {
+  await http.post(`/kafka/${id}/acls`, req);
+}
+
+export async function deleteACL(id: string, req: ACLRequest): Promise<void> {
+  await http.delete(`/kafka/${id}/acls`, { data: req });
+}
+
+export interface SchemaSubject {
+  subject: string;
+  versions: number[];
+}
+
+export interface SchemaVersion {
+  subject: string;
+  version: number;
+  id: number;
+  schemaType: string;
+  schema: string;
+}
+
+export async function getSubjects(id: string): Promise<SchemaSubject[]> {
+  const { data } = await http.get<SchemaSubject[]>(`/kafka/${id}/subjects`);
+  return data;
+}
+
+export async function getSubjectSchema(
+  id: string,
+  subject: string,
+  version = "latest"
+): Promise<SchemaVersion> {
+  const { data } = await http.get<SchemaVersion>(`/kafka/${id}/subject`, {
+    params: { subject, version },
+  });
+  return data;
+}
+
+export async function registerSchema(
+  id: string,
+  req: { subject: string; schemaType: string; schema: string }
+): Promise<{ id: number }> {
+  const { data } = await http.post(`/kafka/${id}/subjects`, req);
+  return data;
+}
+
+export async function deleteSubject(
+  id: string,
+  subject: string,
+  permanent = false
+): Promise<void> {
+  await http.delete(`/kafka/${id}/subjects`, { params: { subject, permanent: permanent ? 1 : 0 } });
+}
+
+export interface SimRequest {
+  topics: string[];
+  groups?: string[];
+  count: number;
+  rate?: number;
+  keyTemplate?: string;
+  valueTemplate?: string;
+  headers?: Record<string, string>;
+  partition?: number;
+}
+
+export interface SimTopicResult {
+  topic: string;
+  sent: number;
+  failed: number;
+  err?: string;
+}
+
+export interface SimGroupLag {
+  group: string;
+  topic: string;
+  lag: number;
+}
+
+export interface SimJob {
+  id: string;
+  connId: string;
+  status: "running" | "done" | "cancelled" | "error";
+  topics: string[];
+  groups: string[];
+  count: number;
+  total: number;
+  rate: number;
+  sent: number;
+  failed: number;
+  byTopic: SimTopicResult[];
+  baseline: SimGroupLag[];
+  final: SimGroupLag[];
+  err?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export async function startSim(id: string, req: SimRequest): Promise<SimJob> {
+  const { data } = await http.post<SimJob>(`/kafka/${id}/produce/sim`, req);
+  return data;
+}
+
+export async function getSim(id: string, job: string): Promise<SimJob> {
+  const { data } = await http.get<SimJob>(`/kafka/${id}/produce/sim/${job}`);
+  return data;
+}
+
+export async function cancelSim(id: string, job: string): Promise<void> {
+  await http.post(`/kafka/${id}/produce/sim/${job}/cancel`);
 }
 
 export interface KafkaMessage {
@@ -12,6 +251,7 @@ export interface KafkaMessage {
   key: string;
   value: string;
   timestamp: number;
+  headers: { key: string; value: string }[];
 }
 
 export async function listTopics(id: string): Promise<TopicInfo[]> {
@@ -27,12 +267,25 @@ export async function listGroups(id: string): Promise<string[]> {
 export async function listMessages(
   id: string,
   topic: string,
-  offset = 0,
-  limit = 50
+  opts: { offset?: number; limit?: number; timestamp?: number; partition?: number } = {}
 ): Promise<KafkaMessage[]> {
   const { data } = await http.get<KafkaMessage[]>(`/kafka/${id}/messages`, {
-    params: { topic, offset, limit },
+    params: { topic, offset: opts.offset ?? 0, limit: opts.limit ?? 50, ...opts },
   });
+  return data;
+}
+
+export interface SearchResult {
+  messages: KafkaMessage[];
+  scanned: number;
+  truncated: boolean;
+}
+
+export async function searchMessages(
+  id: string,
+  params: { topic: string; q: string; field?: string; limit?: number; maxScan?: number }
+): Promise<SearchResult> {
+  const { data } = await http.get<SearchResult>(`/kafka/${id}/messages/search`, { params });
   return data;
 }
 
@@ -73,4 +326,146 @@ export async function listGroupLags(id: string, group: string): Promise<GroupLag
     params: { group },
   });
   return data;
+}
+
+export interface BrokerInfo {
+  nodeId: number;
+  host: string;
+  port: number;
+  rack: string;
+  controller: boolean;
+}
+
+export interface ClusterInfo {
+  clusterId: string;
+  controller: number;
+  brokers: BrokerInfo[];
+  bootstrap: string[];
+  topicCount: number;
+  zookeeper: string;
+}
+
+export interface GroupMember {
+  group: string;
+  state: string;
+  memberId: string;
+  instanceId: string;
+  clientId: string;
+  clientHost: string;
+  topics: string[];
+  partitions: string[];
+  protocol: string;
+  protocolType: string;
+  memberCount: number;
+  coordinator: number;
+}
+
+export async function importGroupOffsets(
+  id: string,
+  req: { group: string; rows: { topic: string; partition: number; offset: number }[]; dryRun?: boolean }
+): Promise<OffsetResetResult[]> {
+  const { data } = await http.post<OffsetResetResult[]>(`/kafka/${id}/groups/offsets/import`, req);
+  return data;
+}
+
+export async function cleanEmptyGroups(
+  id: string,
+  dryRun = false
+): Promise<{ groups: string[]; dryRun?: boolean; error?: string }> {
+  const { data } = await http.post(`/kafka/${id}/groups/clean`, null, { params: { dryRun: dryRun ? 1 : 0 } });
+  return data;
+}
+
+export async function getCluster(id: string): Promise<ClusterInfo> {
+  const { data } = await http.get<ClusterInfo>(`/kafka/${id}/cluster`);
+  return data;
+}
+
+export async function createTopic(
+  id: string,
+  name: string,
+  partitions: number,
+  replicationFactor: number
+): Promise<void> {
+  await http.post(`/kafka/${id}/topics`, { name, partitions, replicationFactor });
+}
+
+export async function deleteTopic(id: string, topic: string): Promise<void> {
+  await http.delete(`/kafka/${id}/topics`, { params: { topic } });
+}
+
+export async function listGroupMembers(id: string): Promise<GroupMember[]> {
+  const { data } = await http.get<GroupMember[]>(`/kafka/${id}/groupmembers`);
+  return data;
+}
+
+export async function deleteGroup(id: string, group: string): Promise<void> {
+  await http.delete(`/kafka/${id}/groups`, { params: { group } });
+}
+
+export type ResetStrategy = "earliest" | "latest" | "offset" | "timestamp";
+
+export interface OffsetResetResult {
+  topic: string;
+  partition: number;
+  from: number;
+  to: number;
+}
+
+export async function resetGroupOffsets(
+  id: string,
+  req: {
+    group: string;
+    topic?: string;
+    partitions?: number[];
+    strategy: ResetStrategy;
+    offset?: number;
+    timestamp?: number;
+    dryRun?: boolean;
+  }
+): Promise<OffsetResetResult[]> {
+  const { data } = await http.post<OffsetResetResult[]>(`/kafka/${id}/groups/offsets`, req);
+  return data;
+}
+
+export interface RecordTrim {
+  topic: string;
+  partition: number;
+  lowWatermark: number;
+}
+
+export async function deleteRecords(
+  id: string,
+  req: { topic: string; upTo?: Record<string, number>; toEnd?: boolean; dryRun?: boolean }
+): Promise<RecordTrim[]> {
+  const { data } = await http.post<RecordTrim[]>(`/kafka/${id}/deleterecords`, req);
+  return data;
+}
+
+export interface TopicConfig {
+  key: string;
+  value: string;
+  default: string;
+  source: string;
+  readOnly: boolean;
+  sensitive: boolean;
+}
+
+export async function getTopicConfigs(id: string, topic: string): Promise<TopicConfig[]> {
+  const { data } = await http.get<TopicConfig[]>(`/kafka/${id}/topicconfigs`, {
+    params: { topic },
+  });
+  return data;
+}
+
+export async function alterTopicConfigs(
+  id: string,
+  topic: string,
+  configs: { name: string; value: string | null }[]
+): Promise<void> {
+  await http.put(`/kafka/${id}/topicconfigs`, { topic, configs });
+}
+
+export async function increasePartitions(id: string, topic: string, total: number): Promise<void> {
+  await http.post(`/kafka/${id}/partitions`, { topic, total });
 }

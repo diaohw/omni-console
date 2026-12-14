@@ -78,6 +78,10 @@ func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
 	exec := sqlexec.NewExecutor(tunnel)
 	defer exec.Close()
 
+	// 连接测试与工作台共用同一套参数组装（TLS / SSH 隧道），
+	// 否则会出现「测试连接通过、进工作台读不到数据」的假绿灯。
+	capability.SetTunnel(tunnel)
+
 	redisMgr := redisx.NewManager(tunnel)
 	defer redisMgr.Close()
 
@@ -87,7 +91,7 @@ func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
 	esMgr := esx.NewManager()
 	defer esMgr.Close()
 
-	kafkaMgr := kafkax.NewManager()
+	kafkaMgr := kafkax.NewManager(tunnel)
 	defer kafkaMgr.Close()
 
 	mqMgr := mqx.NewManager()

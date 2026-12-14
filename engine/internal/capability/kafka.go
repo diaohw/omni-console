@@ -2,26 +2,19 @@ package capability
 
 import (
 	"context"
-	"time"
-
-	"github.com/twmb/franz-go/pkg/kgo"
 
 	"omni-console/engine/internal/conn"
+	kafkax "omni-console/engine/internal/kafka"
 )
 
 type kafkaCapability struct{}
 
 func (kafkaCapability) Type() conn.ConnType { return conn.TypeKafka }
 
+// Test 与浏览 topic/group 复用同一套客户端参数（SASL 机制、TLS、超时、SSH 隧道），
+// 否则「测试通过但读 topic 超时」这种自相矛盾的情况会一直存在。
 func (kafkaCapability) Test(ctx context.Context, cfg *conn.ConnConfig) error {
-	client, err := kgo.NewClient(kgo.SeedBrokers(cfg.Address()))
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	return client.Ping(ctx)
+	return kafkax.TestConnection(ctx, cfg, testTunnel)
 }
 
 func (kafkaCapability) Close(_ context.Context, _ string) error { return nil }
