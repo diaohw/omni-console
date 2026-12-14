@@ -403,14 +403,23 @@ cd desktop && npm install && npm run tauri dev
 ### 打包发布
 
 ```bash
-# Web 形态：前端构建 + 引擎编译
-cd frontend && npm run build
-cd engine && go build -o bin/omni-engine-server ./cmd/server
+# Web 形态：一条命令搞定（前端构建 → 复制 dist 到引擎 embed 目录 → 编译引擎）
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+# 产物：engine/bin/omni-engine-server.exe，启动后 UI 与 API 同域，直接访问 http://127.0.0.1:18000/
 
 # 桌面形态：编译 sidecar + Tauri 安装包
 cd engine && go build -o ../desktop/src-tauri/binaries/omni-engine-x86_64-pc-windows-msvc.exe ./cmd/sidecar
 cd desktop && npm run tauri build
 ```
+
+### 构建注意事项：`engine/internal/web/dist` 是编译产物，不入库
+
+`engine/internal/web/dist` 只是 `frontend/dist` 的副本，供 `//go:embed all:dist` 把 UI 打进单个二进制。它由 `scripts/build.ps1` 每次**整目录删掉重建**，所以：
+
+- **不要提交它**：已写入 `.gitignore`（与 `frontend/dist/` 同等对待）。手改也会在下次构建时被覆盖。
+- **不要在干净仓库上直接 `go build`**：embed 要求 `dist` 目录存在且非空，否则编译报 `pattern dist: no matching files found`。请走 `scripts/build.ps1`，它会保证「前端构建 → 复制 → 编译」的顺序。
+- **只改后端时**：`dist` 保持上次构建结果即可，本地连续迭代可以直接 `go build`；但拉取新前端代码后要重新跑一次脚本，否则内置 UI 仍是旧版本。
+- 引擎当前**只支持内嵌托管**（`//go:embed all:dist`，由 `app.go` 在 `web.Enabled()` 为真时接一个 SPA handler）。没有「读取外部 web/ 目录」的机制，所以要么用脚本把前端打进二进制，要么让 Nginx 托管前端、`/api` 反代到引擎，二者择一。
 
 ### 部署方式（3 种）
 
@@ -423,8 +432,9 @@ cd desktop && npm run tauri build
 ### Web 部署
 
 ```bash
-# 前端构建产物由 Nginx 托管，或直接放 engine 同目录 web/
-cd frontend && npm run build
+# 前端产物有两种落地方式，二选一：
+#   A) 内嵌进二进制（推荐，单文件即可交付）：scripts\build.ps1 会构建前端并复制到 engine/internal/web/dist
+#   B) 由 Nginx 托管前端，并把 /api、/ws 反向代理到引擎
 # 引擎部署
 ./omni-engine-server -mode standalone -addr :18000   # 单机自托管（个人，无需登录）
 ./omni-engine-server -mode cluster -addr :18000      # 集群集中部署（多用户，需登录）

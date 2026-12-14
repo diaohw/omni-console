@@ -1,6 +1,8 @@
 # 依赖与构建产物
 node_modules/
 frontend/dist/
+# 前端构建产物拷贝到引擎做 embed，属于编译中间物，不入库
+engine/internal/web/dist/
 desktop/src-tauri/target/
 engine/bin/
 *.exe
