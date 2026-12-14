@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { App, Dropdown, Input, Modal, Tooltip, TreeSelect } from "antd";
+import { App, Dropdown, Input, Modal, Tooltip } from "antd";
 import type { MenuProps } from "antd";
 import {
   Boxes,
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronsLeft,
@@ -38,23 +39,6 @@ const COLLAPSE_KEY = "omni.sidebarCollapsed";
 const GROUPS_CACHE_KEY = "omni-console.sidebarGroups";
 /** 默认分组在侧栏不单独占一层，归它管的连接直接平铺在根级 */
 const DEFAULT_GROUP_ID = "default";
-
-/** 平铺成 antd TreeSelect 需要的树形数据（供「移动到分组」使用） */
-function buildGroupTree(
-  groups: GroupInfo[],
-  parentId = ""
-): { value: string; title: string; children?: ReturnType<typeof buildGroupTree> }[] {
-  return groups
-    .filter((g) => (g.parentId ?? "") === parentId)
-    .map((g) => {
-      const children = buildGroupTree(groups, g.id);
-      return {
-        value: g.id,
-        title: g.name,
-        ...(children.length ? { children } : {}),
-      };
-    });
-}
 
 export default function Sidebar() {
   const connections = useConnectionStore((s) => s.connections);
@@ -134,10 +118,6 @@ export default function Sidebar() {
     name: string;
   }>({ open: false, parentId: "", name: "" });
   const [savingGroup, setSavingGroup] = useState(false);
-
-  const [moveTarget, setMoveTarget] = useState<ConnConfig | null>(null);
-  const [moveGroupId, setMoveGroupId] = useState<string>("default");
-  const [moving, setMoving] = useState(false);
 
   const knownGroupIds = useMemo(() => new Set(groups.map((g) => g.id)), [groups]);
 
@@ -267,21 +247,47 @@ export default function Sidebar() {
     });
   };
 
-  const submitMove = () => {
-    if (!moveTarget) return;
-    const target = groups.find((g) => g.id === moveGroupId);
-    setMoving(true);
+  /* ---------------- 移动到分组 ----------------
+   * 右键菜单里直接展开分组子菜单，点哪个就移到哪个，不再弹窗选 TreeSelect。
+   * 顺序沿用后端 connection_group.sort_order（同级由拖拽写入）。
+   */
+  const moveMenuItems = (
+    parentId: string,
+    currentGroup: string
+  ): NonNullable<MenuProps["items"]> =>
+    siblingsOf(parentId)
+      .slice()
+      .sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0))
+      .map((g) => {
+        const kids = moveMenuItems(g.id, currentGroup);
+        const isCurrent = g.id === currentGroup;
+        return {
+          key: `move:${g.id}`,
+          disabled: isCurrent,
+          label: (
+            <span className="flex items-center gap-2">
+              <span className="truncate">{g.name}</span>
+              {isCurrent && <Check className="ml-auto h-3.5 w-3.5 text-primary" />}
+            </span>
+          ),
+          ...(kids.length ? { children: kids } : {}),
+        };
+      });
+
+  const moveToGroup = (c: ConnConfig, groupId: string) => {
+    if ((c.groupId || DEFAULT_GROUP_ID) === groupId) return;
+    const target = groups.find((g) => g.id === groupId);
     updateConn
-      .mutateAsync({ ...moveTarget, groupId: moveGroupId, group: target?.name ?? "" })
+      .mutateAsync({ ...c, groupId, group: target?.name ?? "" })
       .then(() => {
-        message.success(`已移动到「${target?.name ?? "未分组"}」`);
-        setMoveTarget(null);
+        message.success(`已移动到「${target?.name ?? "默认分组"}」`);
+        // 目标分组如果折叠着就展开，让用户当场看到移动结果
+        if (groupId !== DEFAULT_GROUP_ID) setClosedGroups((s) => ({ ...s, [groupId]: false }));
       })
       .catch((e) => {
         toastError(e);
         message.error(e?.response?.data?.error || "移动失败");
-      })
-      .finally(() => setMoving(false));
+      });
   };
 
   /* ---------------- 连接行 ---------------- */
@@ -351,16 +357,18 @@ export default function Sidebar() {
           items: [
             { key: "open", label: "打开" },
             { key: "edit", label: "编辑连接" },
-            { key: "move", label: "移动到分组", icon: <FolderInput className="h-3.5 w-3.5" /> },
+            {
+              key: "move",
+              label: "移动到分组",
+              icon: <FolderInput className="h-3.5 w-3.5" />,
+              children: moveMenuItems("", c.groupId || DEFAULT_GROUP_ID),
+            },
           ],
           onClick: ({ key, domEvent }) => {
             domEvent.stopPropagation();
             if (key === "open") navigate(`/${meta.route}/${c.id}`);
             else if (key === "edit") navigate(`/connections/${c.id}/edit`);
-            else if (key === "move") {
-              setMoveGroupId(c.groupId || "default");
-              setMoveTarget(c);
-            }
+            else if (key.startsWith("move:")) moveToGroup(c, key.slice(5));
           },
         }}
       >
@@ -711,31 +719,6 @@ export default function Sidebar() {
                     groups.find((x) => x.id === groupModal.parentId)?.name ?? "分组"
                   }」下`
                 : "将创建在根级"}
-          </p>
-        </div>
-      </Modal>
-
-      {/* 移动到分组 */}
-      <Modal
-        open={!!moveTarget}
-        title={`移动连接「${moveTarget?.name ?? ""}」`}
-        onCancel={() => setMoveTarget(null)}
-        onOk={submitMove}
-        okText="移动"
-        confirmLoading={moving}
-        destroyOnHidden
-      >
-        <div className="space-y-3 pt-2">
-          <TreeSelect
-            value={moveGroupId}
-            treeData={buildGroupTree(groups)}
-            treeDefaultExpandAll
-            onChange={(v) => setMoveGroupId(v as string)}
-            style={{ width: "100%" }}
-          />
-          <p className="text-xs text-content-faint">
-            当前分组：
-            {groups.find((x) => x.id === (moveTarget?.groupId || "default"))?.name ?? "未分组"}
           </p>
         </div>
       </Modal>
