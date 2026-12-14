@@ -88,15 +88,24 @@ func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
 	mongoMgr := mongox.NewManager(tunnel)
 	defer mongoMgr.Close(context.Background())
 
-	esMgr := esx.NewManager()
+	esMgr := esx.NewManager(tunnel)
 	defer esMgr.Close()
 
 	kafkaMgr := kafkax.NewManager(tunnel)
 	defer kafkaMgr.Close()
 
-	mqMgr := mqx.NewManager()
-	zkMgr := zkx.NewManager()
+	mqMgr := mqx.NewManager(tunnel)
+	zkMgr := zkx.NewManager(tunnel)
 	defer zkMgr.Close()
+
+	// 连接被改动/删除后丢弃各能力域的缓存客户端：
+	// 改了地址/账号/证书还复用旧客户端，表现就是配置已经正确却一直连不上。
+	for _, invalidate := range []func(string){
+		redisMgr.Invalidate, mongoMgr.Invalidate, esMgr.Invalidate,
+		kafkaMgr.Invalidate, zkMgr.Invalidate,
+	} {
+		connSvc.OnChange(invalidate)
+	}
 
 	authSvc := auth.NewService(st)
 

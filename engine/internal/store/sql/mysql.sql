@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS connection (
     ssh_port     INTEGER NOT NULL DEFAULT 0,
     ssh_user     TEXT NOT NULL DEFAULT '',
     ssh_pass     TEXT NOT NULL DEFAULT '',
+    ssl_json     TEXT NOT NULL DEFAULT '{}',
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );

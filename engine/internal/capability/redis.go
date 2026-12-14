@@ -4,9 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
 	"omni-console/engine/internal/conn"
+	redisx "omni-console/engine/internal/redis"
 )
 
 type redisCapability struct{}
@@ -14,16 +13,11 @@ type redisCapability struct{}
 func (redisCapability) Type() conn.ConnType { return conn.TypeRedis }
 
 func (redisCapability) Test(ctx context.Context, cfg *conn.ConnConfig) error {
-	c := redis.NewClient(&redis.Options{
-		Addr:     cfg.Address(),
-		Username: cfg.User,
-		Password: cfg.Password,
-		DB:       0,
-	})
-	defer c.Close()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// 与管理端复用同一套参数组装（SSH 隧道 + TLS），
+	// 否则会出现「测试通过、进工作台却连不上」的假绿灯。
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	return c.Ping(ctx).Err()
+	return redisx.TestConnection(ctx, cfg)
 }
 
 func (redisCapability) Close(_ context.Context, _ string) error { return nil }

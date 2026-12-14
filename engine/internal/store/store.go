@@ -27,8 +27,10 @@ type ConnRecord struct {
 	SSHPort     int
 	SSHUser     string
 	SSHPassEnc  string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	// SSLJSON 非数据库连接的 TLS 配置（Redis / MongoDB / ES / Kafka / RabbitMQ / ZooKeeper）
+	SSLJSON   string
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // UserRecord 用户持久化记录。密码为 bcrypt 哈希。

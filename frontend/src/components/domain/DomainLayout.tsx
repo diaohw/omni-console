@@ -13,6 +13,10 @@ type DomainLayoutProps = {
   asideWidth?: number;
   /** 暂时收起左栏（例如 ES 首页展示集群概览时，把整幅宽度让给概览与索引目录） */
   hideAside?: boolean;
+  /** 点击顶部连接名：回到该连接的首页；不传则连接名不可点 */
+  onTitleClick?: () => void;
+  /** 连接名后的当前位置，如当前选中的索引；不传则不显示 */
+  titlePath?: string;
   children: ReactNode;
 };
 
@@ -27,11 +31,13 @@ export default function DomainLayout({
   asideKey,
   asideWidth = 256,
   hideAside = false,
+  onTitleClick,
+  titlePath,
   children,
 }: DomainLayoutProps) {
   return (
     <div className="flex h-full flex-col">
-      <ConnBar conn={conn} extra={extra} />
+      <ConnBar conn={conn} extra={extra} onTitleClick={onTitleClick} path={titlePath} />
       <div className="flex min-h-0 flex-1">
         {!hideAside && (
           <ResizableAside defaultWidth={asideWidth} persistKey={asideKey}>

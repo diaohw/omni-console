@@ -6,13 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/elastic/go-elasticsearch/v8"
 	"github.com/elastic/go-elasticsearch/v8/esapi"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/tlsutil"
 )
 
 // Manager Elasticsearch 管理器，按连接 ID 缓存客户端。
@@ -20,27 +25,25 @@ import (
 type Manager struct {
 	mu      sync.RWMutex
 	clients map[string]*elasticsearch.Client
+	tunnel  func(cfg *conn.ConnConfig, target string) (string, error)
 }
 
-// NewManager 构造 ES 管理器。
-func NewManager() *Manager {
-	return &Manager{clients: map[string]*elasticsearch.Client{}}
+// NewManager 构造 ES 管理器。tunnel 为可选 SSH 隧道函数。
+func NewManager(tunnel func(cfg *conn.ConnConfig, target string) (string, error)) *Manager {
+	return &Manager{clients: map[string]*elasticsearch.Client{}, tunnel: tunnel}
 }
 
 func (m *Manager) getClient(cfg *conn.ConnConfig) (*elasticsearch.Client, error) {
+	key := cacheKeyOf(cfg)
 	if cfg.ID != "" {
 		m.mu.RLock()
-		c, ok := m.clients[cfg.ID]
+		c, ok := m.clients[key]
 		m.mu.RUnlock()
 		if ok {
 			return c, nil
 		}
 	}
-	client, err := elasticsearch.NewClient(elasticsearch.Config{
-		Addresses: []string{fmt.Sprintf("http://%s:%d", cfg.Host, cfg.Port)},
-		Username:  cfg.User,
-		Password:  cfg.Password,
-	})
+	client, err := buildClient(cfg, m.tunnel)
 	if err != nil {
 		return nil, err
 	}
@@ -49,11 +52,81 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*elasticsearch.Client, error)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if existed, ok := m.clients[cfg.ID]; ok {
+	if existed, ok := m.clients[key]; ok {
 		return existed, nil
 	}
-	m.clients[cfg.ID] = client
+	m.clients[key] = client
 	return client, nil
+}
+
+// buildClient 组装 ES 客户端：SSH 隧道 + TLS（https）。
+func buildClient(cfg *conn.ConnConfig, tunnel func(cfg *conn.ConnConfig, target string) (string, error)) (*elasticsearch.Client, error) {
+	host, port := cfg.Host, cfg.Port
+	if cfg.SSHHost != "" && tunnel != nil {
+		local, err := tunnel(cfg, cfg.Address())
+		if err != nil {
+			return nil, fmt.Errorf("es: SSH 隧道建立失败：%w", err)
+		}
+		if h, p, e := net.SplitHostPort(local); e == nil {
+			host = h
+			port, _ = strconv.Atoi(p)
+		}
+	}
+	tlsCfg, enabled, err := tlsutil.Config(cfg, cfg.Host)
+	if err != nil {
+		return nil, fmt.Errorf("es: %w", err)
+	}
+	esCfg := elasticsearch.Config{
+		Addresses: []string{fmt.Sprintf("http://%s:%d", host, port)},
+		Username:  cfg.User,
+		Password:  cfg.Password,
+	}
+	if enabled {
+		esCfg.Addresses = []string{fmt.Sprintf("https://%s:%d", host, port)}
+		esCfg.Transport = &http.Transport{
+			TLSClientConfig: tlsCfg,
+			// 与默认 transport 保持一致的连接复用策略
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     90 * time.Second,
+		}
+	}
+	return elasticsearch.NewClient(esCfg)
+}
+
+// cacheKeyOf 缓存键 = 连接 ID + TLS 指纹。
+func cacheKeyOf(cfg *conn.ConnConfig) string {
+	return cfg.ID + "#" + tlsutil.Fingerprint(cfg)
+}
+
+// TestConnection 用管理端同一套参数探测集群，供「测试连接」使用。
+func TestConnection(ctx context.Context, cfg *conn.ConnConfig, tunnel func(cfg *conn.ConnConfig, target string) (string, error)) error {
+	client, err := buildClient(cfg, tunnel)
+	if err != nil {
+		return err
+	}
+	res, err := client.Info(client.Info.WithContext(ctx))
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.IsError() {
+		return fmt.Errorf("es: 响应状态 %s", res.Status())
+	}
+	return nil
+}
+
+// Invalidate 丢弃某连接的缓存客户端（保存/删除连接后调用）。
+func (m *Manager) Invalidate(connID string) {
+	if connID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k := range m.clients {
+		if k == connID || strings.HasPrefix(k, connID+"#") {
+			delete(m.clients, k)
+		}
+	}
 }
 
 // Health 返回集群健康信息。

@@ -87,6 +87,8 @@ func (s *SQLStore) migrate() error {
 	_, _ = s.Exec("ALTER TABLE connection ADD COLUMN ssh_pass TEXT NOT NULL DEFAULT ''")
 	_, _ = s.Exec("ALTER TABLE connection ADD COLUMN category TEXT NOT NULL DEFAULT ''")
 	_, _ = s.Exec("ALTER TABLE connection ADD COLUMN group_id TEXT NOT NULL DEFAULT ''")
+	// 非数据库连接的 TLS 配置（Redis / MongoDB / ES / Kafka / RabbitMQ / ZooKeeper）
+	_, _ = s.Exec("ALTER TABLE connection ADD COLUMN ssl_json TEXT NOT NULL DEFAULT '{}'")
 	// db_connection：数据库连接完整信息字段
 	_, _ = s.Exec("ALTER TABLE db_connection ADD COLUMN db_type TEXT NOT NULL DEFAULT ''")
 	_, _ = s.Exec("ALTER TABLE db_connection ADD COLUMN host TEXT NOT NULL DEFAULT ''")
@@ -209,7 +211,7 @@ SELECT id, '', name, created_at, updated_at FROM connection_group_old`); err != 
 }
 
 // user 是 PostgreSQL 保留字（等价 current_user），必须加双引号，SQLite 同样支持。
-const connColumns = `id,name,category,type,host,port,"user",password_enc,database,group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,created_at,updated_at`
+const connColumns = `id,name,category,type,host,port,"user",password_enc,database,group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,created_at,updated_at`
 
 func (s *SQLStore) ListConnections() ([]*ConnRecord, error) {
 	rows, err := s.Query("SELECT " + connColumns + " FROM connection ORDER BY created_at")
@@ -236,8 +238,8 @@ func (s *SQLStore) GetConnection(id string) (*ConnRecord, error) {
 
 func (s *SQLStore) SaveConnection(r *ConnRecord) error {
 	const upsert = `
-INSERT INTO connection (id,name,category,type,host,port,"user",password_enc,database,group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,created_at,updated_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+INSERT INTO connection (id,name,category,type,host,port,"user",password_enc,database,group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,created_at,updated_at)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
     name=excluded.name, category=excluded.category, type=excluded.type,
     host=excluded.host, port=excluded.port,
@@ -245,13 +247,23 @@ ON CONFLICT(id) DO UPDATE SET
     group_id=excluded.group_id, group_name=excluded.group_name,
     tags_json=excluded.tags_json, extra_json=excluded.extra_json,
     ssh_host=excluded.ssh_host, ssh_port=excluded.ssh_port, ssh_user=excluded.ssh_user, ssh_pass=excluded.ssh_pass,
+    ssl_json=excluded.ssl_json,
     updated_at=excluded.updated_at`
 	_, err := s.Exec(upsert,
 		r.ID, r.Name, r.Category, r.Type, r.Host, r.Port, r.User, r.PasswordEnc, r.Database, r.GroupID,
 		r.GroupName, r.TagsJSON, r.ExtraJSON, r.SSHHost, r.SSHPort, r.SSHUser, r.SSHPassEnc,
+		nullJSON(r.SSLJSON),
 		r.CreatedAt.UTC().Format(timeLayout), r.UpdatedAt.UTC().Format(timeLayout),
 	)
 	return err
+}
+
+// nullJSON 空值统一落成 '{}'，避免读出来是空串导致 json.Unmarshal 失败。
+func nullJSON(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "{}"
+	}
+	return s
 }
 
 func (s *SQLStore) DeleteConnection(id string) error {
@@ -507,7 +519,7 @@ func scanConn(sc scanner) (*ConnRecord, error) {
 	err := sc.Scan(
 		&r.ID, &r.Name, &r.Category, &r.Type, &r.Host, &r.Port, &r.User, &r.PasswordEnc, &r.Database,
 		&r.GroupID, &r.GroupName, &r.TagsJSON, &r.ExtraJSON,
-		&r.SSHHost, &r.SSHPort, &r.SSHUser, &r.SSHPassEnc,
+		&r.SSHHost, &r.SSHPort, &r.SSHUser, &r.SSHPassEnc, &r.SSLJSON,
 		&createdAt, &updatedAt,
 	)
 	if err != nil {
@@ -549,6 +561,8 @@ func (s *SQLStore) migratePostgres() error {
 	}
 	// 老库平滑升级：列已存在时忽略错误（CREATE TABLE IF NOT EXISTS 不会补列）
 	_, _ = s.Exec("ALTER TABLE db_connection ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
+	// 非数据库连接的 TLS 配置（PostgreSQL 元数据库同样需要补列）
+	_, _ = s.Exec("ALTER TABLE connection ADD COLUMN ssl_json TEXT NOT NULL DEFAULT '{}'")
 	// 分组排序号
 	_, _ = s.Exec("ALTER TABLE connection_group ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
 	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN database_name TEXT NOT NULL DEFAULT ''")

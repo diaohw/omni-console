@@ -20,11 +20,27 @@ type Service struct {
 	store store.Store
 	test  func(ctx context.Context, cfg *ConnConfig) error
 	key   MasterKey
+	// onChange 连接变更（保存/删除）后的回调：能力域用来丢弃缓存的客户端，
+	// 否则改了地址后仍会继续用旧连接，表现就是「配置改好了但一直超时」。
+	onChange []func(id string)
 }
 
 // NewService 构造连接管理服务。testFn 为连接测试分发函数（由能力域注册表提供）。
 func NewService(s store.Store, testFn func(context.Context, *ConnConfig) error, key MasterKey) *Service {
 	return &Service{store: s, test: testFn, key: key}
+}
+
+// OnChange 注册连接变更回调（保存、删除后触发，参数为连接 ID）。
+func (svc *Service) OnChange(fn func(id string)) {
+	if fn != nil {
+		svc.onChange = append(svc.onChange, fn)
+	}
+}
+
+func (svc *Service) notifyChange(id string) {
+	for _, fn := range svc.onChange {
+		fn(id)
+	}
 }
 
 // List 返回全部连接（密码已解密为明文，仅用于内存/返回给前端）。
@@ -149,6 +165,13 @@ func (svc *Service) Save(cfg *ConnConfig) error {
 		SSHPort:     cfg.SSHPort,
 		SSHUser:     cfg.SSHUser,
 		SSHPassEnc:  sshEnc,
+		// 数据库类的扩展配置在 db_connection；非数据库的 TLS 存在主表 ssl_json
+		SSLJSON: func() string {
+			if isDB {
+				return "{}"
+			}
+			return svc.encryptJSON(cfg.SSL)
+		}(),
 		CreatedAt:   cfg.CreatedAt,
 		UpdatedAt:   cfg.UpdatedAt,
 	}); err != nil {
@@ -156,7 +179,7 @@ func (svc *Service) Save(cfg *ConnConfig) error {
 	}
 
 	if isDB {
-		return svc.store.SaveDBConnection(&store.DBConnectionRecord{
+		err = svc.store.SaveDBConnection(&store.DBConnectionRecord{
 			ConnectionID:     cfg.ID,
 			DBType:           string(cfg.Type),
 			Host:             cfg.Host,
@@ -172,16 +195,25 @@ func (svc *Service) Save(cfg *ConnConfig) error {
 			CreatedAt:        cfg.CreatedAt,
 			UpdatedAt:        cfg.UpdatedAt,
 		})
+	} else {
+		// 非数据库：清理可能残留的 db_connection（类型由数据库改为其他时）
+		_ = svc.store.DeleteDBConnection(cfg.ID)
 	}
-	// 非数据库：清理可能残留的 db_connection（类型由数据库改为其他时）
-	_ = svc.store.DeleteDBConnection(cfg.ID)
+	if err != nil {
+		return err
+	}
+	svc.notifyChange(cfg.ID)
 	return nil
 }
 
 // Delete 删除连接（同时清理数据库扩展配置）。
 func (svc *Service) Delete(id string) error {
 	_ = svc.store.DeleteDBConnection(id)
-	return svc.store.DeleteConnection(id)
+	if err := svc.store.DeleteConnection(id); err != nil {
+		return err
+	}
+	svc.notifyChange(id)
+	return nil
 }
 
 // Test 通过注入的连接测试分发函数测试连接。
@@ -250,6 +282,13 @@ func (svc *Service) toConfig(r *store.ConnRecord, db *store.DBConnectionRecord) 
 		}
 	} else {
 		cfg.Password, _ = DecryptPassword(svc.key, r.PasswordEnc)
+		// 非数据库连接（Redis / MongoDB / ES / Kafka / RabbitMQ / ZooKeeper）的 TLS 配置存主表
+		if r.SSLJSON != "" && r.SSLJSON != "null" && r.SSLJSON != "{}" {
+			var ssl SSLConfig
+			if svc.decryptJSON(r.SSLJSON, &ssl) {
+				cfg.SSL = &ssl
+			}
+		}
 	}
 
 	// 兼容旧数据：category 为空时按 type 推导

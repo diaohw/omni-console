@@ -5,8 +5,9 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/url"
+	neturl "net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/tlsutil"
 )
 
 // Manager MongoDB 管理器，按连接 ID 缓存客户端。
@@ -34,30 +36,28 @@ func NewManager(tunnel func(cfg *conn.ConnConfig, target string) (string, error)
 func (m *Manager) getClient(ctx context.Context, cfg *conn.ConnConfig) (*mongo.Client, error) {
 	if cfg.ID != "" {
 		m.mu.RLock()
-		c, ok := m.clients[cfg.ID]
+		c, ok := m.clients[cacheKeyOf(cfg)]
 		m.mu.RUnlock()
 		if ok {
 			return c, nil
 		}
 	}
-	host, port := cfg.Host, cfg.Port
+	opts, err := clientOptions(cfg)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.SSHHost != "" && m.tunnel != nil {
-		if local, err := m.tunnel(cfg, cfg.Address()); err == nil {
-			if h, p, e := net.SplitHostPort(local); e == nil {
-				host = h
-				port, _ = strconv.Atoi(p)
-			}
+		// 隧道建立失败必须显式报错：静默回落到直连会让人误以为隧道已经生效
+		local, err := m.tunnel(cfg, cfg.Address())
+		if err != nil {
+			return nil, fmt.Errorf("mongodb: SSH 隧道建立失败：%w", err)
+		}
+		if h, p, e := net.SplitHostPort(local); e == nil {
+			port, _ := strconv.Atoi(p)
+			opts.SetHosts([]string{fmt.Sprintf("%s:%d", h, port)})
 		}
 	}
-	// 无认证实例不拼凭据；有账号时对用户名/密码做 URL 转义，避免特殊字符破坏 URI
-	uri := fmt.Sprintf("mongodb://%s:%d", host, port)
-	if cfg.User != "" {
-		uri = fmt.Sprintf("mongodb://%s:%s@%s:%d",
-			url.QueryEscape(cfg.User), url.QueryEscape(cfg.Password), host, port)
-	}
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri).
-		SetConnectTimeout(5 * time.Second).
-		SetServerSelectionTimeout(5 * time.Second))
+	client, err := mongo.Connect(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -65,14 +65,97 @@ func (m *Manager) getClient(ctx context.Context, cfg *conn.ConnConfig) (*mongo.C
 		return client, nil
 	}
 	// 并发首连可能已写入缓存，复用已有客户端并关掉本次多余的
+	key := cacheKeyOf(cfg)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if existed, ok := m.clients[cfg.ID]; ok {
+	if existed, ok := m.clients[key]; ok {
 		_ = client.Disconnect(ctx)
 		return existed, nil
 	}
-	m.clients[cfg.ID] = client
+	m.clients[key] = client
 	return client, nil
+}
+
+// clientOptions 组装客户端参数：凭据（URL 转义）+ TLS。
+// TLS 证书校验使用用户填写的真实主机名，走隧道时连接地址会变成 127.0.0.1。
+func clientOptions(cfg *conn.ConnConfig) (*options.ClientOptions, error) {
+	uri := fmt.Sprintf("mongodb://%s:%d", cfg.Host, cfg.Port)
+	if cfg.User != "" {
+		uri = fmt.Sprintf("mongodb://%s:%s@%s:%d",
+			neturl.QueryEscape(cfg.User), neturl.QueryEscape(cfg.Password), cfg.Host, cfg.Port)
+	}
+	opts := options.Client().ApplyURI(uri).
+		SetConnectTimeout(5 * time.Second).
+		SetServerSelectionTimeout(5 * time.Second)
+	tlsCfg, enabled, err := tlsutil.Config(cfg, cfg.Host)
+	if err != nil {
+		return nil, fmt.Errorf("mongodb: %w", err)
+	}
+	if enabled {
+		opts.SetTLSConfig(tlsCfg)
+	}
+	return opts, nil
+}
+
+// cacheKeyOf 缓存键 = 连接 ID + TLS 指纹（改证书 / 开关 TLS 后必须重建客户端）。
+func cacheKeyOf(cfg *conn.ConnConfig) string {
+	return cfg.ID + "#" + tlsutil.Fingerprint(cfg)
+}
+
+// TestConnection 用管理端同一套参数探测实例，供「测试连接」使用。
+func TestConnection(ctx context.Context, cfg *conn.ConnConfig) error {
+	opts, err := clientOptions(cfg)
+	if err != nil {
+		return err
+	}
+	opts.SetServerSelectionTimeout(6 * time.Second)
+	client, err := mongo.Connect(ctx, opts)
+	if err != nil {
+		return explainTestError(cfg, err)
+	}
+	defer client.Disconnect(ctx)
+	return explainTestError(cfg, client.Ping(ctx, nil))
+}
+
+// explainTestError 把 server selection / TLS 相关报错翻译成可操作提示。
+func explainTestError(cfg *conn.ConnConfig, err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "server selection timeout"):
+		hint := "请确认地址、端口与网络连通性"
+		if cfg.SSL != nil && cfg.SSL.Enabled {
+			hint = "当前已启用 TLS，请确认实例是否开启 TLS（自签证书选择「加密，不校验证书」）"
+		}
+		if cfg.SSHHost != "" {
+			hint += "；已配置 SSH 隧道，请检查跳板机地址与账号"
+		}
+		return fmt.Errorf("mongodb: 连接 %s 失败，%s：%v", cfg.Address(), hint, err)
+	case strings.Contains(msg, "tls:"), strings.Contains(msg, "x509:"):
+		return fmt.Errorf("mongodb: TLS 握手或证书校验失败：%v", err)
+	}
+	return err
+}
+
+// Invalidate 丢弃某连接的缓存客户端（保存/删除连接后调用）。
+func (m *Manager) Invalidate(connID string) {
+	if connID == "" {
+		return
+	}
+	m.mu.Lock()
+	var drop []*mongo.Client
+	for k, c := range m.clients {
+		if k == connID || strings.HasPrefix(k, connID+"#") {
+			drop = append(drop, c)
+			delete(m.clients, k)
+		}
+	}
+	m.mu.Unlock()
+	for _, c := range drop {
+		_ = c.Disconnect(context.Background())
+	}
 }
 
 // Databases 列出数据库。

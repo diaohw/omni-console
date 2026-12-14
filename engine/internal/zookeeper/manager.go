@@ -3,7 +3,10 @@ package zookeeper
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +15,7 @@ import (
 	"github.com/go-zookeeper/zk"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/tlsutil"
 )
 
 // NodeInfo 节点信息。
@@ -26,13 +30,14 @@ type NodeInfo struct {
 // Manager Zookeeper 管理器。
 // 引擎单例、被多个 HTTP 请求并发调用，连接缓存必须加锁。
 type Manager struct {
-	mu    sync.RWMutex
-	conns map[string]*zk.Conn
+	mu     sync.RWMutex
+	conns  map[string]*zk.Conn
+	tunnel func(cfg *conn.ConnConfig, target string) (string, error)
 }
 
-// NewManager 构造 Zookeeper 管理器。
-func NewManager() *Manager {
-	return &Manager{conns: map[string]*zk.Conn{}}
+// NewManager 构造 Zookeeper 管理器。tunnel 为可选 SSH 隧道函数（可为 nil）。
+func NewManager(tunnel func(cfg *conn.ConnConfig, target string) (string, error)) *Manager {
+	return &Manager{conns: map[string]*zk.Conn{}, tunnel: tunnel}
 }
 
 const (
@@ -80,15 +85,57 @@ func waitConnected(c *zk.Conn, timeout time.Duration) error {
 }
 
 func (m *Manager) getConn(cfg *conn.ConnConfig) (*zk.Conn, error) {
+	key := cacheKeyOf(cfg)
 	if cfg.ID != "" {
 		m.mu.RLock()
-		c, ok := m.conns[cfg.ID]
+		c, ok := m.conns[key]
 		m.mu.RUnlock()
 		if ok {
 			return c, nil
 		}
 	}
-	c, _, err := zk.Connect([]string{cfg.Address()}, sessionTimeoutOf(cfg))
+	c, err := connOf(cfg, m.tunnel)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ID == "" {
+		return c, nil
+	}
+	// 并发首连可能已写入缓存，复用已有连接并关掉本次多余的
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existed, ok := m.conns[key]; ok {
+		c.Close()
+		return existed, nil
+	}
+	m.conns[key] = c
+	return c, nil
+}
+
+// connOf 建立 ZooKeeper 连接：SSH 隧道 + TLS + 认证。
+func connOf(cfg *conn.ConnConfig, tunnel func(*conn.ConnConfig, string) (string, error)) (*zk.Conn, error) {
+	addr := cfg.Address()
+	if cfg.SSHHost != "" && tunnel != nil {
+		local, err := tunnel(cfg, cfg.Address())
+		if err != nil {
+			return nil, fmt.Errorf("zk: SSH 隧道建立失败：%w", err)
+		}
+		addr = local
+	}
+	tlsCfg, enabled, err := tlsutil.Config(cfg, cfg.Host)
+	if err != nil {
+		return nil, fmt.Errorf("zk: %w", err)
+	}
+	var c *zk.Conn
+	if enabled {
+		// go-zookeeper v1.0.3 没有 WithTLS，用自定义拨号器完成 TLS 握手
+		dialer := func(network, address string, timeout time.Duration) (net.Conn, error) {
+			return dialTLS(network, address, timeout, tlsCfg)
+		}
+		c, _, err = zk.Connect([]string{addr}, sessionTimeoutOf(cfg), zk.WithDialer(dialer))
+	} else {
+		c, _, err = zk.Connect([]string{addr}, sessionTimeoutOf(cfg))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -102,18 +149,58 @@ func (m *Manager) getConn(cfg *conn.ConnConfig) (*zk.Conn, error) {
 			return nil, fmt.Errorf("zk: 认证失败: %w", err)
 		}
 	}
-	if cfg.ID == "" {
-		return c, nil
-	}
-	// 并发首连可能已写入缓存，复用已有连接并关掉本次多余的
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existed, ok := m.conns[cfg.ID]; ok {
-		c.Close()
-		return existed, nil
-	}
-	m.conns[cfg.ID] = c
 	return c, nil
+}
+
+// dialTLS 拨号后立即做 TLS 握手（zk 的 Dialer 签名带 timeout）。
+func dialTLS(network, address string, timeout time.Duration, cfg *tls.Config) (net.Conn, error) {
+	conn, err := (&net.Dialer{Timeout: timeout}).Dial(network, address)
+	if err != nil {
+		return nil, err
+	}
+	tlsConn := tls.Client(conn, cfg)
+	if err := tlsConn.Handshake(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
+}
+
+// cacheKeyOf 缓存键 = 连接 ID + TLS 指纹（改证书 / 开关 TLS 后必须重建连接）。
+func cacheKeyOf(cfg *conn.ConnConfig) string {
+	return cfg.ID + "#" + tlsutil.Fingerprint(cfg)
+}
+
+// TestConnection 用管理端同一套参数探测集群，供「测试连接」使用。
+func TestConnection(ctx context.Context, cfg *conn.ConnConfig, tunnel func(*conn.ConnConfig, string) (string, error)) error {
+	c, err := connOf(cfg, tunnel)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if _, _, err := c.Get("/"); err != nil && !errors.Is(err, zk.ErrNoNode) {
+		return err
+	}
+	return nil
+}
+
+// Invalidate 丢弃某连接的缓存连接（保存/删除连接后调用）。
+func (m *Manager) Invalidate(connID string) {
+	if connID == "" {
+		return
+	}
+	m.mu.Lock()
+	var drop []*zk.Conn
+	for k, c := range m.conns {
+		if k == connID || strings.HasPrefix(k, connID+"#") {
+			drop = append(drop, c)
+			delete(m.conns, k)
+		}
+	}
+	m.mu.Unlock()
+	for _, c := range drop {
+		c.Close()
+	}
 }
 
 // Children 返回节点子节点名列表。

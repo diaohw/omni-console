@@ -203,10 +203,20 @@ export default function ConnectionPage() {
 
   const card = (c: ConnConfig) => {
     const meta = typeMeta(connIconType(c));
+    const open = () => navigate(`/${meta.route}/${c.id}`);
     return (
       <div
         key={c.id}
-        className="group relative flex flex-col rounded-lg border border-line bg-surface-panel p-3 transition-colors duration-150 hover:border-primary/40"
+        role="button"
+        tabIndex={0}
+        onClick={open}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            open();
+          }
+        }}
+        className="group relative flex cursor-pointer flex-col rounded-lg border border-line bg-surface-panel p-3 transition-[border-color,box-shadow] duration-150 hover:border-primary/45 hover:shadow-panel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
       >
         <div className="flex items-start gap-2.5">
           <span
@@ -223,20 +233,28 @@ export default function ConnectionPage() {
               {connAddr(c)}
             </p>
           </div>
-          <div className="flex shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+          <div className="flex shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
             <button
               type="button"
-              onClick={() => openEdit(c)}
+              onClick={(e) => {
+                e.stopPropagation();
+                openEdit(c);
+              }}
               className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint transition-colors hover:bg-surface-raised hover:text-content"
               aria-label="编辑连接"
+              title="编辑"
             >
               <Pencil className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
-              onClick={() => handleDelete(c.id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleDelete(c.id);
+              }}
               className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint transition-colors hover:bg-danger/10 hover:text-danger"
               aria-label="删除连接"
+              title="删除"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -255,7 +273,10 @@ export default function ConnectionPage() {
             size="small"
             type="primary"
             icon={<Play className="h-3 w-3" />}
-            onClick={() => navigate(`/${meta.route}/${c.id}`)}
+            onClick={(e) => {
+              e.stopPropagation();
+              open();
+            }}
           >
             打开
           </Button>
@@ -263,7 +284,10 @@ export default function ConnectionPage() {
             size="small"
             icon={<PlugZap className="h-3 w-3" />}
             loading={testing === c.id}
-            onClick={() => handleTest(c)}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleTest(c);
+            }}
           >
             测试
           </Button>

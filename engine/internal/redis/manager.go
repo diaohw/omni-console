@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/tlsutil"
 )
 
 // ZMember 有序集合成员。
@@ -325,12 +327,48 @@ func loadPage(ctx context.Context, c *redis.Client, p *pagedScan, page int64) ([
 	return items, hasMore, nil
 }
 
+// getClient 返回连接配置对应的 Redis 客户端（带 SSH 隧道与 TLS）。
+//
+// 隧道或 TLS 配置有误时，返回一个「每次拨号都直接报错」的客户端：
+// 调用方在第一条命令上就能拿到准确原因，不必让十几个方法都多一个 error 返回值。
 func (m *Manager) getClient(cfg *conn.ConnConfig) *redis.Client {
+	opts, cacheKey, err := m.optionsOf(cfg)
+	if err != nil {
+		return failClient(err)
+	}
+	if cfg.ID == "" {
+		return redis.NewClient(opts)
+	}
+	m.mu.RLock()
+	c, ok := m.clients[cacheKey]
+	m.mu.RUnlock()
+	if ok {
+		return c
+	}
+	client := redis.NewClient(opts)
+	// 并发首连可能已写入缓存，复用已有客户端并关掉本次多余的
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existed, ok := m.clients[cacheKey]; ok {
+		_ = client.Close()
+		return existed
+	}
+	m.clients[cacheKey] = client
+	return client
+}
+
+// optionsOf 组装客户端参数与缓存键。
+//
+// 缓存键带上 TLS 指纹：改了「启用 TLS / 换证书」之后如果还复用旧客户端，
+// 表现就是配置明明改对了却一直连不上（和 Kafka 那次超时是同一类坑）。
+func (m *Manager) optionsOf(cfg *conn.ConnConfig) (*redis.Options, string, error) {
 	addr := cfg.Address()
 	if cfg.SSHHost != "" && m.tunnel != nil {
-		if local, err := m.tunnel(cfg, cfg.Address()); err == nil {
-			addr = local
+		local, err := m.tunnel(cfg, cfg.Address())
+		if err != nil {
+			return nil, "", fmt.Errorf("redis: SSH 隧道建立失败：%w", err)
 		}
+		addr = local
 	}
 	db := 0
 	if cfg.Database != "" {
@@ -338,33 +376,86 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) *redis.Client {
 			db = n
 		}
 	}
-	cacheKey := fmt.Sprintf("%s#%d", cfg.ID, db)
-	if cfg.ID != "" {
-		m.mu.RLock()
-		c, ok := m.clients[cacheKey]
-		m.mu.RUnlock()
-		if ok {
-			return c
-		}
-	}
-	c := redis.NewClient(&redis.Options{
+	opts := &redis.Options{
 		Addr:     addr,
 		Username: cfg.User,
 		Password: cfg.Password,
 		DB:       db,
+	}
+	// 证书校验必须用用户填写的真实主机名：走隧道时 addr 已变成 127.0.0.1:port
+	tlsCfg, enabled, err := tlsutil.Config(cfg, cfg.Host)
+	if err != nil {
+		return nil, "", fmt.Errorf("redis: %w", err)
+	}
+	if enabled {
+		opts.TLSConfig = tlsCfg
+	}
+	cacheKey := fmt.Sprintf("%s#%d#%s", cfg.ID, db, tlsutil.Fingerprint(cfg))
+	return opts, cacheKey, nil
+}
+
+// failClient 返回一个拨号即失败的客户端，把配置错误延后到命令执行时报出。
+func failClient(err error) *redis.Client {
+	return redis.NewClient(&redis.Options{
+		Dialer: func(context.Context, string, string) (net.Conn, error) { return nil, err },
 	})
-	if cfg.ID == "" {
-		return c
+}
+
+// TestConnection 用管理端同一套参数（隧道 + TLS）探测实例，供「测试连接」使用。
+// 与读写路径不同，这里不复用缓存，始终按当前表单里的参数新建客户端。
+func TestConnection(ctx context.Context, cfg *conn.ConnConfig) error {
+	opts, _, err := (&Manager{}).optionsOf(cfg)
+	if err != nil {
+		return err
 	}
-	// 并发首连可能已写入缓存，复用已有客户端并关掉本次多余的
+	// 关掉重试：否则「TLS 打在明文端口上」会被重试掩盖成一句 context deadline exceeded
+	opts.MaxRetries = -1
+	opts.DialTimeout = 5 * time.Second
+	client := redis.NewClient(opts)
+	defer client.Close()
+	return explain(cfg, client.Ping(ctx).Err())
+}
+
+// explain 把常见的 TLS / 网络错误翻译成可操作提示。
+func explain(cfg *conn.ConnConfig, err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "first record does not look like a tls handshake"),
+		strings.Contains(msg, "tls:"), strings.Contains(msg, "handshake"):
+		return fmt.Errorf("redis: TLS 握手失败（当前已启用 TLS）。请确认实例是否开启 TLS；未开启请关闭「TLS 加密」：%v", err)
+	case errors.Is(err, context.DeadlineExceeded):
+		hint := "请确认地址、端口与网络连通性"
+		if cfg.SSL != nil && cfg.SSL.Enabled {
+			hint = "当前已启用 TLS，请确认实例是否为 TLS 端口（默认 6380 / rediss://），以及证书校验模式"
+		}
+		if cfg.SSHHost != "" {
+			hint += "；已配置 SSH 隧道，请检查跳板机地址与账号"
+		}
+		return fmt.Errorf("redis: 连接 %s 超时，%s：%v", cfg.Address(), hint, err)
+	}
+	return err
+}
+
+// Invalidate 丢弃某连接的缓存客户端（保存/删除连接后调用）。
+func (m *Manager) Invalidate(id string) {
+	if id == "" {
+		return
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existed, ok := m.clients[cacheKey]; ok {
-		_ = c.Close()
-		return existed
+	var drop []*redis.Client
+	for k, c := range m.clients {
+		if k == id || strings.HasPrefix(k, id+"#") {
+			drop = append(drop, c)
+			delete(m.clients, k)
+		}
 	}
-	m.clients[cacheKey] = c
-	return c
+	m.mu.Unlock()
+	for _, c := range drop {
+		_ = c.Close()
+	}
 }
 
 // DatabaseInfo 键空间中的一个库及其键数量。
@@ -980,6 +1071,7 @@ func (m *Manager) ClearCache(cfg *conn.ConnConfig) {
 	m.pagedMu.Unlock()
 	m.snaps.clearPrefix(prefix)
 }
+
 // Delete 删除键。
 func (m *Manager) Delete(ctx context.Context, cfg *conn.ConnConfig, key string) (int64, error) {
 	c := m.getClient(cfg)

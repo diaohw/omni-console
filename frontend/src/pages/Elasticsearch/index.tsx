@@ -2,7 +2,7 @@ import { toastError } from "../../lib/toast";
 import { useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
 import Editor from "@monaco-editor/react";
-import { ArrowLeft, Database, RefreshCw, Search, Server } from "lucide-react";
+import { Database, RefreshCw, Search, Server } from "lucide-react";
 import { App, Button, Input, Modal, Tag } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import { useThemeStore } from "../../stores/themeStore";
@@ -200,6 +200,8 @@ export default function ElasticsearchPage() {
       conn={conn}
       asideKey="omni.pane.es"
       hideAside={!selected}
+      onTitleClick={() => setSelected("")}
+      titlePath={selected || undefined}
       extra={
         status && (
           <Tag color={status === "green" ? "green" : status === "yellow" ? "gold" : "red"}>
@@ -209,15 +211,6 @@ export default function ElasticsearchPage() {
       }
       aside={
         <>
-          <button
-            type="button"
-            title="返回该连接首页（集群概览 + 索引目录）"
-            onClick={() => setSelected("")}
-            className="flex w-full cursor-pointer items-center gap-1.5 border-b border-line-subtle px-3 py-1.5 text-xs text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            集群概览
-          </button>
           <div className="px-3 pb-1.5 pt-2">
             <Input
               size="small"
@@ -228,7 +221,7 @@ export default function ElasticsearchPage() {
               prefix={<Search className="h-3.5 w-3.5 text-content-faint" />}
             />
           </div>
-          <div className="flex items-center justify-end gap-1 px-3 py-1 text-xs text-content-muted">
+          <div className="flex items-center justify-between px-3 py-1 text-xs text-content-muted">
             <span>
               索引（{filteredStats.length}
               {keyword.trim() ? `/${names.length}` : ""}）

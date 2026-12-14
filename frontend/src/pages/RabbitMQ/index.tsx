@@ -34,12 +34,19 @@ export default function RabbitMQPage() {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
   }
 
+  // 连接里配置的 VHost 作为默认虚拟主机：消息浏览/发布都落到同一个 vhost，
+  // 列表也按它过滤，避免「配置里写了 /prod，工作台却显示全部 vhost」的错位。
+  const vhost = (conn.database ?? "").trim();
+  const scoped = (rows: Row[]) =>
+    vhost ? rows.filter((r) => String(r.vhost ?? "") === vhost) : rows;
+  const vhostHint = vhost ? `vhost：${vhost}` : "vhost：/（默认）";
+
   const browseMessages = () => {
     if (!msgQueue.trim()) {
       message.warning("请输入队列名");
       return;
     }
-    rmqGetMessages(connId, "", msgQueue.trim(), 10)
+    rmqGetMessages(connId, vhost, msgQueue.trim(), 10)
       .then(setMsgList)
       .catch((e) => {
         toastError("获取消息失败", e);
@@ -51,7 +58,7 @@ export default function RabbitMQPage() {
       message.warning("请输入交换机与消息内容");
       return;
     }
-    rmqPublish(connId, "", pubExchange.trim(), pubRouting, pubPayload)
+    rmqPublish(connId, vhost, pubExchange.trim(), pubRouting, pubPayload)
       .then(() => {
         message.success("已发布");
         setPubPayload("");
@@ -63,7 +70,14 @@ export default function RabbitMQPage() {
 
   return (
     <div className="flex h-full flex-col">
-      <ConnBar conn={conn} />
+      <ConnBar
+        conn={conn}
+        extra={
+          <span className="rounded border border-line bg-surface-sunken px-1.5 py-0.5 font-mono text-[11px] text-content-muted">
+            {vhostHint}
+          </span>
+        }
+      />
 
       <div className="min-h-0 flex-1 overflow-auto p-4">
         <Tabs
@@ -72,10 +86,10 @@ export default function RabbitMQPage() {
           items={[
             {
               key: "exchanges",
-              label: `交换机（${exchanges.length}）`,
+              label: `交换机（${scoped(exchanges).length}）`,
               children: (
                 <RowTable
-                  rows={exchanges}
+                  rows={scoped(exchanges)}
                   columns={[
                     { key: "name", label: "名称" },
                     { key: "type", label: "类型" },
@@ -86,10 +100,10 @@ export default function RabbitMQPage() {
             },
             {
               key: "queues",
-              label: `队列（${queues.length}）`,
+              label: `队列（${scoped(queues).length}）`,
               children: (
                 <RowTable
-                  rows={queues}
+                  rows={scoped(queues)}
                   columns={[
                     { key: "name", label: "名称" },
                     { key: "messages", label: "消息数" },
@@ -100,10 +114,10 @@ export default function RabbitMQPage() {
             },
             {
               key: "bindings",
-              label: `绑定（${bindings.length}）`,
+              label: `绑定（${scoped(bindings).length}）`,
               children: (
                 <RowTable
-                  rows={bindings}
+                  rows={scoped(bindings)}
                   columns={[
                     { key: "source", label: "源" },
                     { key: "destination", label: "目标" },

@@ -2,12 +2,10 @@ package capability
 
 import (
 	"context"
-	"fmt"
 	"time"
 
-	"github.com/elastic/go-elasticsearch/v8"
-
 	"omni-console/engine/internal/conn"
+	esx "omni-console/engine/internal/es"
 )
 
 type esCapability struct{}
@@ -15,25 +13,10 @@ type esCapability struct{}
 func (esCapability) Type() conn.ConnType { return conn.TypeES }
 
 func (esCapability) Test(ctx context.Context, cfg *conn.ConnConfig) error {
-	client, err := elasticsearch.NewClient(elasticsearch.Config{
-		Addresses: []string{fmt.Sprintf("http://%s:%d", cfg.Host, cfg.Port)},
-		Username:  cfg.User,
-		Password:  cfg.Password,
-	})
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// 与工作台走同一套组装（TLS / ssh 隧道由 app 注入的隧道函数负责）
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	res, err := client.Info(client.Info.WithContext(ctx))
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.IsError() {
-		return fmt.Errorf("es: 响应状态 %s", res.Status())
-	}
-	return nil
+	return esx.TestConnection(ctx, cfg, testTunnel)
 }
 
 func (esCapability) Close(_ context.Context, _ string) error { return nil }
