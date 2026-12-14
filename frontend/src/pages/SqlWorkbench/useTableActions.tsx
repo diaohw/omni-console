@@ -16,6 +16,7 @@ import {
   Zap,
 } from "lucide-react";
 import { execDatabase, listColumns, queryDatabase, tableDDL } from "../../api/database";
+import { MI } from "../../components/ui/menuIcons";
 import type { ConnConfig } from "../../types";
 
 interface Options {
@@ -312,7 +313,7 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
       menu={{
         items: [
           { key: "open", label: "浏览数据", icon: <Play className="h-3.5 w-3.5" /> },
-          { key: "design", label: "设计表", icon: <Pencil className="h-3.5 w-3.5" /> },
+          { key: "design", label: "设计表", icon: MI.design },
           { key: "ddl", label: "查看建表语句", icon: <FileCode className="h-3.5 w-3.5" /> },
           { type: "divider" as const },
           { key: "copyName", label: "复制表名", icon: <Copy className="h-3.5 w-3.5" /> },

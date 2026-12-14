@@ -1,4 +1,5 @@
 import { toastError } from "../../lib/toast";
+import { MI } from "../../components/ui/menuIcons";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Copy,
@@ -9,7 +10,6 @@ import {
   RefreshCw,
   KeyRound,
   Play,
-  FileCode,
   MoreHorizontal,
   Columns3,
 } from "lucide-react";
@@ -368,7 +368,7 @@ export default function TableDataGrid({ connId, connType, schema, table }: Props
             placement="bottomRight"
             menu={{
               items: [
-                { key: "ddl", label: "导出为 DDL", icon: <FileCode className="h-3.5 w-3.5" /> },
+                { key: "ddl", label: "导出为 DDL", icon: MI.ddl },
               ],
               onClick: ({ key }) => {
                 if (key === "ddl") showDDL();
@@ -450,11 +450,12 @@ export default function TableDataGrid({ connId, connType, schema, table }: Props
         trigger={["contextMenu"]}
         menu={{
           items: [
-            { key: "ddl", label: "导出为 DDL", icon: <FileCode className="h-3.5 w-3.5" /> },
+            { key: "ddl", label: "导出为 DDL", icon: MI.ddl },
             { type: "divider" as const },
             {
               key: "copyInsert",
               label: `复制 INSERT${selectedRows.size ? `（${selectedRows.size} 行）` : ""}`,
+              icon: MI.copy,
               disabled: selectedRows.size === 0,
             },
           ],

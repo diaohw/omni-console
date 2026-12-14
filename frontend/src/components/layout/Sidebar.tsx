@@ -12,7 +12,6 @@ import {
   ChevronsRight,
   Database,
   Folder,
-  FolderInput,
   FolderPlus,
   MoreHorizontal,
   Pencil,
@@ -31,8 +30,9 @@ import BrandIcon from "../ui/BrandIcon";
 import { listGroups, createGroup, updateGroup, deleteGroup, reorderGroups } from "../../api/groups";
 import { queryKeys } from "../../api/queryClient";
 import { toastError } from "../../lib/toast";
-import type { ConnConfig, GroupInfo } from "../../types";
 import { cn } from "../../lib/cn";
+import { MI } from "../ui/menuIcons";
+import type { ConnConfig, GroupInfo } from "../../types";
 
 const COLLAPSE_KEY = "omni.sidebarCollapsed";
 /** 上次取到的分组结构：首屏先按它渲染，避免等 /groups 回来时先把连接平铺一遍再跳成树 */
@@ -355,12 +355,12 @@ export default function Sidebar() {
         trigger={["contextMenu"]}
         menu={{
           items: [
-            { key: "open", label: "打开" },
-            { key: "edit", label: "编辑连接" },
+            { key: "open", label: "打开", icon: MI.open },
+            { key: "edit", label: "编辑连接", icon: MI.edit },
             {
               key: "move",
               label: "移动到分组",
-              icon: <FolderInput className="h-3.5 w-3.5" />,
+              icon: MI.move,
               children: moveMenuItems("", c.groupId || DEFAULT_GROUP_ID),
             },
           ],
