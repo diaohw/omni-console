@@ -11,6 +11,8 @@ type DomainLayoutProps = {
   aside: ReactNode;
   asideKey: string;
   asideWidth?: number;
+  /** 暂时收起左栏（例如 ES 首页展示集群概览时，把整幅宽度让给概览与索引目录） */
+  hideAside?: boolean;
   children: ReactNode;
 };
 
@@ -24,15 +26,18 @@ export default function DomainLayout({
   aside,
   asideKey,
   asideWidth = 256,
+  hideAside = false,
   children,
 }: DomainLayoutProps) {
   return (
     <div className="flex h-full flex-col">
       <ConnBar conn={conn} extra={extra} />
       <div className="flex min-h-0 flex-1">
-        <ResizableAside defaultWidth={asideWidth} persistKey={asideKey}>
-          {aside}
-        </ResizableAside>
+        {!hideAside && (
+          <ResizableAside defaultWidth={asideWidth} persistKey={asideKey}>
+            {aside}
+          </ResizableAside>
+        )}
         <div className="flex min-w-0 flex-1 flex-col">{children}</div>
       </div>
     </div>

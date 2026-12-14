@@ -1,5 +1,29 @@
 import { http } from "./client";
 
+export type EsIndexStat = {
+  name: string;
+  health?: string;
+  status?: string;
+  pri: number;
+  rep: number;
+  docsCount: number;
+  storeSize: number;
+};
+
+export type EsClusterSummary = {
+  clusterName: string;
+  version: string;
+  nodeName: string;
+  status: string;
+  nodes: number;
+  dataNodes: number;
+  activeShards: number;
+  unassigned: number;
+  indexCount: number;
+  docsCount: number;
+  storeSize: number;
+};
+
 export async function esHealth(id: string): Promise<Record<string, unknown>> {
   const { data } = await http.get<Record<string, unknown>>(`/es/${id}/health`);
   return data;
@@ -7,6 +31,16 @@ export async function esHealth(id: string): Promise<Record<string, unknown>> {
 
 export async function esIndices(id: string): Promise<string[]> {
   const { data } = await http.get<string[]>(`/es/${id}/indices`);
+  return data;
+}
+
+export async function esIndexStats(id: string): Promise<EsIndexStat[]> {
+  const { data } = await http.get<EsIndexStat[]>(`/es/${id}/index-stats`);
+  return data;
+}
+
+export async function esOverview(id: string): Promise<EsClusterSummary> {
+  const { data } = await http.get<EsClusterSummary>(`/es/${id}/overview`);
   return data;
 }
 

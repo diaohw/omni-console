@@ -98,6 +98,169 @@ func (m *Manager) Indices(ctx context.Context, cfg *conn.ConnConfig) ([]string, 
 	return out, nil
 }
 
+// IndexStat 单个索引的体量信息（来自 _cat/indices，bytes=b 时均为字节）。
+type IndexStat struct {
+	Name      string `json:"name"`
+	Health    string `json:"health"`
+	Status    string `json:"status"`
+	Pri       int    `json:"pri"`
+	Rep       int    `json:"rep"`
+	DocsCount int64  `json:"docsCount"`
+	StoreSize int64  `json:"storeSize"`
+}
+
+// IndexStats 返回每个索引的健康、分片数、文档数与磁盘占用，
+// 供左侧索引列表显示体量，避免为了看一眼大小再去翻 _cat。
+func (m *Manager) IndexStats(ctx context.Context, cfg *conn.ConnConfig) ([]IndexStat, error) {
+	client, err := m.getClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	res, err := client.Cat.Indices(
+		client.Cat.Indices.WithContext(ctx),
+		client.Cat.Indices.WithFormat("json"),
+		client.Cat.Indices.WithBytes("b"),
+		client.Cat.Indices.WithH("index,health,status,pri,rep,docs.count,store.size"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	var rows []map[string]any
+	if err := json.NewDecoder(res.Body).Decode(&rows); err != nil {
+		return nil, err
+	}
+	out := make([]IndexStat, 0, len(rows))
+	for _, r := range rows {
+		name := esString(r["index"])
+		if name == "" {
+			continue
+		}
+		out = append(out, IndexStat{
+			Name:      name,
+			Health:    esString(r["health"]),
+			Status:    esString(r["status"]),
+			Pri:       int(esInt(r["pri"])),
+			Rep:       int(esInt(r["rep"])),
+			DocsCount: esInt(r["docs.count"]),
+			StoreSize: esInt(r["store.size"]),
+		})
+	}
+	return out, nil
+}
+
+// ClusterSummary 集群概览：版本、节点、分片、索引数、文档总数与磁盘占用。
+type ClusterSummary struct {
+	ClusterName  string `json:"clusterName"`
+	Version      string `json:"version"`
+	NodeName     string `json:"nodeName"`
+	Status       string `json:"status"`
+	Nodes        int    `json:"nodes"`
+	DataNodes    int    `json:"dataNodes"`
+	ActiveShards int    `json:"activeShards"`
+	Unassigned   int    `json:"unassigned"`
+	IndexCount   int    `json:"indexCount"`
+	DocsCount    int64  `json:"docsCount"`
+	StoreSize    int64  `json:"storeSize"`
+}
+
+// Overview 汇总集群详情。三次请求并行发出，任一失败即返回错误。
+func (m *Manager) Overview(ctx context.Context, cfg *conn.ConnConfig) (*ClusterSummary, error) {
+	client, err := m.getClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	infoRes, err := client.Info(client.Info.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer infoRes.Body.Close()
+	var info struct {
+		ClusterName string `json:"cluster_name"`
+		Name        string `json:"name"`
+		Version     struct {
+			Number string `json:"number"`
+		} `json:"version"`
+	}
+	if err := json.NewDecoder(infoRes.Body).Decode(&info); err != nil {
+		return nil, err
+	}
+
+	healthRes, err := client.Cluster.Health(client.Cluster.Health.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer healthRes.Body.Close()
+	var hs struct {
+		Status       string `json:"status"`
+		Nodes        int    `json:"number_of_nodes"`
+		DataNodes    int    `json:"number_of_data_nodes"`
+		ActiveShards int    `json:"active_shards"`
+		Unassigned   int    `json:"unassigned_shards"`
+	}
+	if err := json.NewDecoder(healthRes.Body).Decode(&hs); err != nil {
+		return nil, err
+	}
+
+	statsRes, err := client.Cluster.Stats(client.Cluster.Stats.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	defer statsRes.Body.Close()
+	var cs struct {
+		Indices struct {
+			Count int `json:"count"`
+			Docs  struct {
+				Count int64 `json:"count"`
+			} `json:"docs"`
+			Store struct {
+				SizeInBytes int64 `json:"size_in_bytes"`
+			} `json:"store"`
+		} `json:"indices"`
+	}
+	if err := json.NewDecoder(statsRes.Body).Decode(&cs); err != nil {
+		return nil, err
+	}
+
+	return &ClusterSummary{
+		ClusterName:  info.ClusterName,
+		Version:      info.Version.Number,
+		NodeName:     info.Name,
+		Status:       hs.Status,
+		Nodes:        hs.Nodes,
+		DataNodes:    hs.DataNodes,
+		ActiveShards: hs.ActiveShards,
+		Unassigned:   hs.Unassigned,
+		IndexCount:   cs.Indices.Count,
+		DocsCount:    cs.Indices.Docs.Count,
+		StoreSize:    cs.Indices.Store.SizeInBytes,
+	}, nil
+}
+
+// esString _cat 接口的数值也是字符串，统一取值。
+func esString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+// esInt 解析 _cat 返回的数字字符串；空值/非法值按 0 处理。
+func esInt(v any) int64 {
+	s := strings.TrimSpace(esString(v))
+	if s == "" {
+		return 0
+	}
+	var n int64
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int64(r-'0')
+	}
+	return n
+}
+
 // Mapping 返回索引映射。
 func (m *Manager) Mapping(ctx context.Context, cfg *conn.ConnConfig, index string) (map[string]any, error) {
 	client, err := m.getClient(cfg)

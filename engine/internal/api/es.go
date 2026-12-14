@@ -22,7 +22,9 @@ func NewESHandler(mgr *esx.Manager, conns *conn.Service) *ESHandler {
 // Register 注册 ES 路由。
 func (h *ESHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/es/{id}/health", h.health)
+	mux.HandleFunc("GET /api/es/{id}/overview", h.overview)
 	mux.HandleFunc("GET /api/es/{id}/indices", h.indices)
+	mux.HandleFunc("GET /api/es/{id}/index-stats", h.indexStats)
 	mux.HandleFunc("GET /api/es/{id}/mapping", h.mapping)
 	mux.HandleFunc("POST /api/es/{id}/search", h.search)
 	mux.HandleFunc("POST /api/es/{id}/index", h.indexDoc)
@@ -50,6 +52,34 @@ func (h *ESHandler) indices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	list, err := h.mgr.Indices(r.Context(), cfg)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *ESHandler) overview(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	result, err := h.mgr.Overview(r.Context(), cfg)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (h *ESHandler) indexStats(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	list, err := h.mgr.IndexStats(r.Context(), cfg)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

@@ -1168,6 +1168,52 @@ paths:
       summary: 索引列表
       responses:
         '200': { description: 索引名与文档数 }
+  /api/es/{id}/overview:
+    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    get:
+      tags: [Elasticsearch]
+      summary: 集群概览（版本、节点、分片、索引数、文档总数、磁盘占用）
+      responses:
+        '200':
+          description: 集群概览
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  clusterName: { type: string }
+                  version: { type: string }
+                  nodeName: { type: string }
+                  status: { type: string }
+                  nodes: { type: integer }
+                  dataNodes: { type: integer }
+                  activeShards: { type: integer }
+                  unassigned: { type: integer }
+                  indexCount: { type: integer }
+                  docsCount: { type: integer, format: int64 }
+                  storeSize: { type: integer, format: int64, description: 字节 }
+  /api/es/{id}/index-stats:
+    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    get:
+      tags: [Elasticsearch]
+      summary: 索引体量列表（每个索引的文档数与磁盘占用）
+      responses:
+        '200':
+          description: 每个索引的健康、分片数、文档数与字节占用
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    health: { type: string }
+                    status: { type: string }
+                    pri: { type: integer }
+                    rep: { type: integer }
+                    docsCount: { type: integer, format: int64 }
+                    storeSize: { type: integer, format: int64, description: 字节 }
   /api/es/{id}/mapping:
     parameters: [{ $ref: '#/components/parameters/ConnId' }]
     get:
