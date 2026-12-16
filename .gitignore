@@ -1,5 +1,7 @@
 # 依赖与构建产物
 node_modules/
+# 任何位置的 dist 都是编译产物（前端产物、拷贝进引擎做 embed 的那份），一律不入库
+dist/
 frontend/dist/
 # 前端构建产物拷贝到引擎做 embed，属于编译中间物，不入库
 engine/internal/web/dist/
