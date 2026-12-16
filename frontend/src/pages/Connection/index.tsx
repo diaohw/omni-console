@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Plus,
@@ -25,6 +25,7 @@ import { typeMeta, connIconType } from "../../components/ui/typeMeta";
 import BrandIcon from "../../components/ui/BrandIcon";
 import { cn } from "../../lib/cn";
 import { connAddr } from "../../lib/connAddr";
+import { onPrefChange, prefGet, PREF_KEYS, setPref } from "../../stores/prefsStore";
 
 
 
@@ -39,7 +40,7 @@ const GROUP_ORDER: { key: string; label: string; match: string[] }[] = [
   { key: "remote", label: "远程", match: ["ssh"] },
 ];
 
-const VIEW_KEY = "omni.connView";
+const VIEW_KEY = PREF_KEYS.connectionsView;
 
 export default function ConnectionPage() {
   const { message } = App.useApp();
@@ -50,8 +51,10 @@ export default function ConnectionPage() {
   const [testing, setTesting] = useState<string | null>(null);
   // 磁贴（默认）：所有连接等权重的图标格子；卡片：带操作区的详情卡
   const [view, setView] = useState<"tile" | "card">(() =>
-    localStorage.getItem(VIEW_KEY) === "card" ? "card" : "tile"
+    prefGet(VIEW_KEY) === "card" ? "card" : "tile"
   );
+  // 服务端偏好到达 / 换账号后同步视图
+  useEffect(() => onPrefChange(VIEW_KEY, (v) => setView(v === "card" ? "card" : "tile")), []);
 
   // 列表由 AppLayout 的 useConnectionsQuery 统一拉取并镜像进 store，这里不再单独取数
 
@@ -90,7 +93,7 @@ export default function ConnectionPage() {
   const changeView = (v: string | number) => {
     const next = v === "card" ? "card" : "tile";
     setView(next);
-    localStorage.setItem(VIEW_KEY, next);
+    setPref(VIEW_KEY, next);
   };
 
   // 新建：先弹窗选择类型，再跳转独立页面

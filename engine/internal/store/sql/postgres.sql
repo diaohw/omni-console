@@ -87,3 +87,31 @@ CREATE TABLE IF NOT EXISTS connection_group (
     updated_at TEXT NOT NULL,
     UNIQUE(parent_id, name)
 );
+
+-- ---------- ER 图布局（一张图 = 连接 + 模式）----------
+CREATE TABLE IF NOT EXISTS er_layout (
+    conn_id     TEXT NOT NULL,
+    schema_name TEXT NOT NULL DEFAULT '',
+    layout_json TEXT NOT NULL DEFAULT '{}',
+    updated_at  TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (conn_id, schema_name)
+);
+COMMENT ON TABLE  er_layout             IS 'ER 图布局：节点坐标 / 缩放 / 平移，按连接 + 模式保存';
+COMMENT ON COLUMN er_layout.conn_id     IS '连接 ID（不含库名）';
+COMMENT ON COLUMN er_layout.schema_name IS '模式名；MySQL 为空串';
+COMMENT ON COLUMN er_layout.layout_json IS '布局 JSON：{pos:{表名:{x,y}}, scale, offset, savedAt}';
+COMMENT ON COLUMN er_layout.updated_at  IS '最后保存时间';
+
+-- ---------- 用户偏好（按用户保存的界面/行为偏好）----------
+CREATE TABLE IF NOT EXISTS user_pref (
+    user_id    TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL DEFAULT '',
+    updated_at BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, key)
+);
+COMMENT ON TABLE  user_pref            IS '用户偏好：主题、每页行数、NULL 显示等界面设置，按账号隔离';
+COMMENT ON COLUMN user_pref.user_id    IS '账号名；单机/桌面模式固定为 local';
+COMMENT ON COLUMN user_pref.key        IS '偏好键，如 theme.mode / grid.pageSize';
+COMMENT ON COLUMN user_pref.value      IS '偏好值（JSON 编码后的文本）';
+COMMENT ON COLUMN user_pref.updated_at IS '最后写入时间（unix 秒）';

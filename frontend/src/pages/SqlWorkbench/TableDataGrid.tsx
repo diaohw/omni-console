@@ -1,6 +1,6 @@
 import { toastError } from "../../lib/toast";
 import { MI } from "../../components/ui/menuIcons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Copy,
   Plus,
@@ -54,9 +54,17 @@ interface Props {
   connType?: string;
   schema: string;
   table: string;
+  /** 表级操作（改结构 / 删表）：挂在工具行最右侧，页面不再单独占一行 */
+  actions?: ReactNode;
 }
 
-export default function TableDataGrid({ connId, connType, schema, table }: Props) {
+export default function TableDataGrid({
+  connId,
+  connType,
+  schema,
+  table,
+  actions,
+}: Props) {
   const pageSize = useSettingsStore((s) => s.pageSize);
   const nullDisplay = useSettingsStore((s) => s.nullDisplay);
   const [data, setData] = useState<TableData | null>(null);
@@ -442,6 +450,12 @@ export default function TableDataGrid({ connId, connType, schema, table }: Props
             自动提交
             <Switch size="small" checked={autoCommit} onChange={(v) => setAutoCommit(v)} />
           </span>
+
+          {actions && (
+            <span className="ml-1.5 flex items-center gap-0.5 border-l border-line pl-2">
+              {actions}
+            </span>
+          )}
         </div>
       </div>
 

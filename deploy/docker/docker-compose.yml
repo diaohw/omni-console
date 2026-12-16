@@ -1,0 +1,55 @@
+# Omni Console 镜像部署
+#
+# 用法（在本目录）：
+#   export OMNI_MASTER_KEY="$(openssl rand -hex 32)"        # 连接密码主密钥，定好别改
+#   export OMNI_ADMIN_PASSWORD='首次初始化用的管理员密码'
+#   docker compose up -d --build
+#   open http://127.0.0.1:18000/                            # 先登录，再进控制台
+#
+# 说明：
+#   - 默认 cluster：服务器部署必须登录。账号在「设置 → 账号与安全」里维护；
+#   - OMNI_ADMIN_USER / OMNI_ADMIN_PASSWORD 只在「用户表为空」的首次启动时生效，
+#     之后改密码请走界面，改环境变量不会重置已存在的账号；
+#   - omni-data 卷装的是 SQLite 元数据库 + config.ini，删卷等于清空所有连接配置和账号。
+
+services:
+  omni-console:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        # 网络受限时换成镜像站：https://registry.npmmirror.com / https://goproxy.cn,direct
+        NPM_REGISTRY: https://registry.npmjs.org
+        GOPROXY: https://proxy.golang.org,direct
+        # 内置管理员的编译期默认值（可被下面 environment 覆盖）
+        ADMIN_USER: ${OMNI_ADMIN_USER:-admin}
+        ADMIN_PASSWORD: ${OMNI_ADMIN_PASSWORD:-admin123}
+    image: omni-console:0.7.0
+    container_name: omni-console
+    restart: unless-stopped
+    ports:
+      - "18000:18000"
+    environment:
+      # 加密连接密码的主密钥：必须显式提供，且长期不变
+      OMNI_MASTER_KEY: ${OMNI_MASTER_KEY:?请先设置 OMNI_MASTER_KEY（例如 openssl rand -hex 32）}
+      # 首次初始化管理员：只在用户表为空时读取
+      OMNI_ADMIN_USER: ${OMNI_ADMIN_USER:-admin}
+      OMNI_ADMIN_PASSWORD: ${OMNI_ADMIN_PASSWORD:?请设置 OMNI_ADMIN_PASSWORD（首次初始化管理员密码）}
+      TZ: Asia/Shanghai
+    command: ["-mode", "cluster", "-addr", ":18000"]
+    volumes:
+      - omni-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:18000/healthz"]
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  omni-data:

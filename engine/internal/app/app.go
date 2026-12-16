@@ -102,7 +102,7 @@ func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
 	// 改了地址/账号/证书还复用旧客户端，表现就是配置已经正确却一直连不上。
 	for _, invalidate := range []func(string){
 		redisMgr.Invalidate, mongoMgr.Invalidate, esMgr.Invalidate,
-		kafkaMgr.Invalidate, zkMgr.Invalidate,
+		kafkaMgr.Invalidate, zkMgr.Invalidate, sshMgr.Invalidate,
 	} {
 		connSvc.OnChange(invalidate)
 	}
@@ -111,8 +111,11 @@ func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
 
 	mux := http.NewServeMux()
 	api.NewHandler(connSvc).Register(mux)
-	api.NewAuthHandler(authSvc).Register(mux)
+	// 仅 cluster 模式启用登录鉴权；用户管理接口的权限校验跟着这个开关走
+	api.NewAuthHandler(authSvc, mode == "cluster").Register(mux)
 	api.NewSettingsHandler(config.DefaultPath(), storeDriver, storeDSN, st).Register(mux)
+	// 用户偏好：cluster 按账号落库，单机 / 桌面落到固定主体 local
+	api.NewPreferencesHandler(st, authSvc, mode == "cluster").Register(mux)
 	api.NewDatabaseHandler(exec, connSvc, st).Register(mux)
 	api.NewRedisHandler(redisMgr, connSvc).Register(mux)
 	api.NewMongoHandler(mongoMgr, connSvc).Register(mux)
@@ -205,7 +208,7 @@ func writeRuntime(addr string) {
 // withAuth 校验 Authorization: Bearer <token>；登录接口与健康检查放行。
 func withAuth(a *auth.Service, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" || r.URL.Path == "/api/auth/login" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/api/auth/login" || r.URL.Path == "/api/auth/mode" {
 			next.ServeHTTP(w, r)
 			return
 		}

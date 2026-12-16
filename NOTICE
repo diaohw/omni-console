@@ -1,0 +1,25 @@
+Omni Console
+Copyright 2026 D-Hw
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes third-party software. Each component remains under its
+own license; the authoritative terms are the LICENSE files shipped in the
+respective module directories (Go modules under engine/go.mod, frontend
+packages under frontend/package.json, desktop shell under desktop/package.json).
+
+Go engine dependencies:
+
+- github.com/elastic/go-elasticsearch/v8
+- github.com/go-sql-driver/mysql
+- github.com/jackc/pgx/v5
+- github.com/redis/go-redis/v9
+- go.mongodb.org/mongo-driver
+- github.com/twmb/franz-go
+- github.com/go-zookeeper/zk
+- github.com/pkg/sftp
+- golang.org/x/crypto, golang.org/x/net
+- gitee.com/chunanyong/dm
+
+Brand icons under frontend/src/assets/brands are the trademarks of their
+respective owners and are used only to identify the corresponding products.

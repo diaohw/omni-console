@@ -1,0 +1,45 @@
+# Docker 构建上下文修剪：只放「构建镜像真正需要的东西」进去。
+# 目的是把上下文从 ~500MB 压到 ~10MB，避免每次 build 都在 /mnt/e 上扫 node_modules。
+
+# 版本库与 IDE
+.git
+.github
+.idea
+.codebuddy
+.vscode
+
+# 依赖与构建产物（镜像内会重新装/重新编）
+**/node_modules
+frontend/dist
+engine/internal/web/dist
+engine/bin
+bin
+desktop/src-tauri/target
+
+# 运行时数据与日志：连接配置是加密后的敏感数据，绝不能进镜像层
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+logs
+*.log
+vite.out
+vite.err
+engine/engine-run.out
+engine/engine-run.err
+build-*.log
+tsc3.log
+
+# 与本镜像无关的桌面端 / 文档 / 素材 / 备份
+desktop
+docs
+assets
+backup
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+
+# 本地开发依赖服务（compose 文件本身要保留在仓库，但不进镜像）
+deploy/dev-services

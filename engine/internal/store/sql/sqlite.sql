@@ -87,3 +87,21 @@ CREATE TABLE IF NOT EXISTS connection_group (
     updated_at TEXT NOT NULL,
     UNIQUE(parent_id, name)
 );
+
+-- ---------- ER 图布局（一张图 = 连接 + 模式）----------
+CREATE TABLE IF NOT EXISTS er_layout (
+    conn_id     TEXT NOT NULL,
+    schema_name TEXT NOT NULL DEFAULT '',
+    layout_json TEXT NOT NULL DEFAULT '{}',
+    updated_at  TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (conn_id, schema_name)
+);
+
+-- ---------- 用户偏好（按用户保存的界面/行为偏好）----------
+CREATE TABLE IF NOT EXISTS user_pref (
+    user_id    TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL DEFAULT '',
+    updated_at BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, key)
+);

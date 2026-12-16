@@ -4,11 +4,13 @@ import { useNavigate } from "react-router-dom";
 import { Boxes } from "lucide-react";
 import { App, Button, Input } from "antd";
 import { login } from "../../api/auth";
+import { useAuthStore } from "../../stores/authStore";
 
 export default function LoginPage() {
   const { message } = App.useApp();
   const navigate = useNavigate();
-  const [username, setUsername] = useState("admin");
+  const setUser = useAuthStore((s) => s.setUser);
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
 
   const doLogin = () => {
@@ -17,8 +19,14 @@ export default function LoginPage() {
       return;
     }
     login(username.trim(), password)
-      .then((token) => {
-        localStorage.setItem("omni.auth.token", token);
+      .then((r) => {
+        localStorage.setItem("omni.auth.token", r.token);
+        setUser({
+          id: "",
+          username: r.username,
+          role: r.role,
+          createdAt: 0,
+        });
         navigate("/connections");
       })
       .catch((e) => {
@@ -54,7 +62,9 @@ export default function LoginPage() {
           </Button>
         </div>
 
-        <p className="mt-5 text-center text-xs text-content-faint">默认账号 admin / admin123</p>
+        <p className="mt-5 text-center text-xs text-content-faint">
+          账号密码由部署方初始化，忘记可让管理员重置
+        </p>
       </div>
     </div>
   );

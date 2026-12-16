@@ -26,6 +26,7 @@ type FileInfo struct {
 	Name    string `json:"name"`
 	IsDir   bool   `json:"isDir"`
 	Size    int64  `json:"size"`
+	Mode    uint32 `json:"mode"`
 	ModTime int64  `json:"modTime"`
 }
 
@@ -146,6 +147,7 @@ func (m *Manager) ListFiles(cfg *conn.ConnConfig, path string) ([]FileInfo, erro
 			Name:    e.Name(),
 			IsDir:   e.IsDir(),
 			Size:    e.Size(),
+			Mode:    uint32(e.Mode().Perm()),
 			ModTime: e.ModTime().UnixMilli(),
 		})
 	}
@@ -272,7 +274,9 @@ func (m *Manager) Chmod(cfg *conn.ConnConfig, path string, mode uint32) error {
 		return err
 	}
 	defer sc.Close()
-	return sc.Chmod(path, os.FileMode(mode))
+	// mode 为前端传入的原始权限位掩码（同旧契约 parseInt("755", 8) 的结果），
+	// 只取低 9 位读写执行位，剔除文件类型等高位。
+	return sc.Chmod(path, os.FileMode(mode&0o777))
 }
 
 // Upload 上传文件（content 为 base64 编码的二进制内容）。
@@ -593,6 +597,23 @@ func (m *Manager) Tunnel(sshCfg *conn.ConnConfig, targetAddr string) (string, er
 		}
 	}()
 	return listener.Addr().String(), nil
+}
+
+// Invalidate 丢弃指定连接的缓存客户端：地址/账号/密码被修改后，
+// 不能继续复用旧连接，否则配置已改正却一直连不上。
+func (m *Manager) Invalidate(id string) {
+	if id == "" {
+		return
+	}
+	m.mu.Lock()
+	client, ok := m.clients[id]
+	if ok {
+		delete(m.clients, id)
+	}
+	m.mu.Unlock()
+	if client != nil {
+		_ = client.Close()
+	}
 }
 
 // Close 关闭所有连接。

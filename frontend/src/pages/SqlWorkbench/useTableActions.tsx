@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { App, Dropdown, Input, Modal } from "antd";
+import { App, Dropdown, Input, Modal, Spin } from "antd";
 import { useSettingsStore } from "../../stores/settingsStore";
 import {
+  ArrowLeftRight,
   ClipboardPaste,
   Copy,
   CopyPlus,
@@ -13,11 +14,23 @@ import {
   Play,
   Trash,
   Trash2,
+  Wrench,
   Zap,
 } from "lucide-react";
-import { execDatabase, listColumns, queryDatabase, tableDDL } from "../../api/database";
+import {
+  execDatabase,
+  listColumns,
+  listMaintenanceOps,
+  maintainTable,
+  queryDatabase,
+  tableDDL,
+  type MaintenanceOp,
+} from "../../api/database";
 import { MI } from "../../components/ui/menuIcons";
 import type { ConnConfig } from "../../types";
+
+/** 维护操作按连接缓存：右键菜单每次渲染都要用，避免重复请求。 */
+const opsCache = new Map<string, MaintenanceOp[]>();
 
 interface Options {
   connId: string;
@@ -28,6 +41,8 @@ interface Options {
   onDesign?: (schema: string, table: string) => void;
   /** 表结构/数据变更后回调（用于刷新列表） */
   onChanged?: (schema: string) => void;
+  /** 打开「同步」面板（结构同步 / 数据同步） */
+  onSync?: (schema: string, table: string) => void;
 }
 
 const emptyDlg = { open: false, schema: "", table: "", name: "" };
@@ -36,7 +51,7 @@ const emptyDlg = { open: false, schema: "", table: "", name: "" };
  * 表右键操作（打开数据 / 设计表 / DDL / 复制 / 重命名 / 复制表 / 截断 / 删除）。
  * 返回 withMenu（包裹节点）与 modals（需挂载到组件树）。
  */
-export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: Options) {
+export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onSync }: Options) {
   const { message, modal } = App.useApp();
   const limit = useSettingsStore((s) => s.copyInsertLimit);
 
@@ -51,6 +66,38 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
     cols: [] as string[],
     rows: [] as string[][],
   });
+  const [ops, setOps] = useState<MaintenanceOp[]>(() => opsCache.get(connId) ?? []);
+  const [maint, setMaint] = useState({
+    open: false,
+    title: "",
+    loading: false,
+    elapsedMs: 0,
+    statements: [] as {
+      sql: string;
+      columns: string[];
+      rows: unknown[][];
+      affected: number;
+      elapsedMs: number;
+      error?: string;
+    }[],
+  });
+
+  // 维护操作列表按方言由后端给出（Redis 等不支持的类型返回空）
+  useEffect(() => {
+    if (opsCache.has(connId)) return;
+    let alive = true;
+    listMaintenanceOps(connId)
+      .then((list) => {
+        opsCache.set(connId, list);
+        if (alive) setOps(list);
+      })
+      .catch(() => {
+        /* 取不到就不显示维护菜单，不打扰用户 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [connId]);
 
   const isMySQL = conn?.type === "mysql";
   const isPg = conn?.type === "postgresql";
@@ -203,6 +250,45 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
     }
   };
 
+  /** 执行表维护（优化/分析/检查/修复），结果以表格弹窗展示 */
+  const runMaintain = async (schema: string, table: string, op: MaintenanceOp) => {
+    const exec = async () => {
+      setMaint({
+        open: true,
+        title: `${op.label} · ${schema ? schema + "." : ""}${table}`,
+        loading: true,
+        elapsedMs: 0,
+        statements: [],
+      });
+      try {
+        const res = await maintainTable(connId, schema, table, op.key);
+        setMaint((s) => ({
+          ...s,
+          loading: false,
+          elapsedMs: res.elapsedMs,
+          statements: res.statements,
+        }));
+        const failed = res.statements.filter((st) => st.error).length;
+        if (failed) message.warning(`${op.label}完成，但有 ${failed} 条语句失败`);
+      } catch {
+        setMaint((s) => ({ ...s, loading: false }));
+        message.error(`${op.label}失败`);
+      }
+    };
+
+    // 锁表类操作先确认
+    if (op.hint && op.hint.includes("锁表")) {
+      modal.confirm({
+        title: `${op.label}「${table}」`,
+        content: `${op.hint}。执行期间该表会被锁定，读写会阻塞，确认继续？`,
+        okText: "执行",
+        onOk: exec,
+      });
+      return;
+    }
+    void exec();
+  };
+
   const confirmClear = (schema: string, table: string) => {
     modal.confirm({
       title: `清空表「${table}」`,
@@ -326,11 +412,33 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
           { type: "divider" as const },
           { key: "rename", label: "重命名表", icon: <Pencil className="h-3.5 w-3.5" /> },
           { key: "duplicate", label: "复制表", icon: <CopyPlus className="h-3.5 w-3.5" /> },
+          ...(onSync
+            ? [
+                {
+                  key: "sync",
+                  label: "同步到其他表…",
+                  icon: <ArrowLeftRight className="h-3.5 w-3.5" />,
+                },
+              ]
+            : []),
           { type: "divider" as const },
           { key: "exportCsv", label: "导出为 CSV", icon: <Download className="h-3.5 w-3.5" /> },
           { key: "updateTpl", label: "生成 UPDATE 模板", icon: <FileCode className="h-3.5 w-3.5" /> },
           ...(isPg
             ? [{ key: "indexUsage", label: "索引使用情况", icon: <Zap className="h-3.5 w-3.5" /> }]
+            : []),
+          ...(ops.length
+            ? [
+                {
+                  key: "maintain",
+                  label: "表维护",
+                  icon: <Wrench className="h-3.5 w-3.5" />,
+                  children: ops.map((op) => ({
+                    key: `maintain:${op.key}`,
+                    label: op.label,
+                  })),
+                },
+              ]
             : []),
           { type: "divider" as const },
           {
@@ -360,9 +468,15 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
             setRenameDlg({ open: true, schema, table, name: table });
           else if (key === "duplicate")
             setCopyDlg({ open: true, schema, table, name: `${table}_copy` });
+          else if (key === "sync") onSync?.(schema, table);
           else if (key === "exportCsv") void exportCsv(schema, table);
           else if (key === "updateTpl") void copyUpdateTemplate(schema, table);
           else if (key === "indexUsage") void showIndexUsage(schema, table);
+          else if (key.startsWith("maintain:")) {
+            const opKey = key.slice("maintain:".length);
+            const op = ops.find((o) => o.key === opKey);
+            if (op) void runMaintain(schema, table, op);
+          }
           else if (key === "clear") confirmClear(schema, table);
           else if (key === "truncate") confirmTruncate(schema, table);
           else if (key === "drop") confirmDrop(schema, table);
@@ -466,6 +580,71 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged }: O
             <p className="pt-2 text-xs text-content-faint">
               扫描次数为 0 的索引通常是冗余索引，可按需清理。
             </p>
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={maint.open}
+        title={`表维护 · ${maint.title}`}
+        onCancel={() =>
+          setMaint({ open: false, title: "", loading: false, elapsedMs: 0, statements: [] })
+        }
+        footer={null}
+        width={720}
+        destroyOnHidden
+      >
+        {maint.loading ? (
+          <div className="flex items-center gap-3 py-8 text-sm text-content-secondary">
+            <Spin size="small" />
+            正在执行，请稍候（大表可能较久）…
+          </div>
+        ) : (
+          <div className="space-y-4 pt-2">
+            {maint.statements.map((st, i) => (
+              <div key={i} className="rounded-lg border border-line">
+                <div className="flex items-center justify-between gap-3 border-b border-line bg-surface px-3 py-2">
+                  <code className="truncate font-mono text-xs text-content">{st.sql}</code>
+                  <span className="shrink-0 text-xs text-content-faint">{st.elapsedMs} ms</span>
+                </div>
+                {st.error ? (
+                  <p className="px-3 py-2 text-xs text-danger">{st.error}</p>
+                ) : st.columns.length ? (
+                  <div className="max-h-60 overflow-auto">
+                    <table className="w-full border-collapse text-xs">
+                      <thead>
+                        <tr className="text-left text-content-faint">
+                          {st.columns.map((c) => (
+                            <th key={c} className="border-b border-line py-1.5 pr-3 font-medium">
+                              {c}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {st.rows.map((row, ri) => (
+                          <tr key={ri} className="text-content">
+                            {row.map((v, ci) => (
+                              <td
+                                key={ci}
+                                className="border-b border-line-subtle py-1.5 pr-3 font-mono"
+                              >
+                                {v === null || v === undefined ? "—" : String(v)}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="px-3 py-2 text-xs text-content-secondary">
+                    执行成功{st.affected ? `，影响 ${st.affected} 行` : ""}
+                  </p>
+                )}
+              </div>
+            ))}
+            <p className="text-xs text-content-faint">总耗时 {maint.elapsedMs} ms</p>
           </div>
         )}
       </Modal>

@@ -4,6 +4,7 @@ export interface FileInfo {
   name: string;
   isDir: boolean;
   size: number;
+  mode: number;
   modTime: number;
 }
 

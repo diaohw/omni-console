@@ -133,3 +133,25 @@ func (s *Swappable) Close() error {
 	}
 	return s.cur.Close()
 }
+
+func (s *Swappable) GetERLayout(connID, schema string) (*ERLayoutRecord, error) {
+	return s.Current().GetERLayout(connID, schema)
+}
+
+func (s *Swappable) SaveERLayout(r *ERLayoutRecord) error { return s.Current().SaveERLayout(r) }
+
+func (s *Swappable) DeleteERLayout(connID, schema string) error {
+	return s.Current().DeleteERLayout(connID, schema)
+}
+
+func (s *Swappable) ListPrefs(userID string) (map[string]string, error) {
+	return s.Current().ListPrefs(userID)
+}
+
+func (s *Swappable) SavePrefs(userID string, kv map[string]string) error {
+	return s.Current().SavePrefs(userID, kv)
+}
+
+func (s *Swappable) DeletePrefs(userID string) error {
+	return s.Current().DeletePrefs(userID)
+}

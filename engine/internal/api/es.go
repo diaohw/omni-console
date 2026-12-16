@@ -27,6 +27,9 @@ func (h *ESHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/es/{id}/index-stats", h.indexStats)
 	mux.HandleFunc("GET /api/es/{id}/mapping", h.mapping)
 	mux.HandleFunc("POST /api/es/{id}/search", h.search)
+	mux.HandleFunc("POST /api/es/{id}/query", h.query)
+	mux.HandleFunc("POST /api/es/{id}/create-index", h.createIndex)
+	mux.HandleFunc("POST /api/es/{id}/delete-docs", h.deleteDocs)
 	mux.HandleFunc("POST /api/es/{id}/index", h.indexDoc)
 	mux.HandleFunc("POST /api/es/{id}/delete", h.deleteDoc)
 }
@@ -130,6 +133,70 @@ type esDocReq struct {
 	Index string `json:"index"`
 	ID    string `json:"id"`
 	Doc   string `json:"doc"`
+}
+
+// query 结构化条件查询：字段 + 操作 + 值，DSL 由后端拼装。
+func (h *ESHandler) query(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req esx.QueryOptions
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	result, err := h.mgr.SearchStructured(r.Context(), cfg, req)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// createIndex 按表单新建索引。
+func (h *ESHandler) createIndex(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req esx.CreateIndexOptions
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := h.mgr.CreateIndex(r.Context(), cfg, req); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type esDeleteDocsReq struct {
+	Index string   `json:"index"`
+	IDs   []string `json:"ids"`
+}
+
+// deleteDocs 批量删除文档。
+func (h *ESHandler) deleteDocs(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req esDeleteDocsReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	done, err := h.mgr.DeleteDocs(r.Context(), cfg, req.Index, req.IDs)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": done})
 }
 
 func (h *ESHandler) indexDoc(w http.ResponseWriter, r *http.Request) {

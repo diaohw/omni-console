@@ -131,6 +131,15 @@ type DBConnectionRecord struct {
 	UpdatedAt        time.Time
 }
 
+// ERLayoutRecord ER 图的布局（独立表 er_layout）。
+// 一张图 = 一个连接的某个模式，同一 (conn_id, schema) 只有一条记录。
+type ERLayoutRecord struct {
+	ConnID     string    `json:"connId"`
+	Schema     string    `json:"schema"`
+	LayoutJSON string    `json:"layoutJson"` // 前端序列化的节点坐标/缩放/平移
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
 // Store 存储接口：连接配置 + 用户 + 审计日志。
 type Store interface {
 	ListConnections() ([]*ConnRecord, error)
@@ -168,6 +177,19 @@ type Store interface {
 	// ---- DDL 变更历史 ----
 	AppendDDLHistory(r *DDLHistoryRecord) error
 	ListDDLHistory(connID, table string, limit int) ([]*DDLHistoryRecord, error)
+
+	// ---- ER 图布局（独立表 er_layout）----
+	GetERLayout(connID, schema string) (*ERLayoutRecord, error)
+	SaveERLayout(r *ERLayoutRecord) error
+	DeleteERLayout(connID, schema string) error
+
+	// ---- 用户偏好（独立表 user_pref，按账号隔离）----
+	// ListPrefs 读取某用户的全部偏好（key → value）。
+	ListPrefs(userID string) (map[string]string, error)
+	// SavePrefs 批量写入偏好；value 为空串表示删除该键。
+	SavePrefs(userID string, kv map[string]string) error
+	// DeletePrefs 清空某用户的全部偏好。
+	DeletePrefs(userID string) error
 
 	Close() error
 }

@@ -25,7 +25,7 @@ type Hit =
   | { kind: "db"; conn: ConnConfig; db: string };
 
 /** 全局搜索：Ctrl+K 唤起，可搜「连接」与「数据库」。 */
-export default function GlobalSearch() {
+export default function GlobalSearch({ compact = false }: { compact?: boolean }) {
   const connections = useConnectionStore((s) => s.connections);
   const navigate = useNavigate();
 
@@ -131,16 +131,28 @@ export default function GlobalSearch() {
 
   return (
     <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md border border-line bg-surface px-2.5 text-[12px] text-content-faint transition-colors hover:border-primary-light hover:text-content-muted"
-      >
-        <Search className="h-3.5 w-3.5 shrink-0" />
-        {/* 窄窗只留图标和快捷键，把宽度让给面包屑 */}
-        <span className="truncate max-[720px]:hidden">搜索连接、数据库…</span>
-        <kbd className="omni-kbd ml-auto shrink-0 max-[520px]:hidden">Ctrl K</kbd>
-      </button>
+      {compact ? (
+        <button
+          type="button"
+          title="搜索连接、数据库（Ctrl K）"
+          aria-label="搜索连接、数据库"
+          onClick={() => setOpen(true)}
+          className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
+        >
+          <Search className="h-4 w-4" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md border border-line bg-surface px-2.5 text-[12px] text-content-faint transition-colors hover:border-primary-light hover:text-content-muted"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0" />
+          {/* 窄窗只留图标和快捷键，把宽度让给面包屑 */}
+          <span className="truncate max-[720px]:hidden">搜索连接、数据库…</span>
+          <kbd className="omni-kbd ml-auto shrink-0 max-[520px]:hidden">Ctrl K</kbd>
+        </button>
+      )}
 
       <Modal
         open={open}

@@ -25,7 +25,9 @@ http.interceptors.request.use((config) => {
   const url = config.url ?? "";
   const globalScoped =
     url.includes("/databases") || url.includes("/schemas") || url.includes("/stats");
-  if (db && url.startsWith("/database/") && !globalScoped) {
+  // 调用方显式传了 database（例如导出弹窗里选了另一个连接/库）就不要再覆盖
+  const hasDbParam = config.params && Object.prototype.hasOwnProperty.call(config.params, "database");
+  if (db && url.startsWith("/database/") && !globalScoped && !hasDbParam) {
     config.params = { ...(config.params ?? {}), database: db };
   }
   return config;
@@ -40,8 +42,14 @@ http.interceptors.response.use(
   (error) => {
     const status = error.response?.status;
     const isLogin = error.config?.url?.includes("/auth/login");
-    // 没有 response = 连接被拒/超时；5xx = 引擎活着但内部出错（dev 下 vite 代理连不上后端也是 5xx）
-    if (error.response ? status >= 500 : true) {
+    // 业务错误（后端回了 JSON {"error": ...}）是某个连接/操作失败，不代表引擎宕机，
+    // 不能计入全局故障次数，否则 SSH 认证失败会把整页「引擎未响应」遮罩打出来反复闪。
+    const data = error.response?.data;
+    const businessError =
+      !!data && typeof data === "object" && typeof data.error === "string";
+    // 没有 response = 连接被拒/超时；5xx 且无业务错误体 = 代理/后端真的不可用
+    const engineDown = !error.response || (status >= 500 && !businessError);
+    if (engineDown) {
       const reason = error.response
         ? `HTTP ${status}`
         : error.code === "ECONNABORTED"

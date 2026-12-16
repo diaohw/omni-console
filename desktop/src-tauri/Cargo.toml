@@ -2,6 +2,7 @@
 name = "omni-console"
 version = "0.1.0"
 description = "Omni Console 桌面壳（Tauri 2.x）"
+license = "Apache-2.0"
 edition = "2021"
 
 [build-dependencies]

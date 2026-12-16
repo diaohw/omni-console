@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { App, Dropdown, Input, Modal, Tooltip } from "antd";
-import type { MenuProps } from "antd";
+import type { InputRef, MenuProps } from "antd";
 import {
   Boxes,
   Check,
@@ -13,18 +13,24 @@ import {
   Database,
   Folder,
   FolderPlus,
+  LogOut,
   MoreHorizontal,
   Pencil,
   Plug,
   Plus,
+  Search,
   Settings,
   Sun,
   Moon,
   Trash2,
+  UserRound,
 } from "lucide-react";
 import { useConnectionStore } from "../../stores/connectionStore";
+import { useAuthStore, hasToken } from "../../stores/authStore";
+import { logout as apiLogout } from "../../api/auth";
 import { useConnectionsQuery, useUpdateConnection } from "../../hooks/useConnections";
 import { useThemeStore } from "../../stores/themeStore";
+import { onPrefChange, prefGet, PREF_KEYS, setPref } from "../../stores/prefsStore";
 import { typeMeta, connIconType } from "../ui/typeMeta";
 import BrandIcon from "../ui/BrandIcon";
 import { listGroups, createGroup, updateGroup, deleteGroup, reorderGroups } from "../../api/groups";
@@ -34,15 +40,13 @@ import { cn } from "../../lib/cn";
 import { MI } from "../ui/menuIcons";
 import type { ConnConfig, GroupInfo } from "../../types";
 
-const COLLAPSE_KEY = "omni.sidebarCollapsed";
-/** 上次取到的分组结构：首屏先按它渲染，避免等 /groups 回来时先把连接平铺一遍再跳成树 */
-const GROUPS_CACHE_KEY = "omni-console.sidebarGroups";
+const COLLAPSE_KEY = PREF_KEYS.sidebarCollapsed;
 /** 默认分组在侧栏不单独占一层，归它管的连接直接平铺在根级 */
 const DEFAULT_GROUP_ID = "default";
 
 export default function Sidebar() {
   const connections = useConnectionStore((s) => s.connections);
-  // 连接列表取数失败时 store 里仍是上一次成功的快照（localStorage），必须标出来
+  // 连接列表以服务端为准：请求失败时这里只是本次会话上一次成功的结果，不再是跨会话快照
   const connQuery = useConnectionsQuery();
   const stale = connQuery.isError && connections.length > 0;
   const dark = useThemeStore((s) => s.dark);
@@ -53,9 +57,22 @@ export default function Sidebar() {
   const { message, modal } = App.useApp();
   const updateConn = useUpdateConnection();
 
+  // 当前登录账号：cluster 模式用于展示身份/退出；单机模式后端会返回本机管理员
+  const authUser = useAuthStore((s) => s.user);
+  const refreshAuth = useAuthStore((s) => s.refresh);
+  const clearAuth = useAuthStore((s) => s.clear);
+  // 只有真正登录过（有 token）才展示身份与退出入口，单机模式保持原样
+  const showAccount = !!authUser && hasToken();
+  useEffect(() => {
+    if (!authUser && hasToken()) void refreshAuth();
+    // 只在首次挂载与登录态变化时拉一次
+  }, [authUser, refreshAuth]);
+
   const [userCollapsed, setUserCollapsed] = useState(
-    () => localStorage.getItem(COLLAPSE_KEY) === "1"
+    () => prefGet(COLLAPSE_KEY) === "1"
   );
+  // 服务端偏好到达（或换账号）后同步侧栏折叠态
+  useEffect(() => onPrefChange(COLLAPSE_KEY, (v) => setUserCollapsed(v === "1")), []);
   // 窄窗（内嵌浏览器、分屏）自动收成图标栏，避免和页内左栏一起把主区压没
   const [narrow, setNarrow] = useState(false);
   // 窄窗下用户临时展开/收起：override 优先级高于自动判定，跨断点时清空
@@ -82,31 +99,14 @@ export default function Sidebar() {
     }
     const next = !isCollapsed;
     setUserCollapsed(next);
-    localStorage.setItem(COLLAPSE_KEY, next ? "1" : "0");
+    setPref(COLLAPSE_KEY, next ? "1" : "0");
   };
 
   /* ---------------- 分组数据 ---------------- */
 
+  // 分组同样以服务端为准（query 缓存负责首屏与重取），不再落 localStorage
   const groupsQuery = useQuery({ queryKey: queryKeys.groups, queryFn: listGroups });
-  // 分组结构在首屏是「刚打开就要用」的：先拿上次的缓存画树，服务端回来再校正
-  const [cachedGroups, setCachedGroups] = useState<GroupInfo[]>(() => {
-    try {
-      const raw = localStorage.getItem(GROUPS_CACHE_KEY);
-      return raw ? (JSON.parse(raw) as GroupInfo[]) : [];
-    } catch {
-      return [];
-    }
-  });
-  useEffect(() => {
-    if (!groupsQuery.data) return;
-    setCachedGroups(groupsQuery.data);
-    try {
-      localStorage.setItem(GROUPS_CACHE_KEY, JSON.stringify(groupsQuery.data));
-    } catch {
-      // 存储不可用就只用内存
-    }
-  }, [groupsQuery.data]);
-  const groups = groupsQuery.data ?? cachedGroups;
+  const groups = groupsQuery.data ?? [];
   const groupsFailed = groupsQuery.isError;
 
   // 折叠中的分组（默认全展开）
@@ -118,6 +118,23 @@ export default function Sidebar() {
     name: string;
   }>({ open: false, parentId: "", name: "" });
   const [savingGroup, setSavingGroup] = useState(false);
+
+  // 连接过滤：搜索长在列表所在的地方，顶栏不再常驻全局搜索条
+  const [connKw, setConnKw] = useState("");
+  const connFilterRef = useRef<InputRef>(null);
+
+  // Ctrl/Cmd + K 聚焦左侧过滤框
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
+        e.preventDefault();
+        connFilterRef.current?.focus();
+        connFilterRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const knownGroupIds = useMemo(() => new Set(groups.map((g) => g.id)), [groups]);
 
@@ -178,6 +195,35 @@ export default function Sidebar() {
       ),
     [connections, knownGroupIds]
   );
+
+  /* ---------------- 连接过滤 ---------------- */
+  const kw = connKw.trim().toLowerCase();
+  /** 连接命中：名称、地址、类型 */
+  const hitConn = (c: ConnConfig) =>
+    !kw || `${c.name} ${c.host} ${c.type}`.toLowerCase().includes(kw);
+  /** 分组名命中时，组内成员全部保留 */
+  const groupNameHit = (gid: string) =>
+    !!kw && (groups.find((g) => g.id === gid)?.name ?? "").toLowerCase().includes(kw);
+  /** 祖先分组里有名字命中的（命中组的整棵子树都算可见） */
+  const groupChainHit = (gid?: string): boolean => {
+    let cur = gid ?? "";
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      if (groupNameHit(cur)) return true;
+      cur = groups.find((g) => g.id === cur)?.parentId ?? "";
+    }
+    return false;
+  };
+  /** 一个连接在当前过滤词下是否可见 */
+  const connVisible = (c: ConnConfig) => !kw || hitConn(c) || groupChainHit(c.groupId);
+  /** 子树里有没有命中，决定分组是否显示 */
+  const groupHasHit = (gid: string): boolean => {
+    if (groupNameHit(gid)) return true;
+    if (connections.some((c) => c.groupId === gid && hitConn(c))) return true;
+    return groups.filter((g) => (g.parentId ?? "") === gid).some((g) => groupHasHit(g.id));
+  };
+  const visibleConnCount = connections.filter(connVisible).length;
 
   const connsOf = (groupId: string) => connections.filter((c) => c.groupId === groupId);
 
@@ -477,10 +523,11 @@ export default function Sidebar() {
   };
 
   const renderGroup = (g: GroupInfo, depth: number): ReactNode => {
-    const open = !closedGroups[g.id];
+    // 过滤时强制展开，命中结果不藏在折叠分组里
+    const open = kw ? true : !closedGroups[g.id];
     // 顺序直接用后端返回（ORDER BY sort_order），子分组同理
-    const children = siblingsOf(g.id);
-    const items = connsOf(g.id);
+    const children = siblingsOf(g.id).filter((x) => !kw || groupHasHit(x.id));
+    const items = connsOf(g.id).filter(connVisible);
     return (
       <div key={g.id} className={depth === 0 ? "mb-1" : undefined}>
         {groupHeader(g, depth)}
@@ -614,15 +661,29 @@ export default function Sidebar() {
           </div>
         )}
 
+        {!isCollapsed && connections.length > 5 && (
+          <div className="px-0.5 pb-1.5">
+            <Input
+              ref={connFilterRef}
+              size="small"
+              allowClear
+              value={connKw}
+              onChange={(e) => setConnKw(e.target.value)}
+              placeholder="过滤连接（Ctrl K）"
+              prefix={<Search className="h-3.5 w-3.5 text-content-faint" />}
+            />
+          </div>
+        )}
+
         {stale && !isCollapsed && (
           <button
             type="button"
             onClick={() => void connQuery.refetch()}
-            title="连接列表来自本机缓存，服务端未响应；点击重试"
+            title="服务端未响应，当前显示的是本次会话上一次成功的结果；点击重试"
             className="mb-1.5 flex w-full cursor-pointer items-center gap-1.5 rounded-md border border-warning/30 bg-warning/5 px-2 py-1 text-left text-[11px] leading-4 text-warning"
           >
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
-            <span className="min-w-0 flex-1 truncate">离线快照 · 点此重试</span>
+            <span className="min-w-0 flex-1 truncate">服务端未响应 · 点此重试</span>
           </button>
         )}
 
@@ -645,14 +706,24 @@ export default function Sidebar() {
               </p>
             )}
             {/* 分组优先，未配置分组 / 默认分组的连接平铺在下面 */}
-            {rootGroups.map((g) => renderGroup(g, 0))}
+            {rootGroups
+              .filter((g) => !kw || groupHasHit(g.id))
+              .map((g) => renderGroup(g, 0))}
 
             {rootGroups.length > 0 && rootConns.length > 0 && (
               <div className="mx-1 my-1.5 border-t border-line/60" />
             )}
 
-            {rootConns.length > 0 && (
-              <div className="space-y-0.5">{rootConns.map((c) => connButton(c, 0))}</div>
+            {rootConns.filter(connVisible).length > 0 && (
+              <div className="space-y-0.5">
+                {rootConns.filter(connVisible).map((c) => connButton(c, 0))}
+              </div>
+            )}
+
+            {kw && visibleConnCount === 0 && (
+              <p className="px-1 py-3 text-[11px] leading-4 text-content-faint">
+                没有匹配的连接
+              </p>
             )}
 
             {groupsFailed && connections.length === 0 && (
@@ -670,6 +741,52 @@ export default function Sidebar() {
       <div className={cn("shrink-0 border-t border-line p-2", isCollapsed ? "space-y-1" : "space-y-0.5")}>
         {utilItem("/connections", "连接管理", Database, "/connections")}
         {utilItem("/settings", "设置", Settings, "/settings")}
+
+        {/* 当前登录账号 + 退出（仅持有 token 时显示；单机模式不显示） */}
+        {showAccount && (
+          <div
+            className={cn(
+              "mt-1 flex items-center gap-1.5 rounded-md border border-line/60 bg-surface-raised/40 px-1.5 py-1",
+              isCollapsed && "justify-center border-0 bg-transparent"
+            )}
+          >
+            <Tooltip title={isCollapsed ? `${authUser.username}（${authUser.role === "admin" ? "管理员" : "普通用户"}）` : undefined} placement="right">
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary-subtle">
+                <UserRound className="h-3 w-3 text-primary" />
+              </span>
+            </Tooltip>
+            {!isCollapsed && (
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[11px] font-medium text-content">{authUser.username}</p>
+                <p className="text-[10px] text-content-faint">
+                  {authUser.role === "admin" ? "管理员" : "普通用户"}
+                </p>
+              </div>
+            )}
+            <Tooltip title="退出登录" placement="right">
+              <button
+                type="button"
+                aria-label="退出登录"
+                onClick={() => {
+                  modal.confirm({
+                    title: "退出登录？",
+                    content: "退出后需要重新输入账号密码。",
+                    okText: "退出",
+                    onOk: async () => {
+                      await apiLogout();
+                      clearAuth();
+                      navigate("/login");
+                    },
+                  });
+                }}
+                className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded text-content-faint transition-colors hover:bg-surface-raised hover:text-danger"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </Tooltip>
+          </div>
+        )}
+
         <div
           className={cn(
             "mt-1 flex items-center gap-1",

@@ -121,7 +121,7 @@ export function ResizableAside({
         <div
           style={{ width }}
           aria-hidden={collapsed}
-          className={cn("h-full overflow-auto", className)}
+          className={cn("h-full overflow-auto", className, collapsed && "invisible")}
         >
           {children}
         </div>
@@ -183,7 +183,7 @@ type WorkspaceSplitProps = ResizableAsideProps & {
 /** 两栏工作区：左栏用 ResizableAside，右栏占满剩余宽度。 */
 export default function WorkspaceSplit({ left, children, ...aside }: WorkspaceSplitProps) {
   return (
-    <div className="flex min-h-0 min-w-0 flex-1">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 gap-2">
       <ResizableAside {...aside}>{left}</ResizableAside>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
     </div>

@@ -1,6 +1,17 @@
 import { useEffect, useState } from "react";
 import { App, Button, Input, Segmented, Select, Tag } from "antd";
-import { Palette, Table2, Info, Monitor, Sun, Moon, Database, HardDrive } from "lucide-react";
+import {
+  Palette,
+  Table2,
+  Info,
+  Monitor,
+  Sun,
+  Moon,
+  Database,
+  HardDrive,
+  UsersRound,
+} from "lucide-react";
+import AccountsPane from "./AccountsPane";
 import {
   getEngineSettings,
   testEngineSettings,
@@ -22,6 +33,7 @@ const TABS = [
   { key: "appearance", label: "外观", icon: Palette },
   { key: "grid", label: "数据网格", icon: Table2 },
   { key: "storage", label: "数据存储", icon: HardDrive },
+  { key: "accounts", label: "账号与安全", icon: UsersRound },
   { key: "about", label: "关于", icon: Info },
 ] as const;
 
@@ -331,6 +343,8 @@ export default function SettingsPage() {
               )}
             </Section>
           )}
+
+          {tab === "accounts" && <AccountsPane />}
 
           {tab === "about" && (
             <Section title="关于" desc="Omni Console 统一运维管理工具">

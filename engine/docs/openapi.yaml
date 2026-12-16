@@ -51,10 +51,32 @@ tags:
 
 paths:
   # ---------------- 鉴权 ----------------
+  /api/auth/mode:
+    get:
+      tags: [鉴权]
+      summary: 部署鉴权模式（公开接口）
+      description: |
+        cluster 模式返回 `{"authRequired": true}`，standalone / sidecar 为 false。
+        前端据此决定首屏是否直接跳到登录页。
+      security: []
+      responses:
+        '200':
+          description: 鉴权模式
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authRequired: { type: boolean }
+
   /api/auth/login:
     post:
       tags: [鉴权]
       summary: 登录（仅 cluster 模式启用）
+      description: |
+        成功后返回会话 token，后续请求带 `Authorization: Bearer <token>`。
+        首次初始化管理员账号取自 `OMNI_ADMIN_USER` / `OMNI_ADMIN_PASSWORD`
+        （或构建时 -X 注入的默认值），用户已存在时不会被环境变量覆盖。
       security: []
       requestBody:
         required: true
@@ -64,7 +86,7 @@ paths:
               $ref: '#/components/schemas/LoginRequest'
       responses:
         '200':
-          description: 登录成功，返回 JWT 与用户信息
+          description: 登录成功
           content:
             application/json:
               schema:
@@ -72,10 +94,53 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/auth/logout:
+    post:
+      tags: [鉴权]
+      summary: 退出登录（吊销当前 token）
+      responses:
+        '200':
+          description: 已注销
+
+  /api/auth/me:
+    get:
+      tags: [鉴权]
+      summary: 当前登录账号
+      description: 未启用鉴权的单机模式返回本机管理员（username=local）。
+      responses:
+        '200':
+          description: 当前账号
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserAccount'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/auth/password:
+    post:
+      tags: [鉴权]
+      summary: 修改自己的密码（校验原密码）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [oldPassword, newPassword]
+              properties:
+                oldPassword: { type: string, format: password }
+                newPassword: { type: string, format: password, minLength: 6 }
+      responses:
+        '200':
+          description: 已修改
+        '400':
+          description: 原密码不正确或新密码不合规
+
   /api/auth/users:
     get:
       tags: [鉴权]
-      summary: 列出用户
+      summary: 列出用户（需管理员）
       responses:
         '200':
           description: 用户列表
@@ -85,35 +150,88 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/UserAccount'
+        '403':
+          description: 需要管理员权限
     post:
       tags: [鉴权]
-      summary: 新建用户
+      summary: 新建用户（需管理员）
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UserAccount'
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password, minLength: 6 }
+                role: { type: string, enum: [admin, user] }
       responses:
         '200':
-          description: 新建结果
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/UserAccount'
+          description: 已创建
+        '400':
+          description: 用户已存在或参数不合规
 
   /api/auth/users/{username}:
+    put:
+      tags: [鉴权]
+      summary: 调整角色（需管理员，至少保留一个管理员）
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [admin, user] }
+      responses:
+        '200':
+          description: 已更新
+        '400':
+          description: 角色非法或会移除最后一个管理员
     delete:
       tags: [鉴权]
-      summary: 删除用户
+      summary: 删除用户（需管理员，不能删自己/最后一个管理员）
       parameters:
         - name: username
           in: path
           required: true
           schema: { type: string }
       responses:
-        '204':
+        '200':
           description: 已删除
+        '400':
+          description: 不能删除当前账号或最后一个管理员
+
+  /api/auth/users/{username}/password:
+    post:
+      tags: [鉴权]
+      summary: 重置他人密码（需管理员）
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, format: password, minLength: 6 }
+      responses:
+        '200':
+          description: 已重置
+        '400':
+          description: 用户不存在或密码不合规
 
   /api/auth/audits:
     get:
@@ -920,6 +1038,103 @@ paths:
               schema:
                 $ref: '#/components/schemas/ExecResult'
 
+  /api/database/{id}/er/layout:
+    parameters:
+      - $ref: '#/components/parameters/ConnId'
+      - $ref: '#/components/parameters/Schema'
+    get:
+      tags: [数据库·模型]
+      summary: 读取 ER 图布局（按 库.模式 存取）
+      responses:
+        '200':
+          description: 布局；从未保存过时 layout 为 null
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  schema: { type: string }
+                  layout:
+                    type: object
+                    nullable: true
+                    properties:
+                      nodes:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            x: { type: number }
+                            y: { type: number }
+                      scale: { type: number }
+                      x: { type: number }
+                      y: { type: number }
+                  updatedAt: { type: string }
+    put:
+      tags: [数据库·模型]
+      summary: 保存 ER 图布局（1MB 上限，写审计 er_layout）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                layout:
+                  type: object
+                  description: 与 GET 返回的 layout 同结构
+      responses:
+        '200':
+          description: 已保存
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  schema: { type: string }
+                  updatedAt: { type: string }
+    delete:
+      tags: [数据库·模型]
+      summary: 重置 ER 图布局（删除该 库.模式 的记录）
+      responses:
+        '200':
+          description: 已删除
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted: { type: boolean }
+
+  /api/database/{id}/schema-doc:
+    parameters:
+      - $ref: '#/components/parameters/ConnId'
+      - $ref: '#/components/parameters/Database'
+      - $ref: '#/components/parameters/Schema'
+    get:
+      tags: [数据库·表操作]
+      summary: 导出数据库设计文档（md / html / docx）
+      parameters:
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [md, html, docx]
+            default: md
+      responses:
+        '200':
+          description: 文档文件流；响应头 X-Export-Tables / X-Export-Elapsed-Ms 给出表数与耗时
+          headers:
+            Content-Disposition:
+              description: attachment; filename*=UTF-8''<连接_库[_模式]_时间戳>.<ext>
+              schema: { type: string }
+          content:
+            text/markdown: {}
+            text/html: {}
+            application/vnd.openxmlformats-officedocument.wordprocessingml.document: {}
+        '400':
+          description: format 非法
+
   /api/ddl-history:
     get:
       tags: [数据库·表操作]
@@ -1256,6 +1471,72 @@ paths:
       summary: 删除文档
       responses:
         '200': { description: 删除结果 }
+  /api/es/{id}/query:
+    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    post:
+      tags: [Elasticsearch]
+      summary: 结构化条件查询（字段 + 操作 + 值，DSL 由引擎拼装）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                index: { type: string }
+                logic: { type: string, enum: [and, or] }
+                from: { type: integer }
+                size: { type: integer, maximum: 500 }
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      field: { type: string }
+                      op:
+                        type: string
+                        enum: [eq, ne, like, phrase, prefix, wildcard, gt, gte, lt, lte, exists]
+                      value: { type: string }
+      responses:
+        '200':
+          description: 命中结果，附 _query 回带本次生成的 DSL
+  /api/es/{id}/create-index:
+    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    post:
+      tags: [Elasticsearch]
+      summary: 新建索引
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, description: 小写字母、数字、- _ . }
+                shards: { type: integer, default: 1 }
+                replicas: { type: integer, default: 1 }
+      responses:
+        '200': { description: 创建结果 }
+  /api/es/{id}/delete-docs:
+    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    post:
+      tags: [Elasticsearch]
+      summary: 批量删除文档
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [index, ids]
+              properties:
+                index: { type: string }
+                ids:
+                  type: array
+                  items: { type: string }
+      responses:
+        '200': { description: 删除结果，deleted 为成功条数 }
 
   # ---------------- Kafka ----------------
   /api/kafka/{id}/topics:
@@ -1808,16 +2089,17 @@ components:
     LoginResponse:
       type: object
       properties:
-        token: { type: string }
-        user:
-          $ref: '#/components/schemas/UserAccount'
+        token: { type: string, description: 会话 token（内存态，重启后失效需重新登录） }
+        username: { type: string }
+        role: { type: string, enum: [admin, user] }
 
     UserAccount:
       type: object
       properties:
+        id: { type: string }
         username: { type: string }
         role: { type: string, enum: [admin, user] }
-        createdAt: { type: string, format: date-time }
+        createdAt: { type: integer, description: Unix 秒 }
 
     AuditRecord:
       type: object

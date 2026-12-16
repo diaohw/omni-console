@@ -122,6 +122,8 @@ interface SchemaTreeProps {
   onNewQuery?: (opts: { db?: string; schema?: string }) => void;
   /** 在指定库/模式上新建表（打开空的表设计器） */
   onNewTable?: (opts: { db?: string; schema?: string }) => void;
+  /** 表右键「同步到其他表」：打开结构/数据同步面板 */
+  onSyncTable?: (schema: string, table: string) => void;
 }
 
 interface TableState {
@@ -167,6 +169,7 @@ export default function SchemaTree({
   onDesignTable,
   onNewQuery,
   onNewTable,
+  onSyncTable,
 }: SchemaTreeProps) {
   const { message, modal } = App.useApp();
   const navigate = useNavigate();
@@ -570,6 +573,7 @@ export default function SchemaTree({
     onOpen: onSelectTable,
     onDesign: onDesignTable,
     onChanged: () => void reloadDb(curDb() || localStorage.getItem("omni.currentDb") || ""),
+    onSync: onSyncTable,
   });
 
   /** 通用信息弹窗）：库属性 / 模式统计 / 索引使用情况共用一套键值列表 */

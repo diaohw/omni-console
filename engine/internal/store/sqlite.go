@@ -645,3 +645,96 @@ func (s *SQLStore) ListDDLHistory(connID, table string, limit int) ([]*DDLHistor
 	}
 	return out, rows.Err()
 }
+
+// ---- ER 图布局（er_layout）----
+
+// GetERLayout 读取某个连接某个模式的 ER 图布局；不存在时返回 sql.ErrNoRows。
+func (s *SQLStore) GetERLayout(connID, schema string) (*ERLayoutRecord, error) {
+	row := s.QueryRow(
+		`SELECT conn_id, schema_name, layout_json, updated_at FROM er_layout WHERE conn_id = ? AND schema_name = ?`,
+		connID, schema)
+	var r ERLayoutRecord
+	var updated string
+	if err := row.Scan(&r.ConnID, &r.Schema, &r.LayoutJSON, &updated); err != nil {
+		return nil, err
+	}
+	if t, err := time.Parse(time.RFC3339Nano, updated); err == nil {
+		r.UpdatedAt = t
+	}
+	return &r, nil
+}
+
+// SaveERLayout 保存（覆盖）布局。
+func (s *SQLStore) SaveERLayout(r *ERLayoutRecord) error {
+	ts := r.UpdatedAt.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	_, err := s.Exec(`INSERT INTO er_layout (conn_id, schema_name, layout_json, updated_at)
+VALUES (?,?,?,?)
+ON CONFLICT (conn_id, schema_name) DO UPDATE SET layout_json = excluded.layout_json, updated_at = excluded.updated_at`,
+		r.ConnID, r.Schema, r.LayoutJSON, ts.Format(time.RFC3339Nano))
+	return err
+}
+
+// DeleteERLayout 删除布局（前端「重新布局」后回到自动网格）。
+func (s *SQLStore) DeleteERLayout(connID, schema string) error {
+	_, err := s.Exec(`DELETE FROM er_layout WHERE conn_id = ? AND schema_name = ?`, connID, schema)
+	return err
+}
+
+// ---- 用户偏好（user_pref）----
+
+// ListPrefs 读取某用户的全部偏好。
+func (s *SQLStore) ListPrefs(userID string) (map[string]string, error) {
+	rows, err := s.Query(`SELECT key, value FROM user_pref WHERE user_id = ?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+// SavePrefs 批量写入偏好：value 非空为 upsert，空串表示删除该键。
+// 放在一个事务里，避免「改了一半」的中间状态。
+func (s *SQLStore) SavePrefs(userID string, kv map[string]string) error {
+	if len(kv) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	for k, v := range kv {
+		if v == "" {
+			if _, err := tx.Exec(s.fix(`DELETE FROM user_pref WHERE user_id = ? AND key = ?`), userID, k); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			continue
+		}
+		q := `INSERT INTO user_pref (user_id, key, value, updated_at) VALUES (?,?,?,?)
+ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+		if _, err := tx.Exec(s.fix(q), userID, k, v, now); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeletePrefs 清空某用户的全部偏好（登出/重置界面时使用）。
+func (s *SQLStore) DeletePrefs(userID string) error {
+	_, err := s.Exec(`DELETE FROM user_pref WHERE user_id = ?`, userID)
+	return err
+}

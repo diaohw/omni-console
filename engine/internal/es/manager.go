@@ -404,7 +404,7 @@ func (m *Manager) DeleteDoc(ctx context.Context, cfg *conn.ConnConfig, index, id
 	if err != nil {
 		return err
 	}
-	res, err := client.Delete(index, id, client.Delete.WithContext(ctx))
+	res, err := client.Delete(index, id, client.Delete.WithContext(ctx), client.Delete.WithRefresh("true"))
 	if err != nil {
 		return err
 	}

@@ -21,6 +21,7 @@ import {
 import { App, Button, Input, Modal, Select, Tag } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import { useThemeStore } from "../../stores/themeStore";
+import { usePaneActive } from "../../hooks/usePaneActive";
 import ConnBar from "../../components/ui/ConnBar";
 import CodeEditor from "../../components/common/CodeEditor";
 import { ResizableAside } from "../../components/layout/WorkspaceSplit";
@@ -1164,7 +1165,10 @@ function StringValueEditor({
   };
 
   // 编辑器失焦时也能用 Ctrl+S；编辑器内有 Monaco 自己的 Ctrl+S 绑定，避免重复保存
+  // 标签切走时解绑，切回来再绑：否则在别的连接标签里按 Ctrl+S 会存到后台的 Redis 编辑器
+  const paneActive = usePaneActive();
   useEffect(() => {
+    if (!paneActive) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         const t = e.target as HTMLElement | null;
@@ -1175,7 +1179,7 @@ function StringValueEditor({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [paneActive]);
 
   const formatJson = () => {
     const formatted = prettyJson(text);

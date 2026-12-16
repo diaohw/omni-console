@@ -15,11 +15,14 @@ import {
   Download,
   Eye,
   FileSearch,
+  FileDown,
   FunctionSquare,
   History,
   Network,
+  Pencil,
   Play,
   Table,
+  Trash2,
   Upload,
   Users,
   Wand2,
@@ -48,6 +51,9 @@ import ResultGrid from "./ResultGrid";
 import TableDataGrid from "./TableDataGrid";
 import ImportExportWizard from "./ImportExportWizard";
 import TableDesigner from "./TableDesigner";
+import PrivilegePanel from "./PrivilegePanel";
+import SyncPanel from "./SyncPanel";
+import SchemaDocDialog from "./SchemaDocDialog";
 import { useTableActions } from "./useTableActions";
 import { useThemeStore } from "../../stores/themeStore";
 
@@ -159,6 +165,15 @@ export default function SqlWorkbenchPage() {
   // 补全所需的表/列元数据由引擎侧 LSP 提供，这里不再缓存
   const [history, setHistory] = useState<string[]>(loadHistory());
 
+  // 记住最近浏览的表，便于从 SQL 编辑器一键切回（须在下面的切换连接 effect 之前声明）
+  const [lastTable, setLastTable] = useState<{ schema: string; table: string } | null>(null);
+  // 当前库：连接未设默认库时，执行 SQL 需要它（后端 USE / search_path）
+  const [currentDb, setCurrentDb] = useState(
+    () => localStorage.getItem("omni.currentDb") || ""
+  );
+  // 当前模式（PG schema）：只影响补全与树过滤，不改连接 search_path
+  const [currentSchema, setCurrentSchema] = useState("");
+
   // ---- 对象 tab（浏览数据 / 设计表），与查询 tab 并列 ----
   interface ObjTab {
     id: string;
@@ -215,32 +230,6 @@ export default function SqlWorkbenchPage() {
     if (connId) localStorage.setItem("omni.lastConnId", connId);
   }, [connId]);
 
-  // 切换连接：清空所有与「上个连接」绑定的视图状态
-  // 路由是 /sql/:connId，组件不会重新挂载，必须手动重置
-  useEffect(() => {
-    setSelectedDb(null);
-    setDbTables([]);
-    setActiveObjId(null);
-    setObjTabs([]);
-    setLastTable(null);
-    setResults([]);
-    setServerInfo(null);
-    // currentDb / currentSchema 由下方「按连接类型」的 effect 重新推导
-    setCurrentDb(localStorage.getItem("omni.currentDb") || "");
-    // 查询 tab 保留（用户可能想在新连接跑同一句 SQL）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId]);
-
-  // 从其它连接切过来时恢复未提交的 SQL
-  useEffect(() => {
-    const pending = sessionStorage.getItem("omni.pendingSql");
-    if (!pending) return;
-    sessionStorage.removeItem("omni.pendingSql");
-    setSql(pending);
-    setShowEditor(true);
-    // 仅在切换连接时执行一次
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId]);
   // 左侧选中数据库 → 右侧显示表列表
   const [selectedDb, setSelectedDb] = useState<string | null>(null);
   /** 选中的模式（PG / 达梦多模式；为空表示整个库） */
@@ -249,6 +238,12 @@ export default function SqlWorkbenchPage() {
   const [dbTablesLoading, setDbTablesLoading] = useState(false);
   // 导入/导出向导（顶部对象导航的全局入口）
   const [transferOpen, setTransferOpen] = useState(false);
+  // 权限管理 / 同步（结构 + 数据）
+  const [privilegeOpen, setPrivilegeOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncSource, setSyncSource] = useState<{ schema: string; table: string } | undefined>();
+  // 设计文档导出（md / html / docx）
+  const [docOpen, setDocOpen] = useState(false);
 
   const handleSelectDb = (db: string, schema?: string) => {
     // 达梦是单实例单库 + 多模式，树里没有「库」这一层：
@@ -415,15 +410,6 @@ export default function SqlWorkbenchPage() {
     }
   };
 
-  // 记住最近浏览的表，便于从 SQL 编辑器一键切回
-  const [lastTable, setLastTable] = useState<{ schema: string; table: string } | null>(null);
-  // 当前库：连接未设默认库时，执行 SQL 需要它（后端 USE / search_path）
-  const [currentDb, setCurrentDb] = useState(
-    () => localStorage.getItem("omni.currentDb") || ""
-  );
-  // 当前模式（PG schema）：只影响补全与树过滤，不改连接 search_path
-  const [currentSchema, setCurrentSchema] = useState("");
-
   /** 左栏右键「新建查询」：开一个查询页，并把工作台绑到该库/该模式 */
   const openQueryOn = (opts?: { db?: string; schema?: string }) => {
     newQueryTab();
@@ -442,6 +428,34 @@ export default function SqlWorkbenchPage() {
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   // 统计拉取失败的原因（非空时概览降级成一行提示）
   const [statsError, setStatsError] = useState<string | null>(null);
+
+  // 切换连接：清空所有与「上个连接」绑定的视图状态
+  // 路由是 /sql/:connId，组件不会重新挂载，必须手动重置。
+  // 必须放在全部相关 state 声明之后，否则会因 const 的 TDZ 在 effect 里取到未初始化的 setter。
+  useEffect(() => {
+    setSelectedDb(null);
+    setDbTables([]);
+    setActiveObjId(null);
+    setObjTabs([]);
+    setLastTable(null);
+    setResults([]);
+    setServerInfo(null);
+    // currentDb / currentSchema 由下方「按连接类型」的 effect 重新推导
+    setCurrentDb(localStorage.getItem("omni.currentDb") || "");
+    // 查询 tab 保留（用户可能想在新连接跑同一句 SQL）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connId]);
+
+  // 从其它连接切过来时恢复未提交的 SQL
+  useEffect(() => {
+    const pending = sessionStorage.getItem("omni.pendingSql");
+    if (!pending) return;
+    sessionStorage.removeItem("omni.pendingSql");
+    setSql(pending);
+    setShowEditor(true);
+    // 仅在切换连接时执行一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connId]);
 
   // SQL 语言服务（LSP over WebSocket）：跟随连接与当前库重建。
   // 协议细节由 monaco-languageclient 处理，这里只负责生命周期。
@@ -617,12 +631,14 @@ export default function SqlWorkbenchPage() {
     { key: "newTable", label: "新建表", icon: Table, ready: true },
     { key: "view", label: "视图", icon: Eye, ready: false },
     { key: "function", label: "函数", icon: FunctionSquare, ready: false },
-    { key: "user", label: "用户", icon: Users, ready: false },
+    { key: "user", label: "用户", icon: Users, ready: true },
     { key: "query", label: "查询", icon: FileSearch, ready: true },
     { key: "backup", label: "备份", icon: Archive, ready: false },
     { key: "transfer", label: "导入/导出", icon: ArrowLeftRight, ready: true },
+    { key: "doc", label: "设计文档", icon: FileDown, ready: true },
+    { key: "sync", label: "同步", icon: ArrowLeftRight, ready: true },
     { key: "auto", label: "自动运行", icon: Clock, ready: false },
-    { key: "model", label: "模型", icon: Network, ready: false },
+    { key: "model", label: "模型", icon: Network, ready: true },
   ] as const;
 
   const onNav = (key: string) => {
@@ -636,6 +652,21 @@ export default function SqlWorkbenchPage() {
         return;
       case "transfer":
         setTransferOpen(true);
+        return;
+      case "user":
+        setPrivilegeOpen(true);
+        return;
+      case "sync":
+        setSyncSource(undefined);
+        setSyncOpen(true);
+        return;
+      case "doc":
+        setDocOpen(true);
+        return;
+      case "model":
+        navigate(
+          `/sql/${connId}/er${selectedSchema ? `?schema=${encodeURIComponent(selectedSchema)}` : ""}`
+        );
         return;
       default:
         return;
@@ -689,6 +720,10 @@ export default function SqlWorkbenchPage() {
             onDesignTable={(schema, table) => openDesigner(table, schema)}
             onNewQuery={openQueryOn}
             onNewTable={({ schema }) => openDesigner(null, schema)}
+            onSyncTable={(schema, table) => {
+              setSyncSource({ schema, table });
+              setSyncOpen(true);
+            }}
           />
         </ResizableAside>
 
@@ -1078,42 +1113,35 @@ export default function SqlWorkbenchPage() {
                 </div>
               ) : (
               <div className="flex h-full flex-col">
-                <div className="flex items-center border-b border-line px-3 py-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveObjId(null);
-                      // 回到该库的数据表列表（无库信息时退回 SQL 编辑器）
-                      const db = currentDb || conn?.database;
-                      if (db) setSelectedDb(db);
-                    }}
-                    className="cursor-pointer text-xs text-content-muted transition-colors hover:text-content"
-                  >
-                    ← 返回数据表列表
-                  </button>
-                  <div className="ml-auto flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openDesigner(activeObj.table, activeObj.schema)}
-                      className="cursor-pointer text-xs text-content-muted transition-colors hover:text-content"
-                    >
-                      修改结构
-                    </button>
-                    <button
-                      type="button"
-                      onClick={dropTable}
-                      className="cursor-pointer text-xs text-danger transition-colors hover:text-content"
-                    >
-                      删表
-                    </button>
-                  </div>
-                </div>
+                {/* 表名与「返回列表」由上方对象标签承担，这里直接进数据表格 */}
                 <div className="min-h-0 flex-1">
                   <TableDataGrid
                     connId={connId}
                     connType={conn?.type}
                     schema={activeObj.schema}
                     table={activeObj.table}
+                    actions={
+                      <>
+                        <button
+                          type="button"
+                          title="修改结构"
+                          aria-label="修改结构"
+                          onClick={() => openDesigner(activeObj.table, activeObj.schema)}
+                          className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="删除表"
+                          aria-label="删除表"
+                          onClick={dropTable}
+                          className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-danger transition-colors hover:bg-danger/10"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    }
                   />
                 </div>
               </div>
@@ -1205,6 +1233,37 @@ export default function SqlWorkbenchPage() {
         connId={connId}
         db={currentDb ?? ""}
         defaultSchema={selectedSchema ?? undefined}
+      />
+
+      <PrivilegePanel
+        open={privilegeOpen}
+        onClose={() => setPrivilegeOpen(false)}
+        connId={connId}
+        dbType={conn?.type ?? ""}
+        database={currentDb ?? undefined}
+        schema={selectedSchema ?? undefined}
+      />
+
+      <SchemaDocDialog
+        open={docOpen}
+        onClose={() => setDocOpen(false)}
+        connId={connId}
+        connName={conn?.name}
+        database={currentDb ?? undefined}
+        schema={selectedSchema ?? undefined}
+      />
+
+      <SyncPanel
+        open={syncOpen}
+        onClose={() => setSyncOpen(false)}
+        connId={connId}
+        conn={conn}
+        database={currentDb ?? undefined}
+        schema={selectedSchema ?? undefined}
+        source={syncSource}
+        onChanged={() => {
+          if (selectedDb) handleSelectDb(selectedDb, selectedSchema ?? undefined);
+        }}
       />
     </div>
   );

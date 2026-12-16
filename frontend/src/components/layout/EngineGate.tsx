@@ -105,7 +105,7 @@ export default function EngineGate({ children }: { children: ReactNode }) {
         <div className="mt-4 flex items-start gap-2 rounded-md border border-warning/30 bg-warning/5 px-3 py-2 text-[12px] leading-5 text-warning">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>
-            侧栏里的连接是<b>本机缓存的快照</b>（localStorage），不是服务端实时数据；
+            连接列表以<b>服务端为准</b>，引擎不可用时侧栏显示的是本次会话上一次成功的结果；
             这时打开任何连接都会失败。
           </span>
         </div>

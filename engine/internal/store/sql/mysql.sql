@@ -87,3 +87,23 @@ CREATE TABLE IF NOT EXISTS connection_group (
     updated_at TEXT NOT NULL,
     UNIQUE(parent_id, name)
 );
+
+-- ---------- ER 图布局（一张图 = 连接 + 模式）----------
+CREATE TABLE IF NOT EXISTS er_layout (
+    conn_id     VARCHAR(64)  NOT NULL COMMENT '连接 ID',
+    schema_name VARCHAR(128) NOT NULL DEFAULT '' COMMENT '模式名，MySQL 为空串',
+    layout_json LONGTEXT     NOT NULL COMMENT '布局 JSON：pos / scale / offset',
+    updated_at  VARCHAR(40)  NOT NULL DEFAULT '' COMMENT '最后保存时间',
+    PRIMARY KEY (conn_id, schema_name)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci
+  COMMENT = 'ER 图布局';
+
+-- ---------- 用户偏好（按用户保存的界面/行为偏好）----------
+CREATE TABLE IF NOT EXISTS user_pref (
+    user_id    VARCHAR(128) NOT NULL COMMENT '账号名；单机/桌面模式固定为 local',
+    `key`      VARCHAR(128) NOT NULL COMMENT '偏好键，如 theme.mode',
+    value      LONGTEXT     NOT NULL COMMENT '偏好值（JSON 编码后的文本）',
+    updated_at BIGINT       NOT NULL DEFAULT 0 COMMENT '最后写入时间（unix 秒）',
+    PRIMARY KEY (user_id, `key`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci
+  COMMENT = '用户偏好';

@@ -1,25 +1,13 @@
 import { toastError } from "../../lib/toast";
 import { useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
-import Editor from "@monaco-editor/react";
-import { Database, RefreshCw, Search, Server } from "lucide-react";
-import { App, Button, Input, Modal, Tag } from "antd";
+import { Database, Plus, RefreshCw, Search, Server } from "lucide-react";
+import { App, Button, Input, InputNumber, Modal, Tag } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
-import { useThemeStore } from "../../stores/themeStore";
 import DomainLayout from "../../components/domain/DomainLayout";
-import JsonDocWorkbench from "../../components/domain/JsonDocWorkbench";
-import {
-  esHealth,
-  esIndices,
-  esIndexStats,
-  esOverview,
-  esSearch,
-  esIndexDoc,
-  esDeleteDoc,
-} from "../../api/es";
+import EsDocWorkbench from "./EsDocWorkbench";
+import { esCreateIndex, esHealth, esIndices, esIndexStats, esOverview } from "../../api/es";
 import type { EsClusterSummary, EsIndexStat } from "../../api/es";
-
-const DEFAULT_DSL = `{\n  "query": {\n    "match_all": {}\n  },\n  "size": 20\n}`;
 
 /** 字节数转可读体量：索引大小差几个数量级，固定单位没法看。 */
 function fmtBytes(n: number): string {
@@ -68,21 +56,22 @@ function Stat({
 
 export default function ElasticsearchPage() {
   const { message } = App.useApp();
-  const editorDark = useThemeStore((s) => s.dark);
   const { connId } = useParams<{ connId: string }>();
   const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
   const [stats, setStats] = useState<EsIndexStat[]>([]);
   const [summary, setSummary] = useState<EsClusterSummary | null>(null);
   const [keyword, setKeyword] = useState("");
   const [refreshing, setRefreshing] = useState(false);
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState(
+    () => (connId && sessionStorage.getItem(`omni.es.sel.${connId}`)) || ""
+  );
   const [health, setHealth] = useState<Record<string, unknown> | null>(null);
-  const [dsl, setDsl] = useState(DEFAULT_DSL);
-  const [result, setResult] = useState<Record<string, unknown> | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [searched, setSearched] = useState(false);
-  const [insertVisible, setInsertVisible] = useState(false);
-  const [insertDoc, setInsertDoc] = useState("{}");
+  // 新建索引表单
+  const [createVisible, setCreateVisible] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newShards, setNewShards] = useState(1);
+  const [newReplicas, setNewReplicas] = useState(1);
+  const [creating, setCreating] = useState(false);
 
   const loadMeta = (announce = false) => {
     if (!connId) return;
@@ -114,6 +103,27 @@ export default function ElasticsearchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId]);
 
+  // 顶栏点标签 = 回到集群概览：选中索引是页面内 state，接管后不再走路由跳转
+  useEffect(() => {
+    const onHome = (e: Event) => {
+      // 多个 ES 标签同时挂载，只响应当前连接那一个
+      const detail = (e as CustomEvent<{ connId?: string }>).detail;
+      if (detail?.connId && detail.connId !== connId) return;
+      if (!selected) return;
+      e.preventDefault();
+      setSelected("");
+    };
+    window.addEventListener("omni:conn-home", onHome);
+    return () => window.removeEventListener("omni:conn-home", onHome);
+  }, [selected, connId]);
+
+  // 选中索引用 sessionStorage 记住：切到别的连接标签再切回来，还停在上次那个索引
+  useEffect(() => {
+    if (!connId) return;
+    if (selected) sessionStorage.setItem(`omni.es.sel.${connId}`, selected);
+    else sessionStorage.removeItem(`omni.es.sel.${connId}`);
+  }, [selected, connId]);
+
   // 索引名以体量列表为准（index-stats 拿不到时会退回 esIndices 的名字列表）
   const names = useMemo(() => stats.map((s) => s.name), [stats]);
 
@@ -135,64 +145,32 @@ export default function ElasticsearchPage() {
   );
   const status = summary?.status ?? (health?.status as string | undefined);
 
-  const runSearch = () => {
-    if (!selected) return;
-    setLoading(true);
-    esSearch(connId, selected, dsl)
-      .then((r) => {
-        setResult(r);
-        setSearched(true);
-      })
-      .catch((e) => toastError("查询失败", e))
-      .finally(() => setLoading(false));
-  };
+  /** 选中索引：工作台自己拉第一页数据，这里只管切换。 */
+  const selectIndex = (idx: string) => setSelected(idx);
 
-  const doInsert = () => {
-    if (!selected) return;
-    esIndexDoc(connId, selected, insertDoc)
+  const doCreateIndex = () => {
+    const name = newName.trim();
+    if (!name) {
+      message.error("索引名不能为空");
+      return;
+    }
+    if (name !== name.toLowerCase()) {
+      message.error("索引名必须小写");
+      return;
+    }
+    setCreating(true);
+    esCreateIndex(connId, { name, shards: newShards, replicas: newReplicas })
       .then(() => {
-        message.success("已索引文档");
-        setInsertVisible(false);
-        setInsertDoc("{}");
-        runSearch();
+        message.success(`已创建索引 ${name}`);
+        setCreateVisible(false);
+        setNewName("");
+        setNewShards(1);
+        setNewReplicas(1);
         loadMeta();
+        setSelected(name);
       })
-      .catch((e) => {
-        toastError("索引失败", e);
-      });
-  };
-
-  const removeDoc = (doc: unknown) => {
-    const id = (doc as { _id?: string })._id;
-    if (!id) return;
-    return esDeleteDoc(connId, selected, id)
-      .then(() => {
-        message.success("已删除");
-        runSearch();
-      })
-      .catch((e) => {
-        toastError("删除失败", e);
-      });
-  };
-
-  const hits = (result?.hits as { hits?: unknown[]; total?: unknown })?.hits ?? [];
-  const total = (result?.hits as { total?: { value?: number } | number })?.total;
-  const totalValue = typeof total === "number" ? total : total?.value;
-
-  /** 选中索引后立刻按当前 DSL 拉一页数据，不用再点一次「查询」。 */
-  const selectIndex = (idx: string) => {
-    if (!connId) return;
-    setSelected(idx);
-    setResult(null);
-    setSearched(false);
-    setLoading(true);
-    esSearch(connId, idx, dsl)
-      .then((r) => {
-        setResult(r);
-        setSearched(true);
-      })
-      .catch((e) => toastError("查询失败", e))
-      .finally(() => setLoading(false));
+      .catch((e) => toastError("创建索引失败", e))
+      .finally(() => setCreating(false));
   };
 
   return (
@@ -334,6 +312,14 @@ export default function ElasticsearchPage() {
                 className="w-56"
               />
               <span className="text-[11px] text-content-faint">点击一行进入该索引的查询工作台</span>
+              <Button
+                size="small"
+                icon={<Plus className="h-3.5 w-3.5" />}
+                className="ml-auto"
+                onClick={() => setCreateVisible(true)}
+              >
+                新建索引
+              </Button>
             </div>
 
             <div className="mt-2 overflow-hidden rounded-lg border border-line">
@@ -408,55 +394,62 @@ export default function ElasticsearchPage() {
           </div>
         </div>
       ) : (
-        <JsonDocWorkbench
-        nodeLabel={selected || "选择索引"}
-        ready={Boolean(selected)}
-        notReadyHint="先在左侧选择索引"
-        editorValue={dsl}
-        onEditorChange={setDsl}
-        onRun={runSearch}
-        running={loading}
-        insertLabel="索引文档"
-        onInsert={() => setInsertVisible(true)}
-        docs={hits}
-        searched={searched}
-        emptyHint="写好 DSL 后点击查询"
-        onDelete={removeDoc}
-        editorHeight={220}
-        footer={
-          searched &&
-          result && (
-            <span>
-              命中 {totalValue ?? hits.length} 条，本次返回 {hits.length} 条（条数由 DSL 的 size
-              决定）
-            </span>
-          )
-        }
-        />
+        <EsDocWorkbench connId={connId} index={selected} onDocsChanged={loadMeta} />
       )}
 
       <Modal
-        open={insertVisible}
-        title="索引文档"
-        onCancel={() => setInsertVisible(false)}
+        open={createVisible}
+        title="新建索引"
+        onCancel={() => setCreateVisible(false)}
         footer={
           <div className="flex justify-end gap-2">
-            <Button onClick={() => setInsertVisible(false)}>取消</Button>
-            <Button type="primary" onClick={doInsert}>
-              索引
+            <Button onClick={() => setCreateVisible(false)}>取消</Button>
+            <Button type="primary" loading={creating} onClick={doCreateIndex}>
+              创建
             </Button>
           </div>
         }
-        width={720}
+        width={480}
       >
-        <Editor
-          height="300px"
-          language="json"
-          theme={editorDark ? "vs-dark" : "vs"}
-          value={insertDoc}
-          onChange={(v) => setInsertDoc(v ?? "{}")}
-          options={{ minimap: { enabled: false }, fontSize: 13 }}
-        />
+        <div className="space-y-3 pt-1">
+          <div>
+            <div className="mb-1 text-xs text-content-muted">索引名</div>
+            <Input
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="如 order-logs-2026.12"
+              onPressEnter={doCreateIndex}
+            />
+            <div className="mt-1 text-[11px] text-content-faint">
+              只能小写字母、数字、- _ .，且不能以 _ - + 开头
+            </div>
+          </div>
+          <div className="flex gap-3">
+            <div className="flex-1">
+              <div className="mb-1 text-xs text-content-muted">主分片</div>
+              <InputNumber
+                min={1}
+                max={64}
+                value={newShards}
+                onChange={(v) => setNewShards(v ?? 1)}
+                className="w-full"
+              />
+            </div>
+            <div className="flex-1">
+              <div className="mb-1 text-xs text-content-muted">副本</div>
+              <InputNumber
+                min={0}
+                max={16}
+                value={newReplicas}
+                onChange={(v) => setNewReplicas(v ?? 0)}
+                className="w-full"
+              />
+            </div>
+          </div>
+          <div className="text-[11px] text-content-faint">
+            单节点集群把副本设为 0，否则索引会一直是 yellow。
+          </div>
+        </div>
       </Modal>
     </DomainLayout>
   );

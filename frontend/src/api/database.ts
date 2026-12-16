@@ -530,3 +530,281 @@ export async function alterTable(
   );
   return data;
 }
+
+// ---- 表维护（优化 / 分析 / 检查 / 修复）----
+
+export interface MaintenanceOp {
+  key: string;
+  label: string;
+  /** 菜单上的补充说明 */
+  hint?: string;
+}
+
+export interface MaintenanceStatementResult {
+  sql: string;
+  columns: string[];
+  rows: unknown[][];
+  affected: number;
+  elapsedMs: number;
+  error?: string;
+}
+
+export interface MaintenanceResult {
+  statements: MaintenanceStatementResult[];
+  elapsedMs: number;
+}
+
+/** 当前连接支持的表维护操作（按方言能力返回，不支持的方言返回空数组）。 */
+export async function listMaintenanceOps(id: string): Promise<MaintenanceOp[]> {
+  const { data } = await http.get<{ ops: MaintenanceOp[] }>(
+    `/database/${id}/table/maintenance`
+  );
+  return data.ops ?? [];
+}
+
+/** 执行表维护操作。 */
+export async function maintainTable(
+  id: string,
+  schema: string,
+  table: string,
+  op: string
+): Promise<MaintenanceResult> {
+  const { data } = await http.post<MaintenanceResult>(`/database/${id}/table/maintain`, {
+    schema,
+    table,
+    op,
+  });
+  return data;
+}
+
+// ---- 权限管理 ----
+
+export interface Grantee {
+  name: string;
+  host?: string;
+  role?: boolean;
+  note?: string;
+}
+
+export interface Grant {
+  object: string;
+  privilege: string;
+  grantable: string;
+  grantor?: string;
+}
+
+export interface PrivilegeInfo {
+  grantees: Grantee[];
+  grants: Grant[];
+}
+
+/** 不传 grantee 时返回可授权的用户/角色列表；传了返回该对象的权限清单。 */
+export async function listPrivileges(
+  id: string,
+  grantee?: string,
+  host?: string
+): Promise<PrivilegeInfo> {
+  const { data } = await http.get<PrivilegeInfo>(`/database/${id}/privileges`, {
+    params: grantee ? { grantee, host } : undefined,
+  });
+  return { grantees: data.grantees ?? [], grants: data.grants ?? [] };
+}
+
+export interface GrantChangeReq {
+  grantee: string;
+  host?: string;
+  privilege: string;
+  database?: string;
+  schema?: string;
+  table?: string;
+  withGrant?: boolean;
+  revoke?: boolean;
+}
+
+/** 授予或回收权限（SQL 由后端生成并执行）。 */
+export async function changePrivilege(id: string, req: GrantChangeReq): Promise<string> {
+  const { data } = await http.post<{ sql: string }>(`/database/${id}/privileges`, req);
+  return data.sql;
+}
+
+// ---- ER 图 ----
+
+export interface ERColumn {
+  name: string;
+  dataType: string;
+  pk: boolean;
+  nullable: boolean;
+  comment?: string;
+}
+
+export interface ERTable {
+  schema: string;
+  name: string;
+  rows: number;
+  columns: ERColumn[];
+  empty?: boolean;
+}
+
+export interface ERRelation {
+  name: string;
+  fromTable: string;
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+}
+
+export interface ERDiagram {
+  schema: string;
+  dbType: string;
+  tables: ERTable[];
+  relations: ERRelation[];
+  truncated: boolean;
+}
+
+export async function getERDiagram(id: string, schema?: string): Promise<ERDiagram> {
+  const { data } = await http.get<ERDiagram>(`/database/${id}/er`, {
+    params: { schema: schema || "" },
+  });
+  return data;
+}
+
+// ---- 结构 / 数据同步 ----
+
+export interface TableRef {
+  schema: string;
+  table: string;
+}
+
+export interface DiffItem {
+  kind: "column" | "index" | "foreignKey";
+  action: "add" | "modify" | "drop";
+  name: string;
+  detail: string;
+}
+
+export interface CompareResult {
+  source: TableRef;
+  target: TableRef;
+  items: DiffItem[];
+  alter: TableAlterReq;
+  preview: string[];
+}
+
+export async function compareTables(
+  id: string,
+  source: TableRef,
+  target: TableRef,
+  dropExtra: boolean
+): Promise<CompareResult> {
+  const { data } = await http.post<CompareResult>(`/database/${id}/table/compare`, {
+    source,
+    target,
+    dropExtra,
+  });
+  return data;
+}
+
+export interface SyncDataResult {
+  read: number;
+  applied: number;
+  failed: number;
+  keyColumns: string[];
+  columns: string[];
+  elapsedMs: number;
+  dryRun: boolean;
+  preview: string[];
+  errors: string[];
+}
+
+export async function syncTableData(
+  id: string,
+  body: {
+    source: TableRef;
+    target: TableRef;
+    mode?: "upsert" | "insert";
+    keyColumns?: string[];
+    batchSize?: number;
+    maxRows?: number;
+    dryRun?: boolean;
+  }
+): Promise<SyncDataResult> {
+  const { data } = await http.post<SyncDataResult>(
+    `/database/${id}/table/sync-data`,
+    body,
+    { params: body.dryRun ? { dryRun: 1 } : undefined }
+  );
+  return data;
+}
+
+// ---- ER 图布局（存元数据库，按 连接 + 库.模式 唯一）----
+export interface ERLayoutPayload {
+  pos: Record<string, { x: number; y: number }>;
+  scale: number;
+  offset: { x: number; y: number };
+  savedAt?: string;
+}
+
+export interface ERLayoutResp {
+  schema: string;
+  layout: ERLayoutPayload | null;
+  updatedAt?: string;
+}
+
+export async function getERLayout(id: string, schema?: string): Promise<ERLayoutResp> {
+  const { data } = await http.get<ERLayoutResp>(`/database/${id}/er/layout`, {
+    params: schema ? { schema } : undefined,
+  });
+  return data;
+}
+
+export async function saveERLayout(
+  id: string,
+  layout: ERLayoutPayload,
+  schema?: string
+): Promise<{ schema: string; updatedAt: string }> {
+  const { data } = await http.put(`/database/${id}/er/layout`, { layout }, {
+    params: schema ? { schema } : undefined,
+  });
+  return data;
+}
+
+export async function resetERLayout(id: string, schema?: string): Promise<void> {
+  await http.delete(`/database/${id}/er/layout`, {
+    params: schema ? { schema } : undefined,
+  });
+}
+
+// ---- 数据库设计文档导出（md / html / docx）----
+export type SchemaDocFormat = "md" | "html" | "docx";
+
+export interface SchemaDocOptions {
+  format: SchemaDocFormat;
+  /** 不传表示整个库 */
+  schema?: string;
+  database?: string;
+}
+
+/** 下载设计文档：直接走 axios blob，文件名取后端 Content-Disposition。 */
+export async function downloadSchemaDoc(id: string, opts: SchemaDocOptions): Promise<string> {
+  const params: Record<string, string> = { format: opts.format };
+  if (opts.schema) params.schema = opts.schema;
+  if (opts.database) params.database = opts.database;
+  const res = await http.get<Blob>(`/database/${id}/schema-doc`, {
+    params,
+    responseType: "blob",
+    // 整库导出要逐表抓字段/索引/外键（达梦上百张表约 10~40s），
+    // 默认 30s 会超时，这里单独放宽到 5 分钟。
+    timeout: 300_000,
+  });
+  const cd = String(res.headers["content-disposition"] ?? "");
+  const m = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  const filename = m ? decodeURIComponent(m[1]) : `schema-doc.${opts.format}`;
+  const url = URL.createObjectURL(res.data);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  const tables = Number(res.headers["x-export-tables"] ?? 0);
+  return tables > 0 ? `${filename}（${tables} 张表）` : filename;
+}
