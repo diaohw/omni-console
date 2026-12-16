@@ -435,4 +435,33 @@ pre {
     background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
     background-size: 14px 14px;
   }
+
+  /* 工作台标签页：line 型 tabs 收成胶囊，选中用抬升底色 + 描边而不是下划线，
+     和左侧圆角卡片保持同一套圆角语言 */
+  .omni-tabs-pills > .ant-tabs-nav::before {
+    border-bottom-color: rgb(var(--color-line));
+  }
+  .omni-tabs-pills .ant-tabs-tab {
+    margin: 2px 2px 2px 0;
+    padding: 4px 10px;
+    border-radius: 7px;
+    transition:
+      background-color 120ms ease,
+      box-shadow 120ms ease;
+  }
+  .omni-tabs-pills .ant-tabs-tab:hover {
+    background-color: var(--hover-overlay);
+  }
+  .omni-tabs-pills .ant-tabs-tab.ant-tabs-tab-active {
+    background-color: rgb(var(--color-surface-panel));
+    box-shadow: inset 0 0 0 1px rgb(var(--color-line));
+  }
+  /* 选中项的文字要跟头部连接 tab 一致用正文色，否则选中了还是灰的 */
+  .omni-tabs-pills .ant-tabs-tab.ant-tabs-tab-active,
+  .omni-tabs-pills .ant-tabs-tab.ant-tabs-tab-active .ant-tabs-tab-btn {
+    color: rgb(var(--color-content));
+  }
+  .omni-tabs-pills .ant-tabs-ink-bar {
+    display: none;
+  }
 }

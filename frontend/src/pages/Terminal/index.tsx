@@ -154,7 +154,7 @@ export default function TerminalPage() {
           <Tabs
             // 让 tab 内容区撑满剩余高度：antd 默认内容区是 auto 高度，
             // 终端只按 xterm 初始行列占住上半屏，下面留一大片背景。
-            className="h-full min-h-0 [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-1 [&_.ant-tabs-body]:h-full [&_.ant-tabs-content]:h-full [&>.ant-tabs-content-holder]:min-h-0 [&>.ant-tabs-content-holder]:flex-1 [&_.ant-tabs-tabpane]:h-full"
+            className="omni-tabs-pills h-full min-h-0 [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-1 [&_.ant-tabs-body]:h-full [&_.ant-tabs-content]:h-full [&>.ant-tabs-content-holder]:min-h-0 [&>.ant-tabs-content-holder]:flex-1 [&_.ant-tabs-tabpane]:h-full"
             activeKey={activeKey}
             onChange={(k) => {
               setActiveKey(k);
