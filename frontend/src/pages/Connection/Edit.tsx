@@ -31,6 +31,7 @@ import BrandIcon from "../../components/ui/BrandIcon";
 import PageHeader from "../../components/ui/PageHeader";
 import { CATEGORY_OPTIONS } from "../../components/ui/typeMeta";
 import { cn } from "../../lib/cn";
+import { hostWithPorts } from "../../lib/connAddr";
 import type {
   AdvancedConfig,
   ConnConfig,
@@ -183,6 +184,8 @@ export default function ConnectionEditPage() {
     if (existing) {
       setForm({
         ...existing,
+        // Kafka 的老配置把端口存在 port 里，回填时并进地址，免得一进来就提示缺端口
+        host: existing.type === "kafka" ? hostWithPorts(existing.host, existing.port, ",") : existing.host,
         rememberPassword: existing.rememberPassword ?? true,
         readOnly: existing.readOnly ?? false,
         sshEnabled: existing.sshEnabled ?? !!existing.sshHost,
@@ -194,6 +197,7 @@ export default function ConnectionEditPage() {
   }, [existing]);
 
   const isDb = form.category === "database" || DB_TYPES.includes(form.type);
+  const isKafka = form.type === "kafka";
   // 非数据库类型里，除 SSH 本身外都支持 TLS 与 SSH 隧道（Redis / MongoDB / ES / Kafka / RabbitMQ / ZooKeeper）
   const hasNetTabs = !isDb && form.type !== "ssh";
   const typeLabel =
@@ -237,10 +241,30 @@ export default function ConnectionEditPage() {
     return d ? `连接失败：${d}` : "连接失败";
   };
 
+  /**
+   * Kafka 的端口写在每个 broker 地址里（表单不再单独给端口框），
+   * 所以少写端口必须在这里挡住：后端会退回补默认端口，从报错里根本看不出是漏写。
+   */
+  const kafkaHostError = () => {
+    if (!isKafka) return "";
+    const lacks = form.host
+      .split(/[,;，；\s]+/)
+      .filter(Boolean)
+      .filter((p) => !/^\[[^\]]*\]:\d+$/.test(p) && !/^[^:[\]]+:\d+$/.test(p));
+    return lacks.length
+      ? `每个 broker 都要带端口，例如 10.0.0.11:9092（缺端口：${lacks.join("、")}）`
+      : "";
+  };
+
   /** 测试连接：直接用当前表单（未保存也能测），失败原因原样展示 */
   const runTest = () => {
     if (!form.host.trim()) {
       message.warning("请先填写主机地址");
+      return;
+    }
+    const kerr = kafkaHostError();
+    if (kerr) {
+      message.warning(kerr);
       return;
     }
     setTesting(true);
@@ -268,6 +292,11 @@ export default function ConnectionEditPage() {
   const save = () => {
     if (!form.name.trim() || !form.host.trim()) {
       message.warning("请填写名称与主机地址");
+      return;
+    }
+    const kerr = kafkaHostError();
+    if (kerr) {
+      message.warning(kerr);
       return;
     }
     const isNew = !form.id;
@@ -328,8 +357,12 @@ export default function ConnectionEditPage() {
         description={
           <>
             {typeLabel}
-            <span className="mx-1.5 text-content-faint">·</span>
-            默认端口 {DEFAULT_PORT[form.type] ?? "—"}
+            {!isKafka && (
+              <>
+                <span className="mx-1.5 text-content-faint">·</span>
+                默认端口 {DEFAULT_PORT[form.type] ?? "—"}
+              </>
+            )}
             {isDb && (
               <>
                 <span className="mx-1.5 text-content-faint">·</span>
@@ -986,30 +1019,26 @@ function StandardForm({
         </Field>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Field
-          label={isKafka ? "Broker 地址（支持多个，逗号分隔）" : "主机"}
-          help={
-            isKafka
-              ? "集群填任意 2~3 个 broker 即可，例如 broker1,broker2,broker3（共用下方端口）；单个地址也可写成 host:port 覆盖端口。客户端不需要填 ZooKeeper。"
-              : undefined
-          }
-        >
+      {/* Kafka 的端口跟着每个 broker 走，不再单独留一个端口框：各 broker 端口本来就可能不同 */}
+      <div className={isKafka ? "grid grid-cols-1 gap-4" : "grid grid-cols-1 gap-4 sm:grid-cols-2"}>
+        <Field label={isKafka ? "Broker 地址" : "主机"}>
           <Input
             value={form.host}
-            placeholder={isKafka ? "broker1,broker2,broker3" : "127.0.0.1"}
+            placeholder={isKafka ? "10.0.0.11:9092,10.0.0.12:9093" : "127.0.0.1"}
             onChange={(e) => setForm((f) => ({ ...f, host: e.target.value }))}
           />
         </Field>
-        <Field label="端口">
-          <InputNumber
-            value={form.port}
-            min={1}
-            max={65535}
-            onChange={(v) => setForm((f) => ({ ...f, port: v ?? f.port }))}
-            style={{ width: "100%" }}
-          />
-        </Field>
+        {!isKafka && (
+          <Field label="端口">
+            <InputNumber
+              value={form.port}
+              min={1}
+              max={65535}
+              onChange={(v) => setForm((f) => ({ ...f, port: v ?? f.port }))}
+              style={{ width: "100%" }}
+            />
+          </Field>
+        )}
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
