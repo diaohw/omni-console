@@ -14,6 +14,7 @@ import { TabPaneContext } from "./TabPaneContext";
 import { getAuthMode } from "../../api/auth";
 import { hydratePrefs, PREF_KEYS, setPref } from "../../stores/prefsStore";
 import { useThemeStore } from "../../stores/themeStore";
+import { isThemeChoice } from "../../theme/palettes";
 import { useSettingsStore } from "../../stores/settingsStore";
 import type { NullDisplay } from "../../stores/settingsStore";
 
@@ -59,7 +60,8 @@ export default function AppLayout() {
   useEffect(() => {
     void hydratePrefs().then((v) => {
       const mode = v[PREF_KEYS.themeMode];
-      if (mode === "light" || mode === "dark" || mode === "system") {
+      // 旧版本存的是 light/dark/system，同样落在 isThemeChoice 的范围内
+      if (isThemeChoice(mode)) {
         useThemeStore.getState().setMode(mode);
       }
       const pageSize = Number(v[PREF_KEYS.pageSize]);

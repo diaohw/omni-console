@@ -1,61 +1,16 @@
 import { theme } from "antd";
 import type { ThemeConfig } from "antd";
+import { getPalette } from "./palettes";
+import type { ThemeId, ThemePalette } from "./palettes";
 
 /**
- * 两套主题（亮色 / 暗色）的 antd Design Token。
+ * 主题到 antd Design Token 的映射。
+ * 色值统一来自 palettes.ts，与 index.css 的 --color-* 变量严格同值。
  * 设计语言：Console —— 13px 基准、32px 控件、8px 圆角、1px 细边框分区，
- * 主色只承担交互态，不用大面积色块。与 index.css 的 --color-* 变量严格同值。
+ * 主色只承担交互态，不用大面积色块。
  */
 
-// ---- 暗色 ----
-const DARK = {
-  brand: "#3b82f6",
-  brandHover: "#60a5fa",
-  bgBase: "#080d16",
-  bgLayout: "#080d16",
-  bgContainer: "#0e1522",
-  bgElevated: "#162030",
-  border: "#1e2a3c",
-  borderSecondary: "#161f2e",
-  text: "#e2e8f0",
-  textSecondary: "#94a3b8",
-  textTertiary: "#718096",
-  textQuaternary: "#475569",
-  fillSecondary: "rgba(255,255,255,0.06)",
-  fillTertiary: "rgba(255,255,255,0.04)",
-  fillQuaternary: "rgba(255,255,255,0.025)",
-  tableHeader: "#111a29",
-  hoverBg: "rgba(59,130,246,0.09)",
-  success: "#10b981",
-  warning: "#f59e0b",
-  error: "#f87171",
-};
-
-// ---- 亮色 ----
-const LIGHT = {
-  brand: "#2563eb",
-  brandHover: "#3b82f6",
-  bgBase: "#f4f6fa",
-  bgLayout: "#f4f6fa",
-  bgContainer: "#ffffff",
-  bgElevated: "#ffffff",
-  border: "#e2e8f1",
-  borderSecondary: "#edf2f8",
-  text: "#0d1526",
-  textSecondary: "#42526e",
-  textTertiary: "#64748b",
-  textQuaternary: "#94a3b8",
-  fillSecondary: "rgba(15,23,42,0.055)",
-  fillTertiary: "rgba(15,23,42,0.035)",
-  fillQuaternary: "rgba(15,23,42,0.02)",
-  tableHeader: "#f7f9fc",
-  hoverBg: "rgba(37,99,235,0.045)",
-  success: "#059669",
-  warning: "#d97706",
-  error: "#dc2626",
-};
-
-function buildTokens(c: typeof DARK | typeof LIGHT) {
+function buildTokens(c: ThemePalette) {
   return {
     colorPrimary: c.brand,
     colorInfo: c.brand,
@@ -100,11 +55,11 @@ function buildTokens(c: typeof DARK | typeof LIGHT) {
   };
 }
 
-export function buildAntdTheme(dark: boolean): ThemeConfig {
-  const c = dark ? DARK : LIGHT;
+export function buildAntdTheme(id: ThemeId): ThemeConfig {
+  const c = getPalette(id);
 
   return {
-    algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
+    algorithm: c.dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
     token: buildTokens(c),
     components: {
       Layout: {
@@ -155,13 +110,13 @@ export function buildAntdTheme(dark: boolean): ThemeConfig {
       Input: {
         activeBorderColor: c.brand,
         hoverBorderColor: c.brandHover,
-        activeShadow: `0 0 0 3px ${dark ? "rgba(59,130,246,0.16)" : "rgba(37,99,235,0.12)"}`,
+        activeShadow: `0 0 0 3px ${c.ring}`,
         paddingInline: 10,
       },
       InputNumber: {
         activeBorderColor: c.brand,
         hoverBorderColor: c.brandHover,
-        activeShadow: `0 0 0 3px ${dark ? "rgba(59,130,246,0.16)" : "rgba(37,99,235,0.12)"}`,
+        activeShadow: `0 0 0 3px ${c.ring}`,
       },
       Select: {
         optionSelectedBg: c.fillSecondary,
@@ -197,7 +152,7 @@ export function buildAntdTheme(dark: boolean): ThemeConfig {
         lineHeightSM: 1.6,
       },
       Tooltip: {
-        colorBgSpotlight: dark ? "#1c2738" : "#0d1526",
+        colorBgSpotlight: c.tooltipBg,
         fontSize: 12,
         borderRadius: 6,
       },

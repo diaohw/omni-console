@@ -26,6 +26,9 @@ import {
 } from "lucide-react";
 import { App, Button, Checkbox, Input, Modal, Tabs } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
+import { useThemeStore } from "../../stores/themeStore";
+import { getPalette } from "../../theme/palettes";
+import { buildTerminalTheme } from "../../theme/terminalTheme";
 import {
   listFiles,
   readFile,
@@ -302,6 +305,8 @@ function TerminalView({ connId }: { connId: string }) {
   const [status, setStatus] = useState<"connecting" | "open" | "closed" | "failed">("connecting");
   const [attempt, setAttempt] = useState(0);
   const [left, setLeft] = useState(0);
+  const activeTheme = useThemeStore((s) => s.active);
+  const palette = getPalette(activeTheme);
   const [failMsg, setFailMsg] = useState("");
 
   const clearTimers = () => {
@@ -418,7 +423,8 @@ function TerminalView({ connId }: { connId: string }) {
       cursorBlink: true,
       fontSize: 14,
       fontFamily: "JetBrains Mono, Consolas, monospace",
-      theme: { background: "#0d0d0d", foreground: "#e6e6e6", cursor: "#366ef4" },
+      // 初始配色取当前主题；后续换肤由下面的 effect 直接改 options.theme 热更新
+      theme: buildTerminalTheme(getPalette(useThemeStore.getState().active)),
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -478,6 +484,13 @@ function TerminalView({ connId }: { connId: string }) {
     };
   }, [connect]);
 
+  // 换肤时热更新终端配色：xterm 支持直接替换 options.theme，不必重建实例（重建会丢会话缓冲）
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.theme = buildTerminalTheme(getPalette(activeTheme));
+  }, [activeTheme]);
+
   const tone =
     status === "open"
       ? "bg-success"
@@ -488,7 +501,11 @@ function TerminalView({ connId }: { connId: string }) {
           : "bg-warning";
 
   return (
-    <div className="relative h-full w-full rounded-lg bg-[#0d0d0d] p-2">
+    <div
+      className="relative h-full w-full rounded-lg border p-2"
+      // 浅色主题下终端底色和画布几乎同色，靠这条内描边把终端范围标出来
+      style={{ backgroundColor: palette.bgBase, borderColor: palette.border }}
+    >
       <div ref={boxRef} className="h-full w-full" />
       {status !== "open" && (
         <div className="absolute bottom-3 right-3 flex max-w-[80%] items-center gap-2 rounded-full border border-line bg-surface-panel/95 px-3 py-1.5 text-xs shadow-panel">

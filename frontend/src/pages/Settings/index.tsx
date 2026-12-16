@@ -1,12 +1,10 @@
 import { useEffect, useState } from "react";
-import { App, Button, Input, Segmented, Select, Tag } from "antd";
+import { App, Button, Input, Segmented, Select, Switch, Tag } from "antd";
 import {
   Palette,
   Table2,
   Info,
-  Monitor,
-  Sun,
-  Moon,
+  Check,
   Database,
   HardDrive,
   UsersRound,
@@ -20,7 +18,7 @@ import {
 import type { EngineSettings } from "../../api/settings";
 import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import { useThemeStore } from "../../stores/themeStore";
-import type { ThemeMode } from "../../stores/themeStore";
+import { THEMES, getPalette } from "../../theme/palettes";
 import {
   useSettingsStore,
   PAGE_SIZE_OPTIONS,
@@ -113,6 +111,8 @@ export default function SettingsPage() {
 
   const mode = useThemeStore((s) => s.mode);
   const setMode = useThemeStore((s) => s.setMode);
+  const active = useThemeStore((s) => s.active);
+  const activePalette = getPalette(active);
 
   const pageSize = useSettingsStore((s) => s.pageSize);
   const setPageSize = useSettingsStore((s) => s.setPageSize);
@@ -152,26 +152,85 @@ export default function SettingsPage() {
       <div className="min-h-0 flex-1 overflow-auto p-6">
         <div className="mx-auto max-w-3xl space-y-6">
           {tab === "appearance" && (
-            <Section title="外观" desc="选择界面的配色方案">
-              <Field label="主题">
-                <Segmented
-                  value={mode}
-                  onChange={(v) => setMode(v as ThemeMode)}
-                  options={[
-                    { label: "浅色", value: "light", icon: <Sun className="h-3.5 w-3.5" /> },
-                    { label: "深色", value: "dark", icon: <Moon className="h-3.5 w-3.5" /> },
-                    {
-                      label: "跟随系统",
-                      value: "system",
-                      icon: <Monitor className="h-3.5 w-3.5" />,
-                    },
-                  ]}
-                />
-              </Field>
-              <p className="text-xs text-content-faint">
-                选择「跟随系统」时，界面配色会随操作系统的深浅色设置自动切换。
-              </p>
-            </Section>
+            <>
+              <Section title="主题" desc="每套主题自带底色、边框与主色，点击即时生效">
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  {THEMES.map((t) => {
+                    const selected = mode === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setMode(t.id)}
+                        title={t.desc}
+                        className={`rounded-lg border p-2 text-left transition-colors ${
+                          selected
+                            ? "border-primary bg-primary-subtle"
+                            : "border-line bg-surface hover:bg-surface-raised"
+                        }`}
+                      >
+                        <span
+                          className="relative block h-12 w-full overflow-hidden rounded-md border border-line"
+                          style={{ background: t.preview[0] }}
+                        >
+                          <span
+                            className="absolute inset-y-0 left-0 w-4"
+                            style={{ background: t.preview[1], opacity: 0.9 }}
+                          />
+                          <span
+                            className="absolute left-6 top-2 h-1.5 w-12 rounded-full"
+                            style={{ background: t.preview[2] }}
+                          />
+                          <span
+                            className="absolute left-6 top-5 h-1 w-16 rounded-full"
+                            style={{ background: t.preview[2], opacity: 0.35 }}
+                          />
+                          <span
+                            className="absolute left-6 top-8 h-1 w-10 rounded-full"
+                            style={{ background: t.preview[2], opacity: 0.35 }}
+                          />
+                          {selected && (
+                            <span className="absolute right-1.5 top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-primary">
+                              <Check className="h-2.5 w-2.5 text-white" strokeWidth={3} />
+                            </span>
+                          )}
+                        </span>
+                        <span className="mt-1.5 flex items-baseline justify-between gap-1">
+                          <span
+                            className={`text-[13px] ${
+                              selected ? "font-medium text-primary" : "text-content"
+                            }`}
+                          >
+                            {t.name}
+                          </span>
+                          <span className="shrink-0 text-[10px] text-content-faint">
+                            {t.dark ? "深色" : "浅色"}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-xs text-content-faint">
+                  当前生效：{activePalette.name}。主题随账号偏好保存，换设备登录后保持一致。
+                </p>
+              </Section>
+
+              <Section
+                title="跟随系统"
+                desc="按操作系统的深浅色设置，在经典浅色与经典深色之间自动切换"
+              >
+                <Field label="跟随系统">
+                  <Switch
+                    checked={mode === "system"}
+                    onChange={(on) => setMode(on ? "system" : active)}
+                  />
+                </Field>
+                <p className="text-xs text-content-faint">
+                  开启后手动选择的主题会被暂时忽略；关闭时固定回当前的「{activePalette.name}」。
+                </p>
+              </Section>
+            </>
           )}
 
           {tab === "grid" && (

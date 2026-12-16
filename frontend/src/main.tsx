@@ -75,14 +75,16 @@ if (import.meta.env.DEV) {
 
 function Root() {
   const dark = useThemeStore((s) => s.dark);
+  const active = useThemeStore((s) => s.active);
   const mode = useThemeStore((s) => s.mode);
   const setMode = useThemeStore((s) => s.setMode);
 
   React.useEffect(() => {
     const el = document.documentElement;
-    el.dataset.theme = dark ? "dark" : "light";
+    // 主题 id 直接落到 data-theme，index.css 为每套主题准备了同名变量块
+    el.dataset.theme = active;
     el.style.colorScheme = dark ? "dark" : "light";
-  }, [dark]);
+  }, [active, dark]);
 
   // 跟随系统时监听系统主题变化
   React.useEffect(() => {
@@ -115,7 +117,7 @@ function Root() {
   }, [dark]);
 
   return (
-    <ConfigProvider locale={zhCN} theme={buildAntdTheme(dark)}>
+    <ConfigProvider locale={zhCN} theme={buildAntdTheme(active)}>
       <AntApp>
         <ToastBridge />
         <QueryClientProvider client={queryClient}>
