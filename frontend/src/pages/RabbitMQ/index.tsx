@@ -81,6 +81,7 @@ export default function RabbitMQPage() {
 
       <div className="min-h-0 flex-1 overflow-auto p-4">
         <Tabs
+          className="omni-tabs-pills"
           activeKey={tab}
           onChange={(v) => setTab(v)}
           items={[
