@@ -17,12 +17,12 @@
 
 ```bash
 # 1. 构建（仓库根目录）
-docker build -t omni-console:0.7.0 \
+docker build -t omni-console:0.7.2 \
   --build-arg ADMIN_USER=admin \
   --build-arg ADMIN_PASSWORD='ChangeMe#2026' .
 
 # 国内网络建议加镜像站，否则 npm / go 拉依赖会很慢
-docker build -t omni-console:0.7.0 \
+docker build -t omni-console:0.7.2 \
   --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
   --build-arg GOPROXY=https://goproxy.cn,direct \
   --build-arg ADMIN_PASSWORD='ChangeMe#2026' .
@@ -33,7 +33,7 @@ docker run -d --name omni-console \
   -e OMNI_MASTER_KEY="$(openssl rand -hex 32)" \
   -e OMNI_ADMIN_PASSWORD='ChangeMe#2026' \
   -v omni-data:/data \
-  omni-console:0.7.0
+  omni-console:0.7.2
 ```
 
 打开 `http://127.0.0.1:18000/` → 跳登录页 → 用 `admin / ChangeMe#2026` 登录。
@@ -47,7 +47,26 @@ export OMNI_ADMIN_PASSWORD='ChangeMe#2026'
 docker compose up -d --build
 ```
 
-## 必须知道的四件事
+### 多架构：x86 服务器 / Apple Silicon / ARM 服务器
+
+镜像是 **Linux 镜像**。Windows 和 macOS 上由 Docker Desktop 提供 Linux 容器运行时，所以“全平台”的做法是同一份 Dockerfile 构建 `linux/amd64` + `linux/arm64` 两种架构，Docker Desktop 和各服务器按自身架构自动挑：
+
+```bash
+docker buildx create --use --name omni-builder   # 一次性；Docker Desktop 自带，可跳过
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+  --build-arg GOPROXY=https://goproxy.cn,direct \
+  --build-arg ADMIN_PASSWORD='ChangeMe#2026' \
+  -t your-registry/omni-console:0.7.2 --push .
+```
+
+- 两个构建阶段固定在 `--platform=$BUILDPLATFORM`，运行时层同样在构建平台上装配好再 `COPY` 过去（证书、时区、账户都是数据），Go 用 `TARGETARCH` 交叉编译，所以**整个多架构构建不需要 QEMU**：普通 amd64 机器就能直接产出 arm64 镜像（已实测 `arch=arm64` 产物）。
+- 只在本机用就直接 `docker build -t omni-console:0.7.2 .`，默认 amd64。
+- 多架构产物必须 `--push` 到 registry（或 `--output type=oci`）；`--load` 只能装单个架构进本地镜像库。
+- 在 amd64 机器上 `--platform linux/arm64 --load` 能构建出 arm64 镜像，但**跑不起来**（exec format error）：运行需要 ARM 机器或 qemu binfmt，这和“能不能构建”是两件事。
+- 不需要 `windows/amd64` 容器镜像：Windows 上跑的就是 Docker Desktop 的 Linux 容器，同一个镜像直接可用。
+
+## 必须知道的五件事
 
 **1. `OMNI_MASTER_KEY` 一旦定下就不能换。** 连接密码用 AES-256-GCM 加密后存库，密钥由这个值 SHA-256 派生（`engine/internal/conn/crypto.go`）。换掉它，已保存的密码全部解不开，表现为连接测试突然失败、密码看着像空。镜像里给了默认值 `omni-console`，**仅供试跑**，正式部署务必覆盖：默认值是公开的，等于没加密。
 
@@ -67,8 +86,14 @@ docker compose up -d --build
 ```bash
 docker run -d --name omni-console -p 18000:18000 \
   -e OMNI_MASTER_KEY=... -v omni-data:/data \
-  omni-console:0.7.0 -mode standalone
+  omni-console:0.7.2 -mode standalone
 ```
+
+**5. 重启不掉线。** 登录会话（token）和账号一起落在元数据库里，`docker restart`、升级镜像、宿主机重启之后浏览器**不用重新登录**，只要 token 没到期：
+
+- 默认 30 天有效期，滑动续期（每次使用把到期时间往后推，剩余不足一半时续满），`-e OMNI_SESSION_TTL_HOURS=720` 可改；
+- 退出登录、改密码、删账号都会立即吊销对应会话，而且是**同步删库** —— 刚点完退出就被重启，token 也不会“复活”；
+- 多实例共享同一个 PostgreSQL 元数据库时会话天然共享：在一个实例登录，负载均衡到另一个实例照样认。
 
 ## 账号与权限
 
@@ -89,7 +114,7 @@ docker run -d --name omni-console -p 18000:18000 \
 docker run -d --name omni-console \
   -p 18000:18000 \
   -e OMNI_MASTER_KEY=... \
-  omni-console:0.7.0 \
+  omni-console:0.7.2 \
   -mode cluster -addr :18000 \
   -store postgres \
   -store-dsn "host=pg.internal port=5432 user=omni password=xxx dbname=omni_console sslmode=disable"

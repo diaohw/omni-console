@@ -31,7 +31,7 @@ ARG RUNTIME_IMAGE=alpine:3.21
 # ---------------------------------------------------------------------------
 # 1) 前端：产出 frontend/dist
 # ---------------------------------------------------------------------------
-FROM ${NODE_IMAGE} AS web
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
 
 WORKDIR /src/frontend
 
@@ -49,7 +49,7 @@ RUN npm run build && test -f dist/index.html
 # ---------------------------------------------------------------------------
 # 2) 引擎：静态编译 + 前端 embed
 # ---------------------------------------------------------------------------
-FROM ${GO_IMAGE} AS engine
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS engine
 
 WORKDIR /src/engine
 
@@ -63,6 +63,14 @@ ARG ADMIN_PASSWORD=admin123
 ENV CGO_ENABLED=0
 ENV GOOS=linux
 ENV GOFLAGS=-trimpath
+
+# 目标架构由 buildx 注入：
+#   docker buildx build --platform linux/amd64,linux/arm64 ...
+# 直接 docker build（单架构）时 TARGETARCH 回退到 amd64。
+# arm64 覆盖 Apple Silicon（M 系列 Mac）与 ARM 服务器；
+# amd64 覆盖 x86 服务器、Intel Mac、Windows（Docker Desktop 默认）。
+ARG TARGETARCH=amd64
+ENV GOARCH=${TARGETARCH}
 ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY}
 
@@ -84,15 +92,36 @@ RUN go build -ldflags "-s -w \
 
 # ---------------------------------------------------------------------------
 # 3) 运行时
+#
+# 注意这一层的写法：不是直接在目标架构镜像里 RUN，而是先在**构建平台**
+# （--platform=$BUILDPLATFORM，即本机 amd64）上把要用的东西装配好，再 COPY 进目标镜像。
+# 原因：在 amd64 机器上构建 linux/arm64 时，对 arm64 基础镜像执行 RUN 需要 QEMU(binfmt)；
+# ca-certificates / tzdata 都是架构无关的数据，先装配再拷过去，
+# 就能「一条命令产出 amd64 + arm64，且不需要 QEMU」。
 # ---------------------------------------------------------------------------
-FROM ${RUNTIME_IMAGE}
+FROM --platform=$BUILDPLATFORM ${RUNTIME_IMAGE} AS runtime-prep
 
 RUN apk add --no-cache ca-certificates tzdata \
- && addgroup -g 10001 -S omni \
- && adduser -u 10001 -S -G omni -h /data -s /sbin/nologin omni \
- && mkdir -p /data \
- && chown -R omni:omni /data
+ && mkdir -p /rootfs/data \
+ && cp /etc/passwd /etc/group /etc/shadow /rootfs/
+RUN echo 'omni:x:10001:10001:omni:/data:/sbin/nologin' >> /rootfs/passwd \
+ && echo 'omni:x:10001:' >> /rootfs/group \
+ && echo 'omni:!::0:::::' >> /rootfs/shadow \
+ && chown -R 10001:10001 /rootfs/data
 
+FROM ${RUNTIME_IMAGE}
+
+# 证书与时区（数据文件，架构无关）
+COPY --from=runtime-prep /etc/ssl /etc/ssl
+COPY --from=runtime-prep /etc/ca-certificates /etc/ca-certificates
+COPY --from=runtime-prep /usr/share/ca-certificates /usr/share/ca-certificates
+COPY --from=runtime-prep /usr/share/zoneinfo /usr/share/zoneinfo
+# 运行账户：uid/gid 10001 的 omni，家目录 /data（保留属主）
+COPY --from=runtime-prep /rootfs/passwd /etc/passwd
+COPY --from=runtime-prep /rootfs/group /etc/group
+COPY --from=runtime-prep /rootfs/shadow /etc/shadow
+# /data 必须属于运行账户（COPY 默认会变成 root:root，程序就写不进 SQLite）
+COPY --from=runtime-prep --chown=10001:10001 /rootfs/data /data
 COPY --from=engine /out/omni-engine /usr/local/bin/omni-engine
 
 # XDG_CONFIG_HOME 决定 config.ini 与 SQLite 文件的落点：

@@ -34,7 +34,7 @@ import (
 )
 
 // Run 初始化引擎（存储、能力域、连接服务、HTTP API）并阻塞启动。
-// storeDriver: sqlite | postgres；storeDSN: 对应连接串 / 文件路径。
+// storeDriver: sqlite | postgres | mysql；storeDSN: 对应连接串 / 文件路径。
 func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
 	// 初始化雪花 ID 生成器（worker 由配置指定，多实例必须各不相同）
 	if idErr := idgen.Init(workerID); idErr != nil {
@@ -149,8 +149,10 @@ func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
 		if spa, spaErr := web.Handler(); spaErr == nil {
 			apiHandler := handler
 			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				// /api 走 REST，/ws 走 WebSocket（终端、SQL 语言服务），其余交给 SPA
-				if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+				// /api 走 REST，/ws 走 WebSocket（终端、SQL 语言服务），其余交给 SPA。
+				// /healthz 必须走后端：落到 SPA 就会返回 index.html，
+				// 容器健康检查永远 200，进程假死也判不出来。
+				if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") || r.URL.Path == "/healthz" {
 					apiHandler.ServeHTTP(w, r)
 					return
 				}
