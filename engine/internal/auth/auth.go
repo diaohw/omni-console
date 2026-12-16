@@ -1,5 +1,5 @@
 // Package auth 提供多用户登录、token 会话与审计日志。
-// 用户与审计日志持久化到 store（SQLite），登录 token 为会话级（内存）。
+// 用户、会话与审计日志都持久化到 store：引擎/容器重启后登录态不丢。
 package auth
 
 import (
@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,20 +58,44 @@ type AuditEntry struct {
 	Detail string `json:"detail"`
 }
 
+// sessionEntry 内存里的会话缓存（库中有权威副本）。
+type sessionEntry struct {
+	username  string
+	expiresAt int64 // unix 秒
+}
+
 // Service 鉴权服务。
 type Service struct {
 	mu     sync.RWMutex
 	store  store.Store
-	tokens map[string]string // token -> username（会话级，内存）
+	tokens map[string]sessionEntry
+	ttl    time.Duration
+}
+
+// DefaultSessionTTL 会话默认有效期（30 天）。
+const DefaultSessionTTL = 720 * time.Hour
+
+// sessionTTL 会话有效期：环境变量 OMNI_SESSION_TTL_HOURS（小时）> 默认 30 天。
+func sessionTTL() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("OMNI_SESSION_TTL_HOURS"))
+	if raw != "" {
+		if h, err := strconv.Atoi(raw); err == nil && h > 0 {
+			return time.Duration(h) * time.Hour
+		}
+	}
+	return DefaultSessionTTL
 }
 
 // NewService 构造鉴权服务；若用户表为空则写入默认 admin 用户。
 func NewService(st store.Store) *Service {
 	s := &Service{
 		store:  st,
-		tokens: map[string]string{},
+		tokens: map[string]sessionEntry{},
+		ttl:    sessionTTL(),
 	}
 	s.ensureAdmin()
+	// 启动时清掉过期会话，避免表无限增长
+	_ = st.PurgeExpiredSessions(time.Now().Unix())
 	return s
 }
 
@@ -102,10 +127,20 @@ func (s *Service) Login(username, password string) (string, *User, error) {
 		return "", nil, errInvalidLogin
 	}
 	token := newID()
+	now := time.Now()
+	expires := now.Add(s.ttl).Unix()
 	s.mu.Lock()
-	s.tokens[token] = username
+	s.tokens[token] = sessionEntry{username: username, expiresAt: expires}
 	s.mu.Unlock()
-	_ = s.store.AppendAudit(&store.AuditRecord{Time: time.Now().Unix(), User: username, Action: "login", Detail: username})
+	// 落库：重启后还能用同一个 token 继续访问
+	_ = s.store.SaveSession(&store.SessionRecord{
+		Token:     token,
+		Username:  username,
+		CreatedAt: now.Unix(),
+		ExpiresAt: expires,
+		LastSeen:  now.Unix(),
+	})
+	_ = s.store.AppendAudit(&store.AuditRecord{Time: now.Unix(), User: username, Action: "login", Detail: username})
 	return token, &User{
 		ID:        rec.ID,
 		Username:  rec.Username,
@@ -115,11 +150,78 @@ func (s *Service) Login(username, password string) (string, *User, error) {
 }
 
 // Validate 校验 token，返回用户名。
+// 内存命中走缓存；未命中（进程刚重启、或多实例共享库）回落到库，命中后回填缓存。
 func (s *Service) Validate(token string) (string, bool) {
+	if token == "" {
+		return "", false
+	}
+	now := time.Now().Unix()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	u, ok := s.tokens[token]
-	return u, ok
+	e, cached := s.tokens[token]
+	s.mu.RUnlock()
+	if cached {
+		if e.expiresAt <= now {
+			s.forget(token)
+			return "", false
+		}
+		s.maybeRenew(token, e.username, e.expiresAt, now)
+		return e.username, true
+	}
+
+	rec, err := s.store.GetSession(token)
+	if err != nil || rec == nil {
+		return "", false
+	}
+	if rec.ExpiresAt <= now {
+		_ = s.store.DeleteSession(token)
+		return "", false
+	}
+	// 账号可能已被删除，会话随之作废
+	if _, err := s.store.GetUser(rec.Username); err != nil {
+		_ = s.store.DeleteSession(token)
+		return "", false
+	}
+	s.mu.Lock()
+	s.tokens[token] = sessionEntry{username: rec.Username, expiresAt: rec.ExpiresAt}
+	s.mu.Unlock()
+	s.maybeRenew(token, rec.Username, rec.ExpiresAt, now)
+	return rec.Username, true
+}
+
+// maybeRenew 滑动续期：剩余不足一半有效期时续到 now+ttl。
+// 这样常登录的用户不会因为 30 天到期被踢，长期不用的会话会自然过期。
+func (s *Service) maybeRenew(token, username string, expiresAt, now int64) {
+	half := int64(s.ttl.Seconds()) / 2
+	if expiresAt-now > half {
+		return
+	}
+	expires := now + int64(s.ttl.Seconds())
+	s.mu.Lock()
+	s.tokens[token] = sessionEntry{username: username, expiresAt: expires}
+	s.mu.Unlock()
+	// 同步写库：续期很稀疏（每半个 TTL 一次），同步更可靠
+	_ = s.store.TouchSession(token, now, expires)
+}
+
+// forget 清掉一个会话（缓存 + 库）。
+// 同步删库：退出登录后立刻重启/被杀进程，也不能留下仍然可用的 token。
+func (s *Service) forget(token string) {
+	s.mu.Lock()
+	delete(s.tokens, token)
+	s.mu.Unlock()
+	_ = s.store.DeleteSession(token)
+}
+
+// dropSessions 让某账号的全部会话立即失效（改密码、删账号时踢下线）。
+func (s *Service) dropSessions(username string) {
+	s.mu.Lock()
+	for tok, e := range s.tokens {
+		if e.username == username {
+			delete(s.tokens, tok)
+		}
+	}
+	s.mu.Unlock()
+	_ = s.store.DeleteUserSessions(username)
 }
 
 // CurrentUser 由 token 反查用户（含角色），供接口鉴权使用。
@@ -137,9 +239,7 @@ func (s *Service) CurrentUser(token string) (*User, bool) {
 
 // Logout 注销 token。
 func (s *Service) Logout(token string) {
-	s.mu.Lock()
-	delete(s.tokens, token)
-	s.mu.Unlock()
+	s.forget(token)
 }
 
 // ListUsers 返回用户列表。
@@ -206,7 +306,12 @@ func (s *Service) DeleteUser(username, operator string) error {
 			return errors.New("至少要保留一个管理员")
 		}
 	}
-	return s.store.DeleteUser(username)
+	if err := s.store.DeleteUser(username); err != nil {
+		return err
+	}
+	// 账号没了，它已签发的会话也要立刻失效（否则 token 还能用到过期）
+	s.dropSessions(username)
+	return nil
 }
 
 // SetRole 调整角色：始终保留至少一个管理员。
@@ -244,7 +349,12 @@ func (s *Service) SetPassword(username, password string) error {
 		return err
 	}
 	rec.PasswordHash = string(hash)
-	return s.store.SaveUser(rec)
+	if err := s.store.SaveUser(rec); err != nil {
+		return err
+	}
+	// 密码变了，旧会话全部作废（含管理员重置他人密码、自己改密码）
+	s.dropSessions(username)
+	return nil
 }
 
 // ChangePassword 修改自己的密码，需要校验旧密码。

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { App, Button, Input, Modal, Select, Table, Tag } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { KeyRound, Plus, ShieldCheck, Trash2, UserRound } from "lucide-react";
@@ -17,9 +18,11 @@ const roleLabel = (r: string) => (r === "admin" ? "管理员" : "普通用户");
 
 export default function AccountsPane() {
   const { message, modal } = App.useApp();
+  const navigate = useNavigate();
   const user = useAuthStore((s) => s.user);
   const refresh = useAuthStore((s) => s.refresh);
   const setUser = useAuthStore((s) => s.setUser);
+  const clearAuth = useAuthStore((s) => s.clear);
 
   const isAdmin = user?.role === "admin";
 
@@ -98,11 +101,14 @@ export default function AccountsPane() {
     if (selfPass !== selfPass2) return message.warning("两次输入的新密码不一致");
     changePassword(oldPass, selfPass)
       .then(() => {
-        message.success("密码已修改，下次登录请使用新密码");
+        message.success("密码已修改，请用新密码重新登录");
         setSelfOpen(false);
         setOldPass("");
         setSelfPass("");
         setSelfPass2("");
+        // 密码变更会让该账号全部会话失效，这里主动清本地 token 回登录页
+        clearAuth();
+        navigate("/login", { replace: true });
       })
       .catch((e) => message.error(e?.response?.data?.error || "修改失败"));
   };

@@ -105,3 +105,14 @@ CREATE TABLE IF NOT EXISTS user_pref (
     updated_at BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, key)
 );
+
+-- ---------- 登录会话（持久化；进程/容器重启后仍保持登录）----------
+CREATE TABLE IF NOT EXISTS session (
+    token      TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_session_expires ON session(expires_at);
+CREATE INDEX IF NOT EXISTS idx_session_user    ON session(username);

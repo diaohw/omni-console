@@ -108,6 +108,26 @@ func (s *Swappable) DeleteUser(username string) error {
 	return s.Current().DeleteUser(username)
 }
 
+func (s *Swappable) SaveSession(r *SessionRecord) error { return s.Current().SaveSession(r) }
+
+func (s *Swappable) GetSession(token string) (*SessionRecord, error) {
+	return s.Current().GetSession(token)
+}
+
+func (s *Swappable) TouchSession(token string, lastSeen, expiresAt int64) error {
+	return s.Current().TouchSession(token, lastSeen, expiresAt)
+}
+
+func (s *Swappable) DeleteSession(token string) error { return s.Current().DeleteSession(token) }
+
+func (s *Swappable) DeleteUserSessions(username string) error {
+	return s.Current().DeleteUserSessions(username)
+}
+
+func (s *Swappable) PurgeExpiredSessions(now int64) error {
+	return s.Current().PurgeExpiredSessions(now)
+}
+
 func (s *Swappable) ListAudits() ([]*AuditRecord, error) {
 	return s.Current().ListAudits()
 }

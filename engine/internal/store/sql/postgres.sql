@@ -115,3 +115,18 @@ COMMENT ON COLUMN user_pref.user_id    IS '账号名；单机/桌面模式固定
 COMMENT ON COLUMN user_pref.key        IS '偏好键，如 theme.mode / grid.pageSize';
 COMMENT ON COLUMN user_pref.value      IS '偏好值（JSON 编码后的文本）';
 COMMENT ON COLUMN user_pref.updated_at IS '最后写入时间（unix 秒）';
+
+CREATE TABLE IF NOT EXISTS session (
+    token      TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    last_seen  BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_session_expires ON session(expires_at);
+CREATE INDEX IF NOT EXISTS idx_session_user    ON session(username);
+COMMENT ON TABLE  session            IS '登录会话：token 持久化，进程/容器重启后登录态不丢';
+COMMENT ON COLUMN session.token      IS '会话 token（Authorization: Bearer <token>）';
+COMMENT ON COLUMN session.username   IS '所属账号';
+COMMENT ON COLUMN session.expires_at IS '过期时间（unix 秒）';
+COMMENT ON COLUMN session.last_seen  IS '最近一次使用时间（unix 秒）';
