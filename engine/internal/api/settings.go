@@ -76,7 +76,8 @@ func (h *SettingsHandler) toDTO(cfg *config.Config) EngineSettingsDTO {
 		DSN:      cfg.Store.DSN,
 
 		CurrentDriver: h.curDriver,
-		CurrentTarget: h.curTarget,
+		// 连接串含主机/账号/口令，不通过接口暴露；currentTarget 保留字段以兼容前端
+		CurrentTarget: "",
 		ConfigPath:    h.configPath,
 	}
 }

@@ -15,12 +15,73 @@ import (
 const (
 	DriverSQLite   = "sqlite"
 	DriverPostgres = "postgres"
+	DriverMySQL    = "mysql"
 )
 
-// SQLStore 基于 database/sql 的通用元数据存储实现（SQLite / PostgreSQL）。
+// SQLStore 基于 database/sql 的通用元数据存储实现（SQLite / PostgreSQL / MySQL）。
 type SQLStore struct {
 	db     *sql.DB
 	driver string
+}
+
+// q 按方言引用标识符：MySQL 用反引号，PostgreSQL / SQLite 用双引号。
+func (s *SQLStore) q(name string) string {
+	if s.driver == DriverMySQL {
+		return "`" + name + "`"
+	}
+	return `"` + name + `"`
+}
+
+// isMySQL 判断当前方言是否为 MySQL。
+func (s *SQLStore) isMySQL() bool { return s.driver == DriverMySQL }
+
+// setAssign 生成 upsert 冲突后的列赋值片段：MySQL 用 VALUES(col)，其余用 excluded.col。
+func (s *SQLStore) setAssign(col string) string {
+	quoted := s.q(col)
+	if s.isMySQL() {
+		return quoted + "=VALUES(" + quoted + ")"
+	}
+	return quoted + "=excluded." + quoted
+}
+
+// onConflict 生成 upsert 的冲突处理子句：MySQL 为 ON DUPLICATE KEY UPDATE，其余为 ON CONFLICT ... DO UPDATE SET。
+func (s *SQLStore) onConflict(conflictCols, setCols []string) string {
+	sets := make([]string, len(setCols))
+	for i, c := range setCols {
+		sets[i] = s.setAssign(c)
+	}
+	if s.isMySQL() {
+		return "ON DUPLICATE KEY UPDATE " + strings.Join(sets, ", ")
+	}
+	quoted := make([]string, len(conflictCols))
+	for i, c := range conflictCols {
+		quoted[i] = s.q(c)
+	}
+	return "ON CONFLICT(" + strings.Join(quoted, ", ") + ") DO UPDATE SET " + strings.Join(sets, ", ")
+}
+
+// ignorePrefix 幂等插入的前缀：SQLite INSERT OR IGNORE，MySQL INSERT IGNORE，PostgreSQL 用普通 INSERT。
+func (s *SQLStore) ignorePrefix() string {
+	switch s.driver {
+	case DriverSQLite:
+		return "INSERT OR IGNORE INTO"
+	case DriverMySQL:
+		return "INSERT IGNORE INTO"
+	default:
+		return "INSERT INTO"
+	}
+}
+
+// ignoreTail 幂等插入的尾部冲突处理：PostgreSQL 补 ON CONFLICT ... DO NOTHING，其余为空。
+func (s *SQLStore) ignoreTail(conflictCols []string) string {
+	if s.isMySQL() || s.driver == DriverSQLite {
+		return ""
+	}
+	quoted := make([]string, len(conflictCols))
+	for i, c := range conflictCols {
+		quoted[i] = s.q(c)
+	}
+	return "ON CONFLICT(" + strings.Join(quoted, ", ") + ") DO NOTHING"
 }
 
 // fix 把通用占位符 ? 转换为目标驱动的占位符（PostgreSQL 用 $1, $2 ...）。
@@ -68,8 +129,11 @@ func OpenSQLite(path string) (*SQLStore, error) {
 }
 
 func (s *SQLStore) migrate() error {
-	if s.driver == DriverPostgres {
+	switch s.driver {
+	case DriverPostgres:
 		return s.migratePostgres()
+	case DriverMySQL:
+		return s.migrateMySQL()
 	}
 	ddl, err := storesql.Load(s.driver)
 	if err != nil {
@@ -166,10 +230,38 @@ WHERE group_id = ''`, DefaultGroupID)
 // ensureDefaultGroup 确保默认分组存在（根级）。
 func (s *SQLStore) ensureDefaultGroup() error {
 	now := time.Now().UTC().Format(timeLayout)
-	_, err := s.Exec(
-		`INSERT OR IGNORE INTO connection_group (id, parent_id, name, created_at, updated_at) VALUES (?, '', ?, ?, ?)`,
-		DefaultGroupID, DefaultGroupName, now, now)
+	q := s.ignorePrefix() + ` connection_group (id, parent_id, name, created_at, updated_at) VALUES (?, '', ?, ?, ?) ` +
+		s.ignoreTail([]string{"id"})
+	_, err := s.Exec(q, DefaultGroupID, DefaultGroupName, now, now)
 	return err
+}
+
+// migrateMySQL MySQL 建表（结构与 SQLite / PostgreSQL 对齐，语法适配）。
+func (s *SQLStore) migrateMySQL() error {
+	ddl, err := storesql.Load("mysql")
+	if err != nil {
+		return err
+	}
+	// go-sql-driver 默认不允许多语句，按分号逐条执行（忽略空语句与注释行）
+	for _, stmt := range strings.Split(ddl, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := s.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	// 老库平滑升级：列已存在时忽略错误（CREATE TABLE IF NOT EXISTS 不会补列）
+	_, _ = s.Exec("ALTER TABLE db_connection ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
+	_, _ = s.Exec("ALTER TABLE connection ADD COLUMN ssl_json TEXT NOT NULL DEFAULT '{}'")
+	_, _ = s.Exec("ALTER TABLE connection_group ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN database_name TEXT NOT NULL DEFAULT ''")
+	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN result TEXT NOT NULL DEFAULT ''")
+	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN db_type TEXT NOT NULL DEFAULT ''")
+	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN before_json TEXT NOT NULL DEFAULT ''")
+	_, _ = s.Exec("ALTER TABLE ddl_history ADD COLUMN after_json TEXT NOT NULL DEFAULT ''")
+	return s.ensureDefaultGroup()
 }
 
 // migrateGroupTree 将旧版平铺分组表（无 parent_id、name 全局唯一）重建为树形结构。
@@ -210,11 +302,13 @@ SELECT id, '', name, created_at, updated_at FROM connection_group_old`); err != 
 	return err
 }
 
-// user 是 PostgreSQL 保留字（等价 current_user），必须加双引号，SQLite 同样支持。
-const connColumns = `id,name,category,type,host,port,"user",password_enc,database,group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,created_at,updated_at`
+// user 是保留字，必须按方言引用（PG/SQLite 双引号，MySQL 反引号）。
+func (s *SQLStore) connColumns() string {
+	return "id,name,category,type,host,port," + s.q("user") + ",password_enc," + s.q("database") + ",group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,created_at,updated_at"
+}
 
 func (s *SQLStore) ListConnections() ([]*ConnRecord, error) {
-	rows, err := s.Query("SELECT " + connColumns + " FROM connection ORDER BY created_at")
+	rows, err := s.Query("SELECT " + s.connColumns() + " FROM connection ORDER BY created_at")
 	if err != nil {
 		return nil, err
 	}
@@ -232,23 +326,19 @@ func (s *SQLStore) ListConnections() ([]*ConnRecord, error) {
 }
 
 func (s *SQLStore) GetConnection(id string) (*ConnRecord, error) {
-	row := s.QueryRow("SELECT "+connColumns+" FROM connection WHERE id = ?", id)
+	row := s.QueryRow("SELECT "+s.connColumns()+" FROM connection WHERE id = ?", id)
 	return scanConn(row)
 }
 
 func (s *SQLStore) SaveConnection(r *ConnRecord) error {
-	const upsert = `
-INSERT INTO connection (id,name,category,type,host,port,"user",password_enc,database,group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,created_at,updated_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET
-    name=excluded.name, category=excluded.category, type=excluded.type,
-    host=excluded.host, port=excluded.port,
-    "user"=excluded."user", password_enc=excluded.password_enc, database=excluded.database,
-    group_id=excluded.group_id, group_name=excluded.group_name,
-    tags_json=excluded.tags_json, extra_json=excluded.extra_json,
-    ssh_host=excluded.ssh_host, ssh_port=excluded.ssh_port, ssh_user=excluded.ssh_user, ssh_pass=excluded.ssh_pass,
-    ssl_json=excluded.ssl_json,
-    updated_at=excluded.updated_at`
+	cols := "id,name,category,type,host,port," + s.q("user") + ",password_enc," + s.q("database") + ",group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,created_at,updated_at"
+	placeholders := "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
+	upsert := `INSERT INTO connection (` + cols + `) VALUES (` + placeholders + `) ` +
+		s.onConflict([]string{"id"}, []string{
+			"name", "category", "type", "host", "port", "user", "password_enc", "database",
+			"group_id", "group_name", "tags_json", "extra_json", "ssh_host", "ssh_port",
+			"ssh_user", "ssh_pass", "ssl_json", "updated_at",
+		})
 	_, err := s.Exec(upsert,
 		r.ID, r.Name, r.Category, r.Type, r.Host, r.Port, r.User, r.PasswordEnc, r.Database, r.GroupID,
 		r.GroupName, r.TagsJSON, r.ExtraJSON, r.SSHHost, r.SSHPort, r.SSHUser, r.SSHPassEnc,
@@ -274,7 +364,7 @@ func (s *SQLStore) DeleteConnection(id string) error {
 // ---- 用户 ----
 
 func (s *SQLStore) ListUsers() ([]*UserRecord, error) {
-	rows, err := s.Query(`SELECT id, username, password_hash, role, created_at FROM "user" ORDER BY created_at`)
+	rows, err := s.Query(`SELECT id, username, password_hash, role, created_at FROM ` + s.q("user") + ` ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +382,7 @@ func (s *SQLStore) ListUsers() ([]*UserRecord, error) {
 
 func (s *SQLStore) GetUser(username string) (*UserRecord, error) {
 	var r UserRecord
-	err := s.QueryRow(`SELECT id, username, password_hash, role, created_at FROM "user" WHERE username = ?`, username).
+	err := s.QueryRow(`SELECT id, username, password_hash, role, created_at FROM `+s.q("user")+` WHERE username = ?`, username).
 		Scan(&r.ID, &r.Username, &r.PasswordHash, &r.Role, &r.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -301,24 +391,59 @@ func (s *SQLStore) GetUser(username string) (*UserRecord, error) {
 }
 
 func (s *SQLStore) SaveUser(r *UserRecord) error {
-	const upsert = `
-INSERT INTO "user" (id, username, password_hash, role, created_at)
-VALUES (?,?,?,?,?)
-ON CONFLICT(username) DO UPDATE SET
-    password_hash=excluded.password_hash, role=excluded.role`
+	upsert := `INSERT INTO ` + s.q("user") + ` (id, username, password_hash, role, created_at)
+VALUES (?,?,?,?,?) ` + s.onConflict([]string{"username"}, []string{"password_hash", "role"})
 	_, err := s.Exec(upsert, r.ID, r.Username, r.PasswordHash, r.Role, r.CreatedAt)
 	return err
 }
 
 func (s *SQLStore) DeleteUser(username string) error {
-	_, err := s.Exec(`DELETE FROM "user" WHERE username = ?`, username)
+	_, err := s.Exec(`DELETE FROM ` + s.q("user") + ` WHERE username = ?`, username)
+	return err
+}
+
+// ---- 登录会话（独立表 session）----
+
+func (s *SQLStore) SaveSession(r *SessionRecord) error {
+	upsert := `INSERT INTO session (token, username, created_at, expires_at, last_seen)
+VALUES (?,?,?,?,?) ` + s.onConflict([]string{"token"}, []string{"username", "expires_at", "last_seen"})
+	_, err := s.Exec(upsert, r.Token, r.Username, r.CreatedAt, r.ExpiresAt, r.LastSeen)
+	return err
+}
+
+func (s *SQLStore) GetSession(token string) (*SessionRecord, error) {
+	row := s.QueryRow(`SELECT token, username, created_at, expires_at, last_seen FROM session WHERE token = ?`, token)
+	var r SessionRecord
+	if err := row.Scan(&r.Token, &r.Username, &r.CreatedAt, &r.ExpiresAt, &r.LastSeen); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *SQLStore) TouchSession(token string, lastSeen, expiresAt int64) error {
+	_, err := s.Exec(`UPDATE session SET last_seen = ?, expires_at = ? WHERE token = ?`, lastSeen, expiresAt, token)
+	return err
+}
+
+func (s *SQLStore) DeleteSession(token string) error {
+	_, err := s.Exec(`DELETE FROM session WHERE token = ?`, token)
+	return err
+}
+
+func (s *SQLStore) DeleteUserSessions(username string) error {
+	_, err := s.Exec(`DELETE FROM session WHERE username = ?`, username)
+	return err
+}
+
+func (s *SQLStore) PurgeExpiredSessions(now int64) error {
+	_, err := s.Exec(`DELETE FROM session WHERE expires_at <= ?`, now)
 	return err
 }
 
 // ---- 审计日志 ----
 
 func (s *SQLStore) ListAudits() ([]*AuditRecord, error) {
-	rows, err := s.Query(`SELECT time, "user", action, detail FROM audit ORDER BY id DESC LIMIT 500`)
+	rows, err := s.Query(`SELECT time, ` + s.q("user") + `, action, detail FROM audit ORDER BY id DESC LIMIT 500`)
 	if err != nil {
 		return nil, err
 	}
@@ -335,22 +460,24 @@ func (s *SQLStore) ListAudits() ([]*AuditRecord, error) {
 }
 
 func (s *SQLStore) AppendAudit(r *AuditRecord) error {
-	_, err := s.Exec(`INSERT INTO audit (time, "user", action, detail) VALUES (?,?,?,?)`,
+	_, err := s.Exec(`INSERT INTO audit (time, `+s.q("user")+`, action, detail) VALUES (?,?,?,?)`,
 		r.Time, r.User, r.Action, r.Detail)
 	return err
 }
 
 // ---- 数据库连接完整配置（独立表 db_connection）----
 
-const dbConnColumns = `connection_id,db_type,host,port,"user",password_enc,database,remember_password,read_only,ssl_json,http_json,advanced_json,created_at,updated_at`
+func (s *SQLStore) dbConnColumns() string {
+	return "connection_id,db_type,host,port," + s.q("user") + ",password_enc," + s.q("database") + ",remember_password,read_only,ssl_json,http_json,advanced_json,created_at,updated_at"
+}
 
 func (s *SQLStore) GetDBConnection(id string) (*DBConnectionRecord, error) {
-	row := s.QueryRow("SELECT "+dbConnColumns+" FROM db_connection WHERE connection_id = ?", id)
+	row := s.QueryRow("SELECT "+s.dbConnColumns()+" FROM db_connection WHERE connection_id = ?", id)
 	return scanDBConn(row)
 }
 
 func (s *SQLStore) ListDBConnections() ([]*DBConnectionRecord, error) {
-	rows, err := s.Query("SELECT " + dbConnColumns + " FROM db_connection")
+	rows, err := s.Query("SELECT " + s.dbConnColumns() + " FROM db_connection")
 	if err != nil {
 		return nil, err
 	}
@@ -375,15 +502,12 @@ func (s *SQLStore) SaveDBConnection(r *DBConnectionRecord) error {
 	if r.ReadOnly {
 		readOnly = 1
 	}
-	const upsert = `
-INSERT INTO db_connection (connection_id,db_type,host,port,"user",password_enc,database,remember_password,read_only,ssl_json,http_json,advanced_json,created_at,updated_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(connection_id) DO UPDATE SET
-    db_type=excluded.db_type, host=excluded.host, port=excluded.port,
-    "user"=excluded."user", password_enc=excluded.password_enc, database=excluded.database,
-    remember_password=excluded.remember_password, read_only=excluded.read_only,
-    ssl_json=excluded.ssl_json, http_json=excluded.http_json, advanced_json=excluded.advanced_json,
-    updated_at=excluded.updated_at`
+	cols := "connection_id,db_type,host,port," + s.q("user") + ",password_enc," + s.q("database") + ",remember_password,read_only,ssl_json,http_json,advanced_json,created_at,updated_at"
+	upsert := `INSERT INTO db_connection (` + cols + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ` +
+		s.onConflict([]string{"connection_id"}, []string{
+			"db_type", "host", "port", "user", "password_enc", "database",
+			"remember_password", "read_only", "ssl_json", "http_json", "advanced_json", "updated_at",
+		})
 	_, err := s.Exec(upsert,
 		r.ConnectionID, r.DBType, r.Host, r.Port, r.User, r.PasswordEnc, r.Database,
 		remember, readOnly, r.SSLJSON, r.HTTPJSON, r.AdvancedJSON,
@@ -432,12 +556,8 @@ func (s *SQLStore) GetGroupByName(name string) (*GroupRecord, error) {
 }
 
 func (s *SQLStore) SaveGroup(r *GroupRecord) error {
-	const upsert = `
-INSERT INTO connection_group (id, parent_id, name, sort_order, created_at, updated_at)
-VALUES (?,?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET
-    parent_id=excluded.parent_id, name=excluded.name,
-    sort_order=excluded.sort_order, updated_at=excluded.updated_at`
+	upsert := `INSERT INTO connection_group (id, parent_id, name, sort_order, created_at, updated_at)
+VALUES (?,?,?,?,?,?) ` + s.onConflict([]string{"id"}, []string{"parent_id", "name", "sort_order", "updated_at"})
 	_, err := s.Exec(upsert,
 		r.ID, r.ParentID, r.Name, r.Sort,
 		r.CreatedAt.UTC().Format(timeLayout), r.UpdatedAt.UTC().Format(timeLayout),
@@ -593,7 +713,9 @@ VALUES (?, '', ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
 
 // ---- DDL 变更历史 ----
 
-const ddlHistoryColumns = `id,ts,"user",conn_id,conn_name,database_name,schema_name,table_name,action,db_type,before_json,after_json,statements,result,duration_ms`
+func (s *SQLStore) ddlHistoryColumns() string {
+	return "id,ts," + s.q("user") + ",conn_id,conn_name,database_name,schema_name,table_name,action,db_type,before_json,after_json,statements,result,duration_ms"
+}
 
 func (s *SQLStore) AppendDDLHistory(r *DDLHistoryRecord) error {
 	result := r.Result
@@ -601,7 +723,7 @@ func (s *SQLStore) AppendDDLHistory(r *DDLHistoryRecord) error {
 		result = ResultOK
 	}
 	_, err := s.Exec(`INSERT INTO ddl_history
-(ts,"user",conn_id,conn_name,database_name,schema_name,table_name,action,db_type,before_json,after_json,statements,result,duration_ms)
+(ts,`+s.q("user")+`,conn_id,conn_name,database_name,schema_name,table_name,action,db_type,before_json,after_json,statements,result,duration_ms)
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Time, r.User, r.ConnID, r.ConnName, r.Database, r.Schema, r.Table, r.Action,
 		r.DBType, r.BeforeJSON, r.AfterJSON, r.Statements, result, r.DurationMs,
@@ -614,7 +736,7 @@ func (s *SQLStore) ListDDLHistory(connID, table string, limit int) ([]*DDLHistor
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	q := "SELECT " + ddlHistoryColumns + " FROM ddl_history WHERE 1=1"
+	q := "SELECT " + s.ddlHistoryColumns() + " FROM ddl_history WHERE 1=1"
 	args := []any{}
 	if connID != "" {
 		q += " AND conn_id = ?"
@@ -670,10 +792,9 @@ func (s *SQLStore) SaveERLayout(r *ERLayoutRecord) error {
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-	_, err := s.Exec(`INSERT INTO er_layout (conn_id, schema_name, layout_json, updated_at)
-VALUES (?,?,?,?)
-ON CONFLICT (conn_id, schema_name) DO UPDATE SET layout_json = excluded.layout_json, updated_at = excluded.updated_at`,
-		r.ConnID, r.Schema, r.LayoutJSON, ts.Format(time.RFC3339Nano))
+	upsert := `INSERT INTO er_layout (conn_id, schema_name, layout_json, updated_at)
+VALUES (?,?,?,?) ` + s.onConflict([]string{"conn_id", "schema_name"}, []string{"layout_json", "updated_at"})
+	_, err := s.Exec(upsert, r.ConnID, r.Schema, r.LayoutJSON, ts.Format(time.RFC3339Nano))
 	return err
 }
 
@@ -687,7 +808,7 @@ func (s *SQLStore) DeleteERLayout(connID, schema string) error {
 
 // ListPrefs 读取某用户的全部偏好。
 func (s *SQLStore) ListPrefs(userID string) (map[string]string, error) {
-	rows, err := s.Query(`SELECT key, value FROM user_pref WHERE user_id = ?`, userID)
+	rows, err := s.Query(`SELECT `+s.q("key")+`, `+s.q("value")+` FROM user_pref WHERE user_id = ?`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -715,17 +836,19 @@ func (s *SQLStore) SavePrefs(userID string, kv map[string]string) error {
 		return err
 	}
 	now := time.Now().Unix()
+	keyCol := s.q("key")
+	valCol := s.q("value")
 	for k, v := range kv {
 		if v == "" {
-			if _, err := tx.Exec(s.fix(`DELETE FROM user_pref WHERE user_id = ? AND key = ?`), userID, k); err != nil {
+			if _, err := tx.Exec(s.fix(`DELETE FROM user_pref WHERE user_id = ? AND `+keyCol+` = ?`), userID, k); err != nil {
 				_ = tx.Rollback()
 				return err
 			}
 			continue
 		}
-		q := `INSERT INTO user_pref (user_id, key, value, updated_at) VALUES (?,?,?,?)
-ON CONFLICT (user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-		if _, err := tx.Exec(s.fix(q), userID, k, v, now); err != nil {
+		upsert := `INSERT INTO user_pref (user_id, ` + keyCol + `, ` + valCol + `, updated_at) VALUES (?,?,?,?) ` +
+			s.onConflict([]string{"user_id", "key"}, []string{"value", "updated_at"})
+		if _, err := tx.Exec(s.fix(upsert), userID, k, v, now); err != nil {
 			_ = tx.Rollback()
 			return err
 		}

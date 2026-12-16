@@ -12,7 +12,7 @@ func main() {
 	configPath := flag.String("config", "", "配置文件路径（默认 <用户配置目录>/omni-console/config.ini）")
 	addr := flag.String("addr", "", "覆盖配置：HTTP 监听地址")
 	mode := flag.String("mode", "", "覆盖配置：部署模式 standalone/sidecar/cluster")
-	driver := flag.String("store", "", "覆盖配置：存储驱动 sqlite|postgres")
+	driver := flag.String("store", "", "覆盖配置：存储驱动 sqlite|postgres|mysql")
 	dsn := flag.String("store-dsn", "", "覆盖配置：存储连接串（sqlite 为文件路径）")
 	flag.Parse()
 

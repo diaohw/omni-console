@@ -42,17 +42,29 @@ type UserRecord struct {
 	CreatedAt    int64  // unix 秒
 }
 
+// SessionRecord 登录会话。落库保存，保证引擎重启后登录态不丢。
+type SessionRecord struct {
+	Token     string
+	Username  string
+	CreatedAt int64 // unix 秒
+	ExpiresAt int64 // unix 秒
+	LastSeen  int64 // unix 秒
+}
+
 // Open 按驱动类型打开元数据存储。
 //   - sqlite（默认）：dsn 为数据库文件路径
 //   - postgres：dsn 为 libpq 连接串
+//   - mysql：dsn 为 go-sql-driver 连接串
 func Open(driver, dsn string) (Store, error) {
 	switch driver {
 	case "", "sqlite":
 		return OpenSQLite(dsn)
 	case "postgres", "postgresql":
 		return OpenPostgres(dsn)
+	case "mysql", "mariadb":
+		return OpenMySQL(dsn)
 	default:
-		return nil, fmt.Errorf("不支持的存储驱动: %s（可选 sqlite / postgres）", driver)
+		return nil, fmt.Errorf("不支持的存储驱动: %s（可选 sqlite / postgres / mysql）", driver)
 	}
 }
 
@@ -170,6 +182,18 @@ type Store interface {
 	GetUser(username string) (*UserRecord, error)
 	SaveUser(r *UserRecord) error
 	DeleteUser(username string) error
+
+	// ---- 登录会话（独立表 session）----
+	// 会话落库而不是只放内存：进程/容器重启后 token 仍然有效，不用重新登录。
+	SaveSession(r *SessionRecord) error
+	GetSession(token string) (*SessionRecord, error)
+	// TouchSession 记录最近使用时间（顺带做滑动过期时可更新 expires_at）。
+	TouchSession(token string, lastSeen, expiresAt int64) error
+	DeleteSession(token string) error
+	// DeleteUserSessions 清空某账号的全部会话（改密码、删账号时踢下线）。
+	DeleteUserSessions(username string) error
+	// PurgeExpiredSessions 清理已过期会话。
+	PurgeExpiredSessions(now int64) error
 
 	ListAudits() ([]*AuditRecord, error)
 	AppendAudit(r *AuditRecord) error

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
@@ -59,6 +60,24 @@ func Probe(driver, dsn string) (string, error) {
 		_ = db.QueryRow("SELECT version()").Scan(&ver)
 		_ = db.QueryRow("SELECT current_database()").Scan(&cur)
 		return fmt.Sprintf("PostgreSQL 可用 · 当前库 %s · %s", cur, shortVersion(ver)), nil
+
+	case "mysql", "mariadb":
+		if strings.TrimSpace(dsn) == "" {
+			return "", fmt.Errorf("缺少连接串")
+		}
+		db, err := sql.Open("mysql", dsn)
+		if err != nil {
+			return "", err
+		}
+		defer db.Close()
+		db.SetConnMaxLifetime(5 * time.Second)
+		if err := db.Ping(); err != nil {
+			return "", err
+		}
+		var ver, cur string
+		_ = db.QueryRow("SELECT VERSION()").Scan(&ver)
+		_ = db.QueryRow("SELECT DATABASE()").Scan(&cur)
+		return fmt.Sprintf("MySQL 可用 · 当前库 %s · %s", cur, shortVersion(ver)), nil
 
 	default:
 		return "", fmt.Errorf("不支持的驱动: %s", driver)

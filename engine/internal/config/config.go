@@ -32,13 +32,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 // StoreConfig 元数据存储配置。
 type StoreConfig struct {
-	Driver string // sqlite | postgres
+	Driver string // sqlite | postgres | mysql
 
 	// SQLite
 	Path string
@@ -123,6 +124,16 @@ func (s StoreConfig) ConnectionString() string {
 			"sslmode="+orDefault(s.SSLMode, "disable"),
 		)
 		return strings.Join(parts, " ")
+	case "mysql", "mariadb":
+		user := orDefault(s.User, "root")
+		pass := s.Password
+		if pass != "" {
+			pass = url.QueryEscape(pass)
+		}
+		return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=UTC",
+			user, pass,
+			orDefault(s.Host, "127.0.0.1"), orDefaultInt(s.Port, 3306),
+			orDefault(s.Database, "omni_console"))
 	default:
 		if s.Path != "" {
 			return s.Path
@@ -250,10 +261,11 @@ func Render(cfg *Config) string {
 	b.WriteString("worker_id = " + strconv.FormatInt(cfg.WorkerID, 10) + "\n\n")
 
 	b.WriteString("[store]\n")
-	b.WriteString("# 存储驱动: sqlite / postgres\n")
+	b.WriteString("# 存储驱动: sqlite / postgres / mysql\n")
 	b.WriteString("driver = " + cfg.Store.Driver + "\n\n")
 
-	if cfg.Store.Driver == "postgres" || cfg.Store.Driver == "postgresql" {
+	switch cfg.Store.Driver {
+	case "postgres", "postgresql":
 		b.WriteString("# ---- PostgreSQL 连接参数 ----\n")
 		b.WriteString("host     = " + orDefault(cfg.Store.Host, "127.0.0.1") + "\n")
 		b.WriteString("port     = " + strconv.Itoa(orDefaultInt(cfg.Store.Port, 5432)) + "\n")
@@ -263,7 +275,16 @@ func Render(cfg *Config) string {
 		b.WriteString("sslmode  = " + orDefault(cfg.Store.SSLMode, "disable") + "\n\n")
 		b.WriteString("# 高级：如需额外参数（如 connect_timeout=10），可填 dsn 覆盖上面的分列配置\n")
 		b.WriteString("# dsn = \n")
-	} else {
+	case "mysql", "mariadb":
+		b.WriteString("# ---- MySQL 连接参数 ----\n")
+		b.WriteString("host     = " + orDefault(cfg.Store.Host, "127.0.0.1") + "\n")
+		b.WriteString("port     = " + strconv.Itoa(orDefaultInt(cfg.Store.Port, 3306)) + "\n")
+		b.WriteString("user     = " + orDefault(cfg.Store.User, "root") + "\n")
+		b.WriteString("password = " + cfg.Store.Password + "\n")
+		b.WriteString("dbname   = " + orDefault(cfg.Store.Database, "omni_console") + "\n\n")
+		b.WriteString("# 高级：如需额外参数（如 charset、tls 配置），可填 dsn 覆盖上面的分列配置\n")
+		b.WriteString("# dsn = \n")
+	default:
 		b.WriteString("# SQLite 数据文件路径（留空使用默认路径）\n")
 		b.WriteString("path = " + cfg.Store.Path + "\n")
 	}
@@ -281,17 +302,22 @@ func Save(path string, cfg *Config) error {
 // Redacted 返回脱敏后的连接串（用于日志）。
 func (s StoreConfig) Redacted() string {
 	cs := s.ConnectionString()
-	if s.Driver == "sqlite" || !strings.Contains(cs, "password=") {
+	if s.Driver == "sqlite" {
 		return cs
 	}
-	// 简单替换 password=xxx
-	parts := strings.Fields(cs)
-	for i, p := range parts {
-		if strings.HasPrefix(p, "password=") {
-			parts[i] = "password=***"
+	// PostgreSQL：password=xxx
+	if strings.Contains(cs, "password=") {
+		parts := strings.Fields(cs)
+		for i, p := range parts {
+			if strings.HasPrefix(p, "password=") {
+				parts[i] = "password=***"
+			}
 		}
+		return strings.Join(parts, " ")
 	}
-	return strings.Join(parts, " ")
+	// MySQL DSN：user:pass@tcp(host:port)
+	re := regexp.MustCompile(`:[^:@]*(@tcp)`)
+	return re.ReplaceAllString(cs, ":***$1")
 }
 
 // PostgresURL 返回解析后的主机信息（调试用）。

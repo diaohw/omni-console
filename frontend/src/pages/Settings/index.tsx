@@ -39,6 +39,16 @@ const TABS = [
 
 type TabKey = (typeof TABS)[number]["key"];
 
+const STORE_DRIVER_LABEL: Record<string, string> = {
+  sqlite: "SQLite",
+  postgres: "PostgreSQL",
+  mysql: "MySQL",
+};
+
+function storeDriverLabel(driver: string): string {
+  return STORE_DRIVER_LABEL[driver] || driver;
+}
+
 export default function SettingsPage() {
   const [tab, setTab] = useState<TabKey>("appearance");
   const { message, modal } = App.useApp();
@@ -208,15 +218,9 @@ export default function SettingsPage() {
                   <div className="space-y-2 rounded-md bg-surface-raised p-3">
                     <div className="flex items-center gap-2">
                       <span className="w-20 shrink-0 text-xs text-content-muted">当前驱动</span>
-                      <Tag color={engine.currentDriver === "postgres" ? "blue" : "default"}>
-                        {engine.currentDriver === "postgres" ? "PostgreSQL" : "SQLite"}
+                      <Tag color={engine.currentDriver === "sqlite" ? "default" : "blue"}>
+                        {storeDriverLabel(engine.currentDriver)}
                       </Tag>
-                    </div>
-                    <div className="flex items-start gap-2">
-                      <span className="w-20 shrink-0 text-xs text-content-muted">连接</span>
-                      <code className="break-all font-mono text-[11px] text-content-secondary">
-                        {engine.currentTarget}
-                      </code>
                     </div>
                     <div className="flex items-start gap-2">
                       <span className="w-20 shrink-0 text-xs text-content-muted">配置文件</span>
@@ -256,6 +260,11 @@ export default function SettingsPage() {
                           value: "postgres",
                           icon: <Database className="h-3.5 w-3.5" />,
                         },
+                        {
+                          label: "MySQL",
+                          value: "mysql",
+                          icon: <Database className="h-3.5 w-3.5" />,
+                        },
                       ]}
                     />
                   </Field>
@@ -284,7 +293,7 @@ export default function SettingsPage() {
                           type="number"
                           value={engine.port}
                           onChange={(e) => patchEngine({ port: Number(e.target.value) })}
-                          placeholder="5432"
+                          placeholder={engine.driver === "postgres" ? "5432" : "3306"}
                           style={{ width: 260 }}
                         />
                       </Field>
@@ -292,7 +301,7 @@ export default function SettingsPage() {
                         <Input
                           value={engine.user}
                           onChange={(e) => patchEngine({ user: e.target.value })}
-                          placeholder="postgres"
+                          placeholder={engine.driver === "postgres" ? "postgres" : "root"}
                           style={{ width: 260 }}
                         />
                       </Field>
@@ -312,17 +321,19 @@ export default function SettingsPage() {
                           style={{ width: 260 }}
                         />
                       </Field>
-                      <Field label="SSL 模式">
-                        <Select
-                          value={engine.sslMode || "disable"}
-                          onChange={(v) => patchEngine({ sslMode: v })}
-                          options={["disable", "require", "verify-ca", "verify-full"].map((v) => ({
-                            label: v,
-                            value: v,
-                          }))}
-                          style={{ width: 260 }}
-                        />
-                      </Field>
+                      {engine.driver === "postgres" && (
+                        <Field label="SSL 模式">
+                          <Select
+                            value={engine.sslMode || "disable"}
+                            onChange={(v) => patchEngine({ sslMode: v })}
+                            options={["disable", "require", "verify-ca", "verify-full"].map((v) => ({
+                              label: v,
+                              value: v,
+                            }))}
+                            style={{ width: 260 }}
+                          />
+                        </Field>
+                      )}
                     </div>
                   )}
 
@@ -360,7 +371,7 @@ export default function SettingsPage() {
                 </Row>
                 <Row label="后端">
                   <span className="text-xs text-content-secondary">
-                    Go 1.22 · SQLite / PostgreSQL（可选）
+                    Go 1.22 · SQLite / PostgreSQL / MySQL（可选）
                   </span>
                 </Row>
                 <Row label="快捷键">
