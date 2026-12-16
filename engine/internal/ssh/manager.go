@@ -111,7 +111,51 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*ssh.Client, error) {
 		return existed, nil
 	}
 	m.clients[cfg.ID] = client
+	go m.watch(cfg.ID, client)
 	return client, nil
+}
+
+// watch 连接断开后自动摘掉缓存。否则服务端重启 sshd、网络闪断之后，
+// 后续请求会一直复用这条死连接（表现为 rejected: connect failed (open failed)）。
+func (m *Manager) watch(id string, client *ssh.Client) {
+	_ = client.Wait()
+	m.drop(id, client)
+}
+
+// drop 摘除缓存：只有缓存里还是同一个 client 才删，避免误删并发重建的新连接。
+func (m *Manager) drop(id string, client *ssh.Client) {
+	if id == "" {
+		return
+	}
+	m.mu.Lock()
+	if cur, ok := m.clients[id]; ok && cur == client {
+		delete(m.clients, id)
+	}
+	m.mu.Unlock()
+}
+
+// isConnBroken 判断错误是否属于「连接已不可用」：这类错误剔缓存后重连一次可以恢复；
+// 认证失败、权限不足等确定性错误不该重试。
+func isConnBroken(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	msg := err.Error()
+	for _, s := range []string{
+		"connection lost",
+		"use of closed network connection",
+		"ssh: rejected",
+		"ssh: disconnect",
+		"channel open failure",
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewSession 建立 SSH 会话（用于终端）。
@@ -119,6 +163,19 @@ func (m *Manager) NewSession(cfg *conn.ConnConfig) (*ssh.Session, error) {
 	client, err := m.getClient(cfg)
 	if err != nil {
 		return nil, err
+	}
+	session, err := client.NewSession()
+	if err == nil {
+		return session, nil
+	}
+	if !isConnBroken(err) {
+		return nil, err
+	}
+	// 缓存的连接已经不可用（对端重启、闪断）：摘掉它重连再试一次
+	m.drop(cfg.ID, client)
+	client, derr := m.getClient(cfg)
+	if derr != nil {
+		return nil, derr
 	}
 	return client.NewSession()
 }
