@@ -1,5 +1,5 @@
 import { toastError, errText } from "../../lib/toast";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -57,26 +57,6 @@ export default function TerminalPage() {
   const [termTabs, setTermTabs] = useState<number[]>([1]);
   const [activeTerm, setActiveTerm] = useState(1);
   const [activeKey, setActiveKey] = useState<string>("1");
-  /** 当前激活终端的聚焦句柄，路径框跳转后把焦点还给终端 */
-  const termFocusRef = useRef<(() => void) | null>(null);
-  /** connId -> 活跃 XTerm 实例，避免只依赖可能被 cleanup 置空的闭包 */
-  const termInstances = useRef<Map<string, XTerm>>(new Map());
-
-  /** 把焦点还给当前激活的终端：优先调用活跃实例的 focus()，兜底定位本连接的隐藏输入框 */
-  const focusTerminal = useCallback(() => {
-    if (!connId) return;
-    const term = termInstances.current.get(connId);
-    if (term) {
-      term.focus();
-      return;
-    }
-    const ta = (
-      document.querySelector(`[data-conn-id="${connId}"] .xterm-helper-textarea`) ??
-      document.querySelector('[data-active="true"] .xterm-helper-textarea') ??
-      document.querySelector('.xterm-helper-textarea')
-    ) as HTMLElement | null;
-    ta?.focus();
-  }, [connId]);
 
   // 文件编辑器状态：双击左侧 SFTP 文件后在右侧编辑器标签页打开
   const [editing, setEditing] = useState<{ path: string; content: string } | null>(null);
@@ -165,7 +145,6 @@ export default function TerminalPage() {
               dirty={dirty}
               onOpenFile={openFile}
               onEditingDeleted={closeEditorIf}
-              onPathNavigated={focusTerminal}
             />
           }
         >
@@ -207,13 +186,7 @@ export default function TerminalPage() {
                   </span>
                 ),
                 children: (
-                  <TerminalView
-                    key={id}
-                    connId={connId}
-                    active={activeKey === String(id)}
-                    termFocusRef={termFocusRef}
-                    termInstances={termInstances}
-                  />
+                  <TerminalView key={id} connId={connId} />
                 ),
               })),
               ...(editing
@@ -315,20 +288,7 @@ function EditorPane({
 /** 断线后最多自动重试几次，用完后只留手动重连 */
 const MAX_RETRY = 5;
 
-function TerminalView({
-  connId,
-  active,
-  termFocusRef,
-  termInstances,
-}: {
-  connId: string;
-  /** 是否为当前激活标签页：用于定位要归还焦点的终端 */
-  active: boolean;
-  /** 外部调用：把焦点还给本终端（xterm 隐藏输入框） */
-  termFocusRef: MutableRefObject<(() => void) | null>;
-  /** connId -> 活跃 XTerm 实例表 */
-  termInstances: MutableRefObject<Map<string, XTerm>>;
-}) {
+function TerminalView({ connId }: { connId: string }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -464,8 +424,6 @@ function TerminalView({
     term.loadAddon(fitAddon);
     term.open(boxRef.current);
     termRef.current = term;
-    termFocusRef.current = () => term.focus();
-    termInstances.current.set(connId, term);
     term.writeln("\x1b[1;34mOmni Console 终端\x1b[0m 正在连接...");
 
     // 输入只绑一次，始终写向「当前」那条 socket，重连后自动跟着换
@@ -517,8 +475,6 @@ function TerminalView({
       ws?.close();
       term.dispose();
       termRef.current = null;
-      termFocusRef.current = null;
-      termInstances.current.delete(connId);
     };
   }, [connect]);
 
@@ -532,7 +488,7 @@ function TerminalView({
           : "bg-warning";
 
   return (
-    <div data-active={active} data-conn-id={connId} className="relative h-full w-full rounded-lg bg-[#0d0d0d] p-2">
+    <div className="relative h-full w-full rounded-lg bg-[#0d0d0d] p-2">
       <div ref={boxRef} className="h-full w-full" />
       {status !== "open" && (
         <div className="absolute bottom-3 right-3 flex max-w-[80%] items-center gap-2 rounded-full border border-line bg-surface-panel/95 px-3 py-1.5 text-xs shadow-panel">
@@ -570,7 +526,6 @@ function SftpBrowser({
   dirty,
   onOpenFile,
   onEditingDeleted,
-  onPathNavigated,
 }: {
   connId: string;
   /** 右侧编辑器当前打开的远端路径，用于脏检查与行内高亮 */
@@ -579,8 +534,6 @@ function SftpBrowser({
   dirty: boolean;
   onOpenFile: (full: string) => void;
   onEditingDeleted: (full: string) => void;
-  /** 路径跳转完成回调：用于把焦点还给终端 */
-  onPathNavigated?: () => void;
 }) {
   const { message, modal } = App.useApp();
   const [dir, setDir] = useState("/");
@@ -608,6 +561,10 @@ function SftpBrowser({
   const dirRef = useRef("/");
   const dirtyRef = useRef(dirty);
   const editingRef = useRef<string | null>(editingPath);
+  /** 补全回车/点选后，跳过本次 onBlur 的二次导航（避免与回车那次重复加载目录） */
+  const justPickedRef = useRef(false);
+  /** 是否用上下键浏览过高亮候选项：是则回车采用高亮项，否则按字面草稿跳转（可直达根目录 /） */
+  const arrowPickedRef = useRef(false);
 
   dirtyRef.current = dirty;
   editingRef.current = editingPath;
@@ -668,25 +625,25 @@ function SftpBrowser({
     setPathDraft(dir);
   }, [dir]);
 
-  /** 路径输入框跳转：解析相对/绝对路径与 .. 、.，失败时回退到原路径 */
+  /** 路径输入框跳转：解析相对/绝对路径与 .. 、.，失败时回退到原路径；焦点留在输入框 */
   const navigateTo = useCallback(
     async (raw: string) => {
       const p = normalizePath(raw.trim(), dirRef.current);
       if (p === dirRef.current) {
         setPathDraft(dirRef.current);
-        onPathNavigated?.();
         return;
       }
       const ok = await selectDir(p);
       if (!ok) setPathDraft(goodDirRef.current);
-      onPathNavigated?.();
     },
-    [selectDir, onPathNavigated]
+    [selectDir]
   );
 
   /** 选中补全候选：更新草稿、关闭下拉并跳转 */
   const pickOption = useCallback(
     (v: string) => {
+      justPickedRef.current = true;
+      arrowPickedRef.current = false;
       setPathDraft(v);
       setDdOpen(false);
       setActiveIdx(0);
@@ -1084,25 +1041,39 @@ function SftpBrowser({
               value={pathDraft}
               placeholder="路径，回车跳转"
               onChange={(e) => {
+                arrowPickedRef.current = false;
                 setPathDraft(e.target.value);
                 setDdOpen(true);
                 setActiveIdx(0);
               }}
-              onFocus={() => setDdOpen(true)}
+              onFocus={() => {
+                arrowPickedRef.current = false;
+                setDdOpen(true);
+              }}
               onBlur={() => {
                 setDdOpen(false);
+                if (justPickedRef.current) {
+                  justPickedRef.current = false;
+                  return;
+                }
                 void navigateTo(pathDraft);
               }}
               onKeyDown={(e) => {
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                   e.preventDefault();
                   if (!pathOptions.length) return;
+                  arrowPickedRef.current = true;
                   const d = e.key === "ArrowDown" ? 1 : -1;
                   setActiveIdx((i) => (i + d + pathOptions.length) % pathOptions.length);
                 } else if (e.key === "Enter") {
                   e.preventDefault();
-                  const opt = pathOptions[activeIdx];
-                  pickOption(opt ? opt.value : pathDraft);
+                  // 未用上下键浏览时按字面草稿跳转（可直达根目录 /）；浏览过下拉才采用高亮候选项
+                  const opt = arrowPickedRef.current ? pathOptions[activeIdx] : undefined;
+                  setDdOpen(false);
+                  arrowPickedRef.current = false;
+                  setActiveIdx(0);
+                  if (opt) pickOption(opt.value);
+                  else void navigateTo(pathDraft);
                 } else if (e.key === "Escape") {
                   setDdOpen(false);
                 }
