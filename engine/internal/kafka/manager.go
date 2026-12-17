@@ -1881,7 +1881,13 @@ func (m *Manager) Produce(ctx context.Context, cfg *conn.ConnConfig, topic, key,
 	if err != nil {
 		return err
 	}
-	res := client.ProduceSync(ctx, &kgo.Record{Topic: topic, Key: []byte(key), Value: []byte(value)})
+	rec := &kgo.Record{Topic: topic, Value: []byte(value)}
+	// 空 key 必须留 nil：[]byte("") 是非 nil 的空字节串，Kafka 会当成「有 key 但长度为 0」，
+	// 消费端看到的是空串而不是「无 key」，且会固定哈希到同一分区。
+	if key != "" {
+		rec.Key = []byte(key)
+	}
+	res := client.ProduceSync(ctx, rec)
 	return Explain(cfg, res.FirstErr())
 }
 
@@ -1929,12 +1935,16 @@ func (m *Manager) Messages(ctx context.Context, cfg *conn.ConnConfig, topic stri
 //   - Offset：起始位点，<=0 表示从最早开始
 //   - Timestamp：>0 时按时间点解析每个分区的起始位点（优先于 Offset）
 //   - Partition：nil 表示所有分区
+//   - Reverse：true 表示「只看最近的」，返回 limit 条并按时间从新到旧排
+//   - BeforeMs：Reverse 下用于翻更早一页，只取时间戳严格早于该毫秒值的消息
 type MessageQuery struct {
 	Topic     string `json:"topic"`
 	Offset    int64  `json:"offset"`
 	Timestamp int64  `json:"timestamp"`
 	Partition *int32 `json:"partition"`
 	Limit     int    `json:"limit"`
+	Reverse   bool   `json:"reverse"`
+	BeforeMs  int64  `json:"beforeMs"`
 }
 
 // MessagesQuery 是 Messages 的完整版：支持时间点跳转、单分区筛选、跨分区按时间排序。
@@ -1971,6 +1981,15 @@ func (m *Manager) MessagesQuery(ctx context.Context, cfg *conn.ConnConfig, q Mes
 			return nil, Explain(cfg, err)
 		}
 	}
+	// 倒序翻页：kadm 只有 afterMilli，它给出「第一条 ts>=before 的位点」，
+	// 这个位点正好是「严格早于 before 那部分数据」的右开边界。
+	var byBefore kadm.ListedOffsets
+	if q.Reverse && q.BeforeMs > 0 {
+		byBefore, err = admin.ListOffsetsAfterMilli(ctx, q.BeforeMs, q.Topic)
+		if err != nil {
+			return nil, Explain(cfg, err)
+		}
+	}
 
 	assign := map[string]map[int32]kgo.Offset{q.Topic: {}}
 	var available int64
@@ -1978,26 +1997,47 @@ func (m *Manager) MessagesQuery(ctx context.Context, cfg *conn.ConnConfig, q Mes
 		if q.Partition != nil && p != *q.Partition {
 			continue
 		}
-		from := starts[q.Topic][p].Offset
-		if q.Offset < 0 {
-			// 负数 offset 表示「从最新一条开始」：tail 轮询靠这个只看新写入的数据。
-			// end-1 是最后一条的消息位点，重复拉到的那一条由前端按 partition+offset 去重；
-			// 直接用 end 会漏掉「上一轮之后写入、本轮边界上刚出现」的那条。
-			from = eo.Offset - 1
-			if from < starts[q.Topic][p].Offset {
-				from = starts[q.Topic][p].Offset
+		start := starts[q.Topic][p].Offset
+		var from int64
+		if q.Reverse {
+			// 倒序浏览：每个分区只读末尾（或 before 之前）的 limit 条，
+			// 合并后再按时间裁一次，拿到全局最近的 limit 条。
+			bound := eo.Offset
+			if q.BeforeMs > 0 {
+				if lo, ok := byBefore.Lookup(q.Topic, p); ok && lo.Err == nil {
+					bound = lo.Offset
+				}
 			}
-		}
-		if q.Timestamp > 0 {
-			if lo, ok := byTime.Lookup(q.Topic, p); ok && lo.Err == nil && lo.Offset > from {
-				from = lo.Offset
+			if bound <= start {
+				continue
 			}
-		}
-		if q.Offset > from {
-			from = q.Offset
-		}
-		if eo.Offset > from {
-			available += eo.Offset - from
+			from = bound - int64(q.Limit)
+			if from < start {
+				from = start
+			}
+			available += bound - from
+		} else {
+			from = start
+			if q.Offset < 0 {
+				// 负数 offset 表示「从最新一条开始」：tail 轮询靠这个只看新写入的数据。
+				// 取末尾 limit 条而不是仅最后一条：两轮轮询之间可能写入多条，
+				// 只读最后一条会把中间的消息永久漏掉，多返回的历史由前端按 partition+offset 去重。
+				from = eo.Offset - int64(q.Limit)
+				if from < start {
+					from = start
+				}
+			}
+			if q.Timestamp > 0 {
+				if lo, ok := byTime.Lookup(q.Topic, p); ok && lo.Err == nil && lo.Offset > from {
+					from = lo.Offset
+				}
+			}
+			if q.Offset > from {
+				from = q.Offset
+			}
+			if eo.Offset > from {
+				available += eo.Offset - from
+			}
 		}
 		assign[q.Topic][p] = kgo.NewOffset().At(from)
 	}
@@ -2007,6 +2047,11 @@ func (m *Manager) MessagesQuery(ctx context.Context, cfg *conn.ConnConfig, q Mes
 	limit := q.Limit
 	if int64(limit) > available {
 		limit = int(available)
+	}
+	// 倒序跨分区时每个分区都可能贡献 limit 条，收集上限要放宽，最后统一裁剪
+	collect := limit
+	if q.Reverse && q.Partition == nil {
+		collect = limit * len(assign[q.Topic])
 	}
 
 	consumerOpts, err := ClientOpts(cfg, m.tunnel)
@@ -2024,7 +2069,7 @@ func (m *Manager) MessagesQuery(ctx context.Context, cfg *conn.ConnConfig, q Mes
 	defer cancel()
 
 	out := []Message{}
-	for len(out) < limit {
+	for len(out) < collect {
 		fetches := cl.PollFetches(pollCtx)
 		if fetches.IsClientClosed() {
 			break
@@ -2042,7 +2087,7 @@ func (m *Manager) MessagesQuery(ctx context.Context, cfg *conn.ConnConfig, q Mes
 			return nil, Explain(cfg, fetchErr)
 		}
 		fetches.EachRecord(func(r *kgo.Record) {
-			if len(out) < limit {
+			if len(out) < collect {
 				out = append(out, recordToMessage(r))
 			}
 		})
@@ -2051,7 +2096,7 @@ func (m *Manager) MessagesQuery(ctx context.Context, cfg *conn.ConnConfig, q Mes
 		}
 	}
 	// 多分区时 broker 是按分区批返回的，这里统一按时间排一次，读起来才像一条时间线
-	if q.Partition == nil {
+	if q.Partition == nil || q.Reverse {
 		sort.SliceStable(out, func(i, j int) bool {
 			if out[i].Timestamp != out[j].Timestamp {
 				return out[i].Timestamp < out[j].Timestamp
@@ -2061,6 +2106,24 @@ func (m *Manager) MessagesQuery(ctx context.Context, cfg *conn.ConnConfig, q Mes
 			}
 			return out[i].Offset < out[j].Offset
 		})
+	}
+	if q.Reverse {
+		// 翻页边界是「第一条时间 >= before 的消息」的位点，同毫秒的会被一起读进来，这里再滤一遍
+		if q.BeforeMs > 0 {
+			kept := out[:0]
+			for _, msg := range out {
+				if msg.Timestamp < q.BeforeMs {
+					kept = append(kept, msg)
+				}
+			}
+			out = kept
+		}
+		if len(out) > limit {
+			out = out[len(out)-limit:]
+		}
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
 	}
 	return out, nil
 }

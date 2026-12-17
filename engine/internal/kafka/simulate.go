@@ -188,8 +188,11 @@ func (m *Manager) runSim(ctx context.Context, cfg *conn.ConnConfig, job *SimJob,
 	}
 	job.setBaseline(m.simLagSnapshot(ctx, cfg, job.Groups, job.Topics))
 
-	keyTpl := req.KeyTemplate
+	keyTpl := strings.TrimSpace(req.KeyTemplate)
 	valTpl := req.ValueTemplate
+	if strings.TrimSpace(valTpl) == "" {
+		valTpl = builtinValueTpl
+	}
 	var interval time.Duration
 	if req.Rate > 0 {
 		interval = time.Second / time.Duration(req.Rate)
@@ -212,8 +215,12 @@ func (m *Manager) runSim(ctx context.Context, cfg *conn.ConnConfig, job *SimJob,
 			n := atomic.AddInt64(&seq, 1)
 			rec := &kgo.Record{
 				Topic: topic,
-				Key:   []byte(expandTemplate(keyTpl, n, topic)),
 				Value: []byte(expandTemplate(valTpl, n, topic)),
+			}
+			// Key 模板留空＝真正无 key（nil），这样分区按轮询分散，
+			// 而不是被空字节串哈希死在同一分区。
+			if keyTpl != "" {
+				rec.Key = []byte(expandTemplate(keyTpl, n, topic))
 			}
 			if req.Partition >= 0 {
 				p := req.Partition
@@ -328,12 +335,12 @@ func (m *Manager) simLagSnapshot(ctx context.Context, cfg *conn.ConnConfig, grou
 	return out
 }
 
+// builtinValueTpl 没填 Value 时用的内置 JSON，保证消息一定可读。
+// 只作用于 Value：Key 留空就是「无 key」，不能拿 JSON 兜底。
+const builtinValueTpl = `{"seq":{{seq}},"ts":"{{ts}}","topic":"{{topic}}","note":"omni-console 测试数据"}`
+
 // expandTemplate 展开模板占位符：{{seq}} {{uuid}} {{ts}} {{topic}}。
-// 模板为空时给一份内置 JSON，保证消息一定可读。
 func expandTemplate(tpl string, seq int64, topic string) string {
-	if strings.TrimSpace(tpl) == "" {
-		tpl = `{"seq":{{seq}},"ts":"{{ts}}","topic":"{{topic}}","note":"omni-console 测试数据"}`
-	}
 	r := strings.NewReplacer(
 		"{{seq}}", fmt.Sprintf("%d", seq),
 		"{{uuid}}", randomHex(8),

@@ -267,7 +267,16 @@ export async function listGroups(id: string): Promise<string[]> {
 export async function listMessages(
   id: string,
   topic: string,
-  opts: { offset?: number; limit?: number; timestamp?: number; partition?: number } = {}
+  opts: {
+    offset?: number;
+    limit?: number;
+    timestamp?: number;
+    partition?: number;
+    /** asc：从 offset 往后读；desc：取最近 limit 条并按时间倒序 */
+    order?: "asc" | "desc";
+    /** desc 下翻更早一页：只取时间戳早于该毫秒值的消息 */
+    before?: number;
+  } = {}
 ): Promise<KafkaMessage[]> {
   const { data } = await http.get<KafkaMessage[]>(`/kafka/${id}/messages`, {
     params: { topic, offset: opts.offset ?? 0, limit: opts.limit ?? 50, ...opts },

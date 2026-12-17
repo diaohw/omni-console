@@ -18,6 +18,8 @@ import {
   Settings2,
   ChevronDown,
   ChevronRight,
+  X,
+  Wrench,
 } from "lucide-react";
 import {
   App,
@@ -97,30 +99,24 @@ import type {
 } from "../../api/kafka";
 
 type Tab =
-  | "messages"
-  | "partitions"
-  | "produce"
-  | "configs"
-  | "cluster"
-  | "clients"
-  | "schema"
-  | "sim";
+  "messages" | "partitions" | "configs" | "cluster" | "clients" | "schema";
 
 const TAB_LABEL: Record<Tab, string> = {
   messages: "消息",
   partitions: "分区",
-  produce: "生产",
   configs: "配置",
   cluster: "集群",
   clients: "客户端",
   schema: "Schema",
-  sim: "模拟",
 };
 
 // 值看起来像 JSON 就格式化，否则原样返回——比一律 pretty 更安全（纯文本消息不该被动)。
 function pretty(v: string): string {
   const t = v.trim();
-  if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+  if (
+    (t.startsWith("{") && t.endsWith("}")) ||
+    (t.startsWith("[") && t.endsWith("]"))
+  ) {
     try {
       return JSON.stringify(JSON.parse(t), null, 2);
     } catch {
@@ -154,10 +150,11 @@ function fmtTime(ms: number): string {
 }
 
 export default function KafkaPage() {
-
   const { message, modal } = App.useApp();
   const { connId } = useParams<{ connId: string }>();
-  const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
+  const conn = useConnectionStore((s) =>
+    s.connections.find((c) => c.id === connId),
+  );
   const [topics, setTopics] = useState<TopicInfo[]>([]);
   const [groups, setGroups] = useState<string[]>([]);
   const [selected, setSelected] = useState("");
@@ -169,6 +166,14 @@ export default function KafkaPage() {
   const [tab, setTab] = useState<Tab>("messages");
   const [prodKey, setProdKey] = useState("");
   const [prodValue, setProdValue] = useState("");
+  /** 发送目标：普通发送发一条，批量投递按每主题 N 条铺开 */
+  const [prodTopics, setProdTopics] = useState<string[]>([]);
+  /** 高级配置展开态：与普通发送共用同一套主题 / Key / Value */
+  const [advOpen, setAdvOpen] = useState(false);
+  /** 高级里的循环开关：打开后主按钮走「循环投递」，不再单独放一个按钮 */
+  const [loopMode, setLoopMode] = useState(false);
+  // 调试工具：左侧入口，默认「发送消息」，高级配置按需展开
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [cluster, setCluster] = useState<ClusterInfo | null>(null);
   const [members, setMembers] = useState<GroupMember[]>([]);
   const [configs, setConfigs] = useState<TopicConfig[]>([]);
@@ -192,7 +197,9 @@ export default function KafkaPage() {
   const [resetTopic, setResetTopic] = useState("");
   const [resetOffset, setResetOffset] = useState(0);
   const [resetTs, setResetTs] = useState("");
-  const [resetPreview, setResetPreview] = useState<OffsetResetResult[] | null>(null);
+  const [resetPreview, setResetPreview] = useState<OffsetResetResult[] | null>(
+    null,
+  );
   // 删除消息
   const [trimOpen, setTrimOpen] = useState(false);
   const [trimMode, setTrimMode] = useState<"end" | "offset">("offset");
@@ -200,12 +207,18 @@ export default function KafkaPage() {
   const [trimOffsets, setTrimOffsets] = useState<Record<string, number>>({});
   const [trimPreview, setTrimPreview] = useState<RecordTrim[] | null>(null);
   // 配置编辑
-  const [cfgEdit, setCfgEdit] = useState<{ key: string; value: string } | null>(null);
+  const [cfgEdit, setCfgEdit] = useState<{ key: string; value: string } | null>(
+    null,
+  );
   // 消息过滤
   const [filter, setFilter] = useState("");
   // 消息浏览增强：分区筛选 / 时间跳转 / tail / Hex / 服务端搜索 / 单条转发
   const [partFilter, setPartFilter] = useState<string>("all");
   const [tsJump, setTsJump] = useState("");
+  // 消息浏览顺序：asc 从 offset 往后读；desc 只看最近 limit 条、按时间从新到旧
+  const [msgOrder, setMsgOrder] = useState<"asc" | "desc">("asc");
+  // desc 翻更早一页的游标（毫秒），0 表示最新一页
+  const [descBefore, setDescBefore] = useState(0);
   const [tailOn, setTailOn] = useState(false);
   const [hexView, setHexView] = useState(false);
   const [scanQ, setScanQ] = useState("");
@@ -216,12 +229,16 @@ export default function KafkaPage() {
   const [fwdTopic, setFwdTopic] = useState("");
   const [fwdKey, setFwdKey] = useState("");
   const [fwdValue, setFwdValue] = useState("");
+  // 消息详情：表格行点击后在右侧面板展示完整内容
+  const [detailMsg, setDetailMsg] = useState<KafkaMessage | null>(null);
   // 空组清理 / 位点导入
   const [cleanOpen, setCleanOpen] = useState(false);
   const [cleanList, setCleanList] = useState<string[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
-  const [importPreview, setImportPreview] = useState<OffsetResetResult[] | null>(null);
+  const [importPreview, setImportPreview] = useState<
+    OffsetResetResult[] | null
+  >(null);
   // 主题治理：内部主题过滤、消息量、批量删除、副本重分配
   const [stats, setStats] = useState<TopicStat[]>([]);
   const [showInternal, setShowInternal] = useState(false);
@@ -256,19 +273,18 @@ export default function KafkaPage() {
   const [srVersion, setSrVersion] = useState("");
   const [srSchema, setSrSchema] = useState<SchemaVersion | null>(null);
   const [srLoading, setSrLoading] = useState(false);
-  // 模拟发送测试数据
+  // 批量投递配置：主题与 Value 和「发送消息」共用，这里只放批量专属参数
   const [simForm, setSimForm] = useState({
-    topics: [] as string[],
     groups: [] as string[],
     count: 1,
     rate: 1,
     partition: -1,
-    valTpl: "",
     headers: [] as { key: string; value: string }[],
   });
   const [simJob, setSimJob] = useState<SimJob | null>(null);
-  const [simAdvanced, setSimAdvanced] = useState(false);
   const [simStarting, setSimStarting] = useState(false);
+  /** 本次投递的目标主题，任务结束后用它刷新左栏条数 */
+  const [simTargets, setSimTargets] = useState<string[]>([]);
   // 循环（定时）发送：定时器在前端，关页面即停
   const [simLoop, setSimLoop] = useState({
     intervalSec: 5,
@@ -320,7 +336,8 @@ export default function KafkaPage() {
       setMetaError(errors.join("\n"));
       setLoadingMeta(false);
       if (errors.length) {
-        const first = [t, g, c].find((x) => x.status === "rejected") as PromiseRejectedResult | undefined;
+        const first = [t, g, c].find((x) => x.status === "rejected") as
+          PromiseRejectedResult | undefined;
         toastError("读取 Kafka 元数据失败", first?.reason);
       }
     });
@@ -345,9 +362,9 @@ export default function KafkaPage() {
         setHealth(null);
         toastError("读取分区健康失败", h.reason);
       }
-      setBrokerCfg(bc.status === "fulfilled" ? bc.value ?? [] : []);
-      setLogDirs(ld.status === "fulfilled" ? ld.value ?? [] : []);
-      setAcls(ac.status === "fulfilled" ? ac.value ?? [] : []);
+      setBrokerCfg(bc.status === "fulfilled" ? (bc.value ?? []) : []);
+      setLogDirs(ld.status === "fulfilled" ? (ld.value ?? []) : []);
+      setAcls(ac.status === "fulfilled" ? (ac.value ?? []) : []);
       setOpsLoading(false);
     });
   };
@@ -385,29 +402,47 @@ export default function KafkaPage() {
         headers[h.key.trim()] = h.value;
       });
     return {
-      topics: simForm.topics,
+      topics: prodTopics,
       groups: simForm.groups,
       count,
       rate: simForm.rate,
       partition: simForm.partition,
-      valueTemplate: simForm.valTpl,
+      // Key / Value 与「发送消息」共用同一套输入：Key 留空就是无 key，
+      // 填了可写 {{seq}} {{uuid}} {{ts}} {{topic}} 占位符
+      keyTemplate: prodKey,
+      valueTemplate: prodValue,
       headers,
     };
   };
 
+  /** 投递结束后把左栏「N 条」和消息列表拉一次，否则看着像没投进去 */
+  const refreshAfterSim = (topics: string[]) => {
+    if (!connId) return;
+    getTopicStats(connId)
+      .then(setStats)
+      .catch(() => {});
+    // 实时 tail 开着时不要主动拉历史：tail 自己会把新消息追加进来，
+    // 这里再 setMessages 一次会把「只显示新消息」的列表换成前 50 条历史
+    if (topics[0] && !tailOn) loadMessages(topics[0], 0);
+  };
+
   const runSim = () => {
     if (!connId) return;
-    if (simForm.topics.length === 0) {
+    if (prodTopics.length === 0) {
       message.warning("先选至少一个主题");
       return;
     }
+    const targets = [...prodTopics];
     setSimStarting(true);
     startSim(connId, buildSimRequest(simForm.count))
       .then((job) => {
         setSimJob(job);
-        message.success(`已开始发送：${job.total} 条，目标 ${job.topics.length} 个主题`);
+        message.success(
+          `已开始投递：${job.total} 条，目标 ${job.topics.length} 个主题`,
+        );
+        setSimTargets(targets);
       })
-      .catch((e) => toastError("启动模拟发送失败", e))
+      .catch((e) => toastError("启动批量投递失败", e))
       .finally(() => setSimStarting(false));
   };
 
@@ -419,25 +454,35 @@ export default function KafkaPage() {
   // 定时器完全在前端，页面卸载/刷新即中止。
   const runSimLoop = async () => {
     if (!connId) return;
-    if (simForm.topics.length === 0) {
+    if (prodTopics.length === 0) {
       message.warning("先选至少一个主题");
       return;
     }
     const cfg = { ...simLoop };
-    const perRound = Math.max(1, simForm.count * simForm.topics.length);
+    setSimTargets([...prodTopics]);
+    const perRound = Math.max(1, simForm.count * prodTopics.length);
     const token = { stop: false };
     simLoopToken.current = token;
     let rounds = 0;
     let sent = 0;
     let failed = 0;
     let failStreak = 0;
-    setSimLoopStat({ running: true, rounds: 0, sent: 0, failed: 0, reason: "" });
+    setSimLoopStat({
+      running: true,
+      rounds: 0,
+      sent: 0,
+      failed: 0,
+      reason: "",
+    });
 
     while (!token.stop) {
       // 本轮条数按剩余额度裁剪，避免最后一轮超发
       const countThisRound = Math.max(
         1,
-        Math.min(simForm.count, Math.ceil((cfg.totalLimit - sent) / Math.max(1, simForm.topics.length)))
+        Math.min(
+          simForm.count,
+          Math.ceil((cfg.totalLimit - sent) / Math.max(1, prodTopics.length)),
+        ),
       );
       let cur: SimJob;
       try {
@@ -446,11 +491,23 @@ export default function KafkaPage() {
         failStreak += 1;
         const msg = errText(e);
         if (failStreak >= cfg.failLimit) {
-          setSimLoopStat({ running: false, rounds, sent, failed, reason: `连续 ${failStreak} 轮启动失败：${msg}` });
+          setSimLoopStat({
+            running: false,
+            rounds,
+            sent,
+            failed,
+            reason: `连续 ${failStreak} 轮启动失败：${msg}`,
+          });
           simLoopToken.current = null;
           return;
         }
-        setSimLoopStat({ running: true, rounds, sent, failed, reason: `本轮启动失败（${msg}），${cfg.intervalSec}s 后重试` });
+        setSimLoopStat({
+          running: true,
+          rounds,
+          sent,
+          failed,
+          reason: `本轮启动失败（${msg}），${cfg.intervalSec}s 后重试`,
+        });
         await new Promise((r) => setTimeout(r, cfg.intervalSec * 1000));
         continue;
       }
@@ -465,13 +522,19 @@ export default function KafkaPage() {
       rounds += 1;
       sent += cur.sent;
       failed += cur.failed;
-      failStreak = cur.status === "error" || (cur.total > 0 && cur.failed >= cur.total) ? failStreak + 1 : 0;
+      failStreak =
+        cur.status === "error" || (cur.total > 0 && cur.failed >= cur.total)
+          ? failStreak + 1
+          : 0;
 
       let reason = "";
       if (token.stop) reason = "手动停止";
-      else if (sent >= cfg.totalLimit) reason = `达到总量上限 ${cfg.totalLimit} 条`;
-      else if (cfg.maxRounds > 0 && rounds >= cfg.maxRounds) reason = `达到轮次上限 ${cfg.maxRounds} 轮`;
-      else if (failStreak >= cfg.failLimit) reason = `连续 ${failStreak} 轮投递失败`;
+      else if (sent >= cfg.totalLimit)
+        reason = `达到总量上限 ${cfg.totalLimit} 条`;
+      else if (cfg.maxRounds > 0 && rounds >= cfg.maxRounds)
+        reason = `达到轮次上限 ${cfg.maxRounds} 轮`;
+      else if (failStreak >= cfg.failLimit)
+        reason = `连续 ${failStreak} 轮投递失败`;
 
       if (reason) {
         setSimLoopStat({ running: false, rounds, sent, failed, reason });
@@ -479,7 +542,13 @@ export default function KafkaPage() {
         message.info(`循环发送结束：${reason}`);
         return;
       }
-      setSimLoopStat({ running: true, rounds, sent, failed, reason: `下一轮将在 ${cfg.intervalSec}s 后开始` });
+      setSimLoopStat({
+        running: true,
+        rounds,
+        sent,
+        failed,
+        reason: `下一轮将在 ${cfg.intervalSec}s 后开始`,
+      });
 
       const until = Date.now() + cfg.intervalSec * 1000;
       while (Date.now() < until && !token.stop) {
@@ -508,6 +577,13 @@ export default function KafkaPage() {
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId, simJob?.id, simJob?.status]);
+
+  // 投递到终态后刷新一次左栏条数与消息列表
+  useEffect(() => {
+    if (!simJob || simJob.status === "running" || !connId) return;
+    refreshAfterSim(simTargets);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [simJob?.id, simJob?.status]);
 
   useEffect(() => {
     if (tab === "cluster") loadOps();
@@ -543,11 +619,14 @@ export default function KafkaPage() {
     deleteACL(connId, {
       principal: row.principal,
       host: row.host,
-      resourceType: row.resourceType.toLowerCase() as "topic" | "group" | "cluster",
-      resourceName: row.resourceType.toLowerCase() === "cluster" ? "" : row.resourceName,
+      resourceType: row.resourceType.toLowerCase() as
+        "topic" | "group" | "cluster",
+      resourceName:
+        row.resourceType.toLowerCase() === "cluster" ? "" : row.resourceName,
       operation: row.operation.toLowerCase(),
       permission: row.permission.toLowerCase() as "allow" | "deny",
-      pattern: row.pattern.toLowerCase() === "prefixed" ? "prefixed" : "literal",
+      pattern:
+        row.pattern.toLowerCase() === "prefixed" ? "prefixed" : "literal",
     })
       .then(() => {
         message.success("ACL 已删除");
@@ -575,7 +654,9 @@ export default function KafkaPage() {
       listMessages(connId, selected, { offset: -1, limit: 100, partition })
         .then((fresh) => {
           if (stopped || fresh.length === 0) return;
-          const add = fresh.filter((m) => !seen.has(`${m.partition}-${m.offset}`));
+          const add = fresh.filter(
+            (m) => !seen.has(`${m.partition}-${m.offset}`),
+          );
           add.forEach((m) => seen.add(`${m.partition}-${m.offset}`));
           if (add.length === 0) return;
           setMessages((prev) => [...prev, ...add].slice(-500));
@@ -589,19 +670,68 @@ export default function KafkaPage() {
   }, [tailOn, selected, partFilter, scanRes, connId]);
 
   if (!connId || !conn) {
-    return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+    return (
+      <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>
+    );
   }
 
   const loadMessages = (
     topic: string,
     off: number,
-    extra: { timestamp?: number; partition?: number } = {}
+    extra: {
+      timestamp?: number;
+      /** undefined 走当前分区筛选，null 表示显式「全部」 */
+      partition?: number | null;
+      order?: "asc" | "desc";
+      before?: number;
+    } = {},
   ) => {
-    const partition = extra.partition ?? (partFilter === "all" ? undefined : Number(partFilter));
+    const partition =
+      extra.partition === undefined
+        ? partFilter === "all"
+          ? undefined
+          : Number(partFilter)
+        : (extra.partition ?? undefined);
+    const order = extra.order ?? msgOrder;
+    const before =
+      extra.before ?? (order === "desc" ? descBefore : undefined);
     setScanRes(null);
-    listMessages(connId, topic, { offset: off, limit: 50, timestamp: extra.timestamp, partition })
+    listMessages(connId, topic, {
+      offset: off,
+      limit: 50,
+      timestamp: extra.timestamp,
+      partition,
+      order,
+      before: before || undefined,
+    })
       .then(setMessages)
       .catch((e) => toastError(e));
+  };
+
+  /** 正序 / 倒序切换：倒序时清掉游标重新取最新一页 */
+  const toggleOrder = () => {
+    const next = msgOrder === "asc" ? "desc" : "asc";
+    setMsgOrder(next);
+    setDescBefore(0);
+    setOffset(0);
+    // tail 只会往末尾追加新消息，倒序时先关掉
+    if (next === "desc") setTailOn(false);
+    if (!selected) return;
+    loadMessages(selected, 0, { order: next, before: 0 });
+  };
+
+  // 倒序翻页：往更早一页，用当前列表最后一条的时间当游标
+  const olderPage = () => {
+    const last = messages[messages.length - 1];
+    if (!last) return;
+    setDescBefore(last.timestamp);
+    loadMessages(selected, 0, { order: "desc", before: last.timestamp });
+  };
+
+  // 倒序回到最新一页
+  const newestPage = () => {
+    setDescBefore(0);
+    loadMessages(selected, 0, { order: "desc", before: 0 });
   };
 
   // 时间跳转：让 broker 解析「该时间点之后的第一条」，比在前端翻页准
@@ -616,6 +746,12 @@ export default function KafkaPage() {
       return;
     }
     setOffset(0);
+    // 倒序下「跳到该时间点」= 看这个时间点之前的最新一页
+    if (msgOrder === "desc") {
+      setDescBefore(ms);
+      loadMessages(selected, 0, { order: "desc", before: ms });
+      return;
+    }
     loadMessages(selected, 0, { timestamp: ms });
   };
 
@@ -627,15 +763,25 @@ export default function KafkaPage() {
       return;
     }
     setScanning(true);
-    searchMessages(connId, { topic: selected, q: scanQ.trim(), field: scanField, limit: 200, maxScan: 5000 })
+    searchMessages(connId, {
+      topic: selected,
+      q: scanQ.trim(),
+      field: scanField,
+      limit: 200,
+      maxScan: 5000,
+    })
       .then((res) => {
         setScanRes(res);
         if (res.messages.length === 0) {
           message.info(`已扫描 ${res.scanned} 条，没有匹配`);
         } else if (res.truncated) {
-          message.warning(`命中 ${res.messages.length} 条，扫描 ${res.scanned} 条后停止（达到上限）`);
+          message.warning(
+            `命中 ${res.messages.length} 条，扫描 ${res.scanned} 条后停止（达到上限）`,
+          );
         } else {
-          message.success(`命中 ${res.messages.length} 条，共扫描 ${res.scanned} 条`);
+          message.success(
+            `命中 ${res.messages.length} 条，共扫描 ${res.scanned} 条`,
+          );
         }
       })
       .catch((e) => toastError("搜索失败", e))
@@ -648,6 +794,17 @@ export default function KafkaPage() {
     setFwdTopic(selected);
     setFwdKey(m.key);
     setFwdValue(m.value);
+  };
+
+  const copyText = (txt: string, label: string) => {
+    if (txt == null) {
+      message.warning(`该消息没有${label}`);
+      return;
+    }
+    navigator.clipboard
+      ?.writeText(txt)
+      .then(() => message.success(`已复制${label}`))
+      .catch(() => message.warning("复制失败"));
   };
 
   const submitForward = () => {
@@ -677,15 +834,39 @@ export default function KafkaPage() {
     setScanRes(null);
     setPartFilter("all");
     setTailOn(false);
+    setDetailMsg(null);
+    setToolsOpen(false);
     setTab("messages");
     loadMessages(t, 0);
-    listPartitions(connId, t).then(setPartitions).catch((e) => toastError(e));
+    listPartitions(connId, t)
+      .then(setPartitions)
+      .catch((e) => toastError(e));
     loadConfigs(t);
   };
 
   const selectGroup = (g: string) => {
     setSelectedGroup(g);
-    listGroupLags(connId, g).then(setLags).catch((e) => toastError(e));
+    listGroupLags(connId, g)
+      .then(setLags)
+      .catch((e) => toastError(e));
+  };
+
+  /** 调试面板里换目标主题：只换目标，不收起工具面板也不切页签（selectTopic 会关面板） */
+  /** 调试面板换主题（可多选）：右侧消息区跟第一个主题走，不收起工具面板 */
+  const switchTopic = (list: string[]) => {
+    setProdTopics(list);
+    const t = list[0] ?? "";
+    if (t === selected) return;
+    setSelected(t);
+    setOffset(0);
+    setDescBefore(0);
+    setDetailMsg(null);
+    if (!t) return;
+    loadMessages(t, 0, { before: 0 });
+    listPartitions(connId, t)
+      .then(setPartitions)
+      .catch(() => {});
+    loadConfigs(t);
   };
 
   const prevPage = () => {
@@ -700,17 +881,32 @@ export default function KafkaPage() {
     loadMessages(selected, off);
   };
 
+  /** 发送：选了几个主题就各发一条（Key / Value 共用） */
   const produce = () => {
-    if (!selected || !prodValue.trim()) {
+    if (prodTopics.length === 0) {
+      message.warning("先选一个目标主题");
+      return;
+    }
+    if (!prodValue.trim()) {
       message.warning("请输入消息内容");
       return;
     }
-    produceMessage(connId, selected, prodKey, prodValue)
+    Promise.all(
+      prodTopics.map((t) => produceMessage(connId, t, prodKey, prodValue)),
+    )
       .then(() => {
-        message.success("消息已发送");
+        message.success(
+          prodTopics.length > 1
+            ? `已发送到 ${prodTopics.length} 个主题`
+            : "消息已发送",
+        );
         setProdKey("");
         setProdValue("");
-        loadMessages(selected, 0);
+        loadMessages(prodTopics[0], 0);
+        // 左栏的「N 条」也要跟着 +1，否则刚发完看着像没发出去
+        getTopicStats(connId)
+          .then(setStats)
+          .catch(() => {});
       })
       .catch((e) => {
         toastError("发送失败", e);
@@ -739,7 +935,8 @@ export default function KafkaPage() {
     const shown = names.slice(0, 5);
     const rest = names.length - shown.length;
     modal.confirm({
-      title: names.length > 1 ? `删除 ${names.length} 个主题？` : "删除这个主题？",
+      title:
+        names.length > 1 ? `删除 ${names.length} 个主题？` : "删除这个主题？",
       icon: <Trash2 className="h-4 w-4 text-danger" />,
       okText: "删除",
       okType: "danger",
@@ -749,14 +946,21 @@ export default function KafkaPage() {
         <div className="space-y-1.5 pt-1 text-xs">
           <div className="space-y-0.5 rounded-md border border-line-subtle bg-surface-raised/40 px-2 py-1.5">
             {shown.map((n) => (
-              <div key={n} className="truncate font-mono text-content" title={n}>
+              <div
+                key={n}
+                className="truncate font-mono text-content"
+                title={n}
+              >
                 {n}
               </div>
             ))}
-            {rest > 0 && <div className="text-content-faint">…另有 {rest} 个</div>}
+            {rest > 0 && (
+              <div className="text-content-faint">…另有 {rest} 个</div>
+            )}
           </div>
           <div className="text-content-faint">
-            主题及其全部消息会从 broker 永久删除，不可恢复；被订阅中的主题删除后消费者会报错
+            主题及其全部消息会从 broker
+            永久删除，不可恢复；被订阅中的主题删除后消费者会报错
           </div>
         </div>
       ),
@@ -831,7 +1035,9 @@ export default function KafkaPage() {
     message.success(`已重置 ${res.length} 个分区`);
     setResetOpen(false);
     setResetPreview(null);
-    listGroupLags(connId, selectedGroup).then(setLags).catch(() => undefined);
+    listGroupLags(connId, selectedGroup)
+      .then(setLags)
+      .catch(() => undefined);
   };
 
   const openTrim = () => {
@@ -863,7 +1069,9 @@ export default function KafkaPage() {
         setTrimOpen(false);
         setTrimPreview(null);
         loadMessages(selected, 0);
-        listPartitions(connId, selected).then(setPartitions).catch(() => undefined);
+        listPartitions(connId, selected)
+          .then(setPartitions)
+          .catch(() => undefined);
       })
       .catch((e) => toastError(dryRun ? "预览失败" : "删除消息失败", e));
   };
@@ -891,14 +1099,18 @@ export default function KafkaPage() {
       .then(() => {
         message.success(`已扩到 ${partTotal} 个分区`);
         setPartOpen(false);
-        listPartitions(connId, selected).then(setPartitions).catch(() => undefined);
+        listPartitions(connId, selected)
+          .then(setPartitions)
+          .catch(() => undefined);
         load();
       })
       .catch((e) => toastError("增加分区失败", e));
   };
 
   const exportMessages = () => {
-    const blob = new Blob([JSON.stringify(messages, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(messages, null, 2)], {
+      type: "application/json",
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -914,8 +1126,12 @@ export default function KafkaPage() {
       return;
     }
     const lines = ["topic,partition,offset,lag"];
-    lags.forEach((l) => lines.push([l.topic, l.partition, l.offset, l.lag].join(",")));
-    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
+    lags.forEach((l) =>
+      lines.push([l.topic, l.partition, l.offset, l.lag].join(",")),
+    );
+    const blob = new Blob([lines.join("\n")], {
+      type: "text/csv;charset=utf-8",
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -945,7 +1161,11 @@ export default function KafkaPage() {
         // topic-partition,offset
         const m = line.match(/^(.+)-(\d+)\s*[,\t]\s*(-?\d+)$/);
         if (m) {
-          rows.push({ topic: m[1], partition: Number(m[2]), offset: Number(m[3]) });
+          rows.push({
+            topic: m[1],
+            partition: Number(m[2]),
+            offset: Number(m[3]),
+          });
           return;
         }
         bad.push(line);
@@ -957,7 +1177,9 @@ export default function KafkaPage() {
     if (!selectedGroup) return;
     const { rows, bad } = parseImportRows();
     if (bad.length > 0) {
-      message.error(`有 ${bad.length} 行无法解析，例如：${bad[0].slice(0, 40)}`);
+      message.error(
+        `有 ${bad.length} 行无法解析，例如：${bad[0].slice(0, 40)}`,
+      );
       return;
     }
     if (rows.length === 0) {
@@ -974,7 +1196,9 @@ export default function KafkaPage() {
         message.success(`已导入 ${res.length} 个分区位点`);
         setImportOpen(false);
         setImportPreview(null);
-        listGroupLags(connId, selectedGroup).then(setLags).catch(() => undefined);
+        listGroupLags(connId, selectedGroup)
+          .then(setLags)
+          .catch(() => undefined);
       })
       .catch((e) => toastError(dryRun ? "校验失败" : "导入失败", e));
   };
@@ -1015,14 +1239,24 @@ export default function KafkaPage() {
   }, [messages, filter, scanRes]);
 
   const shownConfigs = useMemo(
-    () => (showAllConfigs ? configs : configs.filter((c) => c.source !== "默认值")),
-    [configs, showAllConfigs]
+    () =>
+      showAllConfigs ? configs : configs.filter((c) => c.source !== "默认值"),
+    [configs, showAllConfigs],
   );
 
   // 内部主题（__consumer_offsets 之类）默认不显示，避免污染列表
   const shownTopics = useMemo(
-    () => (showInternal ? topics : topics.filter((t) => !t.internal && !t.name.startsWith("__"))),
-    [topics, showInternal]
+    () =>
+      showInternal
+        ? topics
+        : topics.filter((t) => !t.internal && !t.name.startsWith("__")),
+    [topics, showInternal],
+  );
+
+  /** 调试面板当前目标主题的元信息（分区数等），用于在下拉旁给一行摘要 */
+  const selectedTopic = useMemo(
+    () => topics.find((t) => t.name === selected),
+    [topics, selected],
   );
 
   const statOf = useMemo(() => {
@@ -1061,7 +1295,9 @@ export default function KafkaPage() {
             <div className="m-2 rounded-md border border-danger/35 bg-danger/5 p-2 text-[11px] leading-4 text-danger">
               <div className="mb-1 flex items-start gap-1">
                 <AlertCircle className="mt-px h-3 w-3 shrink-0" />
-                <span className="break-all whitespace-pre-wrap">{metaError}</span>
+                <span className="break-all whitespace-pre-wrap">
+                  {metaError}
+                </span>
               </div>
               <button
                 type="button"
@@ -1074,7 +1310,9 @@ export default function KafkaPage() {
           )}
           <div className="group flex items-center gap-1.5 px-3 py-2 text-xs text-content-muted">
             <ListTree className="h-3.5 w-3.5" /> 主题（{shownTopics.length}）
-            {loadingMeta && <Loader2 className="h-3 w-3 animate-spin text-content-faint" />}
+            {loadingMeta && (
+              <Loader2 className="h-3 w-3 animate-spin text-content-faint" />
+            )}
             <button
               type="button"
               title="新建主题"
@@ -1111,7 +1349,9 @@ export default function KafkaPage() {
                 type="button"
                 onClick={() =>
                   setPicked(
-                    shownTopics.length === picked.length ? [] : shownTopics.map((t) => t.name)
+                    shownTopics.length === picked.length
+                      ? []
+                      : shownTopics.map((t) => t.name),
                   )
                 }
                 className="cursor-pointer whitespace-nowrap rounded border border-line px-1.5 py-0.5 hover:text-content"
@@ -1130,7 +1370,7 @@ export default function KafkaPage() {
                         const fail = Object.keys(res.failed ?? {});
                         if (fail.length) {
                           message.warning(
-                            `已删除 ${n} 个，失败 ${fail.length} 个：${fail.slice(0, 3).join(", ")}`
+                            `已删除 ${n} 个，失败 ${fail.length} 个：${fail.slice(0, 3).join(", ")}`,
                           );
                         } else {
                           message.success(`已删除 ${n} 个主题`);
@@ -1146,9 +1386,9 @@ export default function KafkaPage() {
                   picked.length
                     ? "border-danger/40 text-danger hover:bg-danger/10"
                     : "cursor-not-allowed border-line text-content-faint"
-                  }`}
-                >
-                  删除选中（{picked.length}）
+                }`}
+              >
+                删除选中（{picked.length}）
               </button>
             </div>
           )}
@@ -1156,7 +1396,9 @@ export default function KafkaPage() {
             <div
               key={t.name}
               className={`group flex items-center gap-2 px-3 py-1.5 text-sm transition-colors ${
-                selected === t.name ? "bg-primary/15 text-primary" : "text-content hover:bg-surface-raised"
+                selected === t.name
+                  ? "bg-primary/15 text-primary"
+                  : "text-content hover:bg-surface-raised"
               }`}
             >
               {batchMode && (
@@ -1165,7 +1407,9 @@ export default function KafkaPage() {
                   checked={picked.includes(t.name)}
                   onChange={(e) =>
                     setPicked((prev) =>
-                      e.target.checked ? [...prev, t.name] : prev.filter((x) => x !== t.name)
+                      e.target.checked
+                        ? [...prev, t.name]
+                        : prev.filter((x) => x !== t.name),
                     )
                   }
                 />
@@ -1181,12 +1425,16 @@ export default function KafkaPage() {
                     {statOf.get(t.name)!.messages.toLocaleString()} 条
                   </span>
                 )}
-                <span className="ml-auto shrink-0 text-xs text-content-faint">{t.partitions} 分区</span>
+                <span className="ml-auto shrink-0 text-xs text-content-faint">
+                  {t.partitions} 分区
+                </span>
               </button>
               <button
                 type="button"
                 title="删除主题"
-                onClick={() => confirmDeleteTopics([t.name], () => removeTopic(t.name))}
+                onClick={() =>
+                  confirmDeleteTopics([t.name], () => removeTopic(t.name))
+                }
                 className="cursor-pointer rounded p-0.5 text-content-faint opacity-0 transition-opacity group-hover:opacity-100 hover:bg-danger/10 hover:text-danger"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -1195,7 +1443,9 @@ export default function KafkaPage() {
           ))}
           {!loadingMeta && shownTopics.length === 0 && (
             <div className="px-3 py-2 text-xs text-content-faint">
-              {topics.length > 0 ? "仅剩内部主题，可勾选上方「内部主题」查看" : "暂无主题，点右上角 + 新建"}
+              {topics.length > 0
+                ? "仅剩内部主题，可勾选上方「内部主题」查看"
+                : "暂无主题，点右上角 + 新建"}
             </div>
           )}
 
@@ -1206,7 +1456,9 @@ export default function KafkaPage() {
             <div
               key={g}
               className={`group flex items-center gap-2 px-3 py-1 text-sm transition-colors ${
-                selectedGroup === g ? "bg-primary/15 text-primary" : "text-content-secondary hover:bg-surface-raised"
+                selectedGroup === g
+                  ? "bg-primary/15 text-primary"
+                  : "text-content-secondary hover:bg-surface-raised"
               }`}
             >
               <button
@@ -1234,6 +1486,24 @@ export default function KafkaPage() {
               </Popconfirm>
             </div>
           ))}
+
+          <div className="mt-4 border-t border-line px-3 py-2">
+            <button
+              type="button"
+              onClick={() => {
+                // 打开调试工具时收拢高级区，回到最常用的「发送一条」
+                if (!toolsOpen) setAdvOpen(false);
+                setToolsOpen((o) => !o);
+              }}
+              className={`flex w-full items-center gap-1.5 rounded px-1 py-1 text-xs transition-colors ${
+                toolsOpen
+                  ? "bg-primary/15 text-primary"
+                  : "text-content-muted hover:bg-surface-raised hover:text-content"
+              }`}
+            >
+              <Wrench className="h-3.5 w-3.5" /> 调试工具
+            </button>
+          </div>
 
           {selectedGroup && (
             <div className="mt-2 border-t border-line px-3 py-2">
@@ -1273,13 +1543,24 @@ export default function KafkaPage() {
                 </button>
               </div>
               {lags.length === 0 && (
-                <div className="py-1 text-[11px] text-content-faint">该组没有已提交的位点</div>
+                <div className="py-1 text-[11px] text-content-faint">
+                  该组没有已提交的位点
+                </div>
               )}
               {lags.map((l) => (
-                <div key={l.topic + l.partition} className="flex items-center gap-2 py-0.5 font-mono text-xs text-content-secondary">
-                  <span className="truncate">{l.topic}-{l.partition}</span>
+                <div
+                  key={l.topic + l.partition}
+                  className="flex items-center gap-2 py-0.5 font-mono text-xs text-content-secondary"
+                >
+                  <span className="truncate">
+                    {l.topic}-{l.partition}
+                  </span>
                   <span className="ml-auto shrink-0">offset={l.offset}</span>
-                  <span className={`shrink-0 ${l.lag > 0 ? "text-warning" : "text-success"}`}>lag={l.lag}</span>
+                  <span
+                    className={`shrink-0 ${l.lag > 0 ? "text-warning" : "text-success"}`}
+                  >
+                    lag={l.lag}
+                  </span>
                 </div>
               ))}
             </div>
@@ -1289,7 +1570,16 @@ export default function KafkaPage() {
         <div className="flex min-w-0 flex-1 flex-col">
           {/* Tab 栏 */}
           <div className="flex items-center gap-1 border-b border-line px-3 py-1.5">
-            {(["messages", "partitions", "produce", "configs", "cluster", "clients", "schema", "sim"] as Tab[]).map((t) => (
+            {(
+              [
+                "messages",
+                "partitions",
+                "configs",
+                "cluster",
+                "clients",
+                "schema",
+              ] as Tab[]
+            ).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -1299,7 +1589,9 @@ export default function KafkaPage() {
                   if (t === "schema") loadSchema();
                 }}
                 className={`cursor-pointer rounded px-2 py-0.5 text-xs transition-colors ${
-                  tab === t ? "bg-primary/15 text-primary" : "text-content-muted hover:bg-surface-raised"
+                  tab === t
+                    ? "bg-primary/15 text-primary"
+                    : "text-content-muted hover:bg-surface-raised"
                 }`}
               >
                 {TAB_LABEL[t]}
@@ -1308,40 +1600,83 @@ export default function KafkaPage() {
           </div>
 
           <div className="min-h-0 flex-1 overflow-auto p-3">
-            {!selected && !showCluster && !showClients && tab !== "schema" && tab !== "sim" && (
-              <div className="flex h-full items-center justify-center text-sm text-content-faint">
-                从左侧选择主题
-              </div>
-            )}
+            {!selected &&
+              !showCluster &&
+              !showClients &&
+              !toolsOpen &&
+              tab !== "schema" && (
+                <div className="flex h-full items-center justify-center text-sm text-content-faint">
+                  从左侧选择主题
+                </div>
+              )}
 
-            {selected && tab === "messages" && (
-              <div>
-                {/* 第一行：定位 / 分区 / 时间跳转 */}
+            {selected && !toolsOpen && tab === "messages" && (
+              <div className="flex h-full flex-col">
+                {/* 第一行：定位 / 顺序 / 分区 */}
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-content-muted">
                   <span className="font-mono text-content">{selected}</span>
                   <span>起始 offset</span>
                   <Input
                     value={String(offset)}
                     onChange={(e) => setOffset(Number(e.target.value))}
+                    disabled={msgOrder === "desc"}
                     style={{ width: 90 }}
                   />
-                  <Button size="small" variant="outlined" onClick={() => loadMessages(selected, offset)}>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    disabled={msgOrder === "desc"}
+                    onClick={() => loadMessages(selected, offset)}
+                  >
                     定位
                   </Button>
+                  <span>顺序</span>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      size="small"
+                      variant={msgOrder === "asc" ? "solid" : "outlined"}
+                      onClick={() => msgOrder !== "asc" && toggleOrder()}
+                    >
+                      正序
+                    </Button>
+                    <Button
+                      size="small"
+                      variant={msgOrder === "desc" ? "solid" : "outlined"}
+                      onClick={() => msgOrder !== "desc" && toggleOrder()}
+                    >
+                      倒序
+                    </Button>
+                  </div>
                   <span>分区</span>
                   <Select
                     size="small"
                     value={partFilter}
-                    onChange={(v) => setPartFilter(v)}
+                    onChange={(v) => {
+                      setPartFilter(v);
+                      if (!selected) return;
+                      setOffset(0);
+                      setDescBefore(0);
+                      loadMessages(selected, 0, {
+                        partition: v === "all" ? null : Number(v),
+                        before: 0,
+                      });
+                    }}
                     style={{ width: 110 }}
                     options={[
                       { value: "all", label: "全部" },
-                      ...Array.from({ length: Math.max(partitions.length, 1) }, (_, i) => ({
-                        value: String(i),
-                        label: `分区 ${i}`,
-                      })),
+                      ...Array.from(
+                        { length: Math.max(partitions.length, 1) },
+                        (_, i) => ({
+                          value: String(i),
+                          label: `分区 ${i}`,
+                        }),
+                      ),
                     ]}
                   />
+                </div>
+
+                {/* 第二行：时间跳转 / 实时 tail / Hex */}
+                <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-content-muted">
                   <Input
                     type="datetime-local"
                     size="small"
@@ -1355,16 +1690,40 @@ export default function KafkaPage() {
                   <Button
                     size="small"
                     variant={tailOn ? "solid" : "outlined"}
-                    onClick={() => setTailOn(!tailOn)}
+                    title={
+                      msgOrder === "desc"
+                        ? "实时接收会切回正序（新消息只能从末尾往后追加）"
+                        : undefined
+                    }
+                    onClick={() => {
+                      if (tailOn) {
+                        setTailOn(false);
+                        return;
+                      }
+                      // 倒序是「从最新往回翻」，和只追加新消息的 tail 语义冲突：
+                      // 直接开 tail 会什么都看不见，所以顺手切回正序。
+                      // 这里不主动 loadMessages：tail 启动时会自己清空并拉基线，
+                      // 否则异步返回的历史数据会把 tail 列表盖回去。
+                      if (msgOrder === "desc") {
+                        setMsgOrder("asc");
+                        setDescBefore(0);
+                        setOffset(0);
+                      }
+                      setTailOn(true);
+                    }}
                   >
                     {tailOn ? "停止 tail" : "实时 tail"}
                   </Button>
-                  <Button size="small" variant={hexView ? "solid" : "outlined"} onClick={() => setHexView(!hexView)}>
+                  <Button
+                    size="small"
+                    variant={hexView ? "solid" : "outlined"}
+                    onClick={() => setHexView(!hexView)}
+                  >
                     Hex
                   </Button>
                 </div>
 
-                {/* 第二行：服务端搜索 / 本批过滤 / 导出 */}
+                {/* 第三行：服务端搜索 / 本批过滤 / 导出 */}
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-content-muted">
                   <Select
                     size="small"
@@ -1386,8 +1745,17 @@ export default function KafkaPage() {
                     allowClear
                     style={{ width: 300 }}
                   />
-                  <Button size="small" variant="outlined" onClick={runScan} disabled={scanning}>
-                    {scanning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    onClick={runScan}
+                    disabled={scanning}
+                  >
+                    {scanning ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
                     搜索
                   </Button>
                   <Input
@@ -1398,30 +1766,71 @@ export default function KafkaPage() {
                     style={{ width: 160 }}
                   />
                   <div className="ml-auto flex gap-1">
-                    <Button size="small" variant="outlined" onClick={exportMessages} disabled={messages.length === 0}>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      onClick={exportMessages}
+                      disabled={messages.length === 0}
+                    >
                       导出
-                    </Button>
-                    <Button size="small" variant="outlined" danger onClick={openTrim}>
-                      删除消息
                     </Button>
                     <Button
                       size="small"
                       variant="outlined"
-                      disabled={offset === 0 || tailOn || !!scanRes}
-                      onClick={prevPage}
+                      danger
+                      onClick={openTrim}
                     >
-                      上一页
+                      删除消息
                     </Button>
-                    <Button size="small" variant="outlined" disabled={tailOn || !!scanRes} onClick={nextPage}>
-                      下一页
-                    </Button>
+                    {msgOrder === "desc" ? (
+                      <>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          disabled={messages.length < 50 || !!scanRes}
+                          title="取比本页更早的 50 条"
+                          onClick={olderPage}
+                        >
+                          更早
+                        </Button>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          disabled={descBefore === 0 || !!scanRes}
+                          title="回到最新的一页"
+                          onClick={newestPage}
+                        >
+                          最新
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          disabled={offset === 0 || tailOn || !!scanRes}
+                          onClick={prevPage}
+                        >
+                          上一页
+                        </Button>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          disabled={tailOn || !!scanRes}
+                          onClick={nextPage}
+                        >
+                          下一页
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </div>
 
                 {scanRes && (
                   <div className="mb-2 flex flex-wrap items-center gap-2 rounded-md border border-primary/30 bg-primary-subtle px-2 py-1 text-[11px] text-primary">
                     <span>
-                      服务端搜索「{scanQ}」：命中 {scanRes.messages.length} 条，已扫描 {scanRes.scanned} 条
+                      服务端搜索「{scanQ}」：命中 {scanRes.messages.length}{" "}
+                      条，已扫描 {scanRes.scanned} 条
                       {scanRes.truncated ? "（达到上限提前停止）" : ""}
                     </span>
                     <button
@@ -1437,72 +1846,250 @@ export default function KafkaPage() {
                   </div>
                 )}
                 {tailOn && (
-                  <div className="mb-2 text-[11px] text-success">实时 tail 中：每 3 秒拉取新消息，最多保留 500 条</div>
+                  <div className="mb-2 text-[11px] text-success">
+                    实时 tail 中：每 3 秒拉取新消息，最多保留 500 条
+                  </div>
                 )}
                 {filter && (
                   <div className="mb-2 text-[11px] text-content-faint">
-                    当前批次 {messages.length} 条，命中 {visibleMessages.length} 条（过滤只作用于已加载的批次）
+                    当前批次 {messages.length} 条，命中 {visibleMessages.length}{" "}
+                    条（过滤只作用于已加载的批次）
                   </div>
                 )}
-                {visibleMessages.map((m, i) => (
-                  <div key={`${m.partition}-${m.offset}-${i}`} className="mb-2 rounded-lg border border-line-subtle bg-surface-panel p-3 text-xs">
-                    <div className="mb-1 flex flex-wrap items-center gap-3 font-mono text-content-faint">
-                      <span>partition={m.partition}</span>
-                      <span>offset={m.offset}</span>
-                      <span>{fmtTime(m.timestamp)}</span>
-                      <span className="text-content-faint">{new TextEncoder().encode(m.value).length} B</span>
-                      <div className="ml-auto flex gap-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(m.value);
-                            message.success("已复制消息内容");
-                          }}
-                          className="cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
-                        >
-                          复制
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openForward(m)}
-                          className="cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
-                        >
-                          转发
-                        </button>
+                <div className="mt-1 flex min-h-0 flex-1 gap-3">
+                  <div className="min-w-0 flex-1 overflow-auto">
+                    <Table
+                      size="small"
+                      rowKey={(m) => `${m.partition}-${m.offset}`}
+                      dataSource={visibleMessages}
+                      pagination={false}
+                      scroll={{ x: "max-content" }}
+                      rowClassName={(m) =>
+                        detailMsg &&
+                        `${m.partition}-${m.offset}` ===
+                          `${detailMsg.partition}-${detailMsg.offset}`
+                          ? "kafka-msg-row-selected"
+                          : ""
+                      }
+                      onRow={(m) => ({ onClick: () => setDetailMsg(m) })}
+                      // 实时 tail 时列表本来就从空开始，空态要说清楚是在等新消息，
+                      // 否则看起来像"没有数据"
+                      locale={
+                        tailOn && !filter
+                          ? {
+                              emptyText: (
+                                <span className="text-xs text-content-faint">
+                                  实时接收中：等待新消息写入（每 3 秒拉取一次）
+                                </span>
+                              ),
+                            }
+                          : undefined
+                      }
+                      columns={[
+                        {
+                          title: "分区",
+                          dataIndex: "partition",
+                          width: 70,
+                          align: "right",
+                          render: (v: number) => (
+                            <span className="font-mono">{v}</span>
+                          ),
+                        },
+                        {
+                          title: "Offset",
+                          dataIndex: "offset",
+                          width: 85,
+                          align: "right",
+                          render: (v: number) => (
+                            <span className="font-mono">{v}</span>
+                          ),
+                        },
+                        {
+                          title: "时间",
+                          dataIndex: "timestamp",
+                          width: 150,
+                          render: (v: number) => (
+                            <span className="font-mono">{fmtTime(v)}</span>
+                          ),
+                        },
+                        {
+                          title: "Key",
+                          dataIndex: "key",
+                          width: 160,
+                          render: (v: string) => (
+                            <span
+                              className="block truncate font-mono text-primary-light"
+                              title={v || "—"}
+                            >
+                              {v || "—"}
+                            </span>
+                          ),
+                        },
+                        {
+                          title: "Value",
+                          dataIndex: "value",
+                          width: 220,
+                          render: (v: string) => (
+                            <span
+                              className="block truncate font-mono text-content"
+                              title={pretty(v)}
+                            >
+                              {pretty(v).replace(/\s+/g, " ")}
+                            </span>
+                          ),
+                        },
+                        {
+                          title: "大小",
+                          dataIndex: "value",
+                          width: 70,
+                          align: "right",
+                          render: (v: string) => (
+                            <span className="font-mono text-content-faint">
+                              {new TextEncoder().encode(v).length} B
+                            </span>
+                          ),
+                        },
+                        {
+                          title: "操作",
+                          width: 110,
+                          render: (_: unknown, m: KafkaMessage) => (
+                            <div
+                              className="flex gap-1"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => copyText(m.value, "Value")}
+                                className="cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
+                              >
+                                复制
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openForward(m)}
+                                className="cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
+                              >
+                                转发
+                              </button>
+                            </div>
+                          ),
+                        },
+                      ]}
+                    />
+                    {messages.length > 0 && visibleMessages.length === 0 && (
+                      <div className="py-6 text-center text-xs text-content-faint">
+                        没有命中过滤条件的消息
                       </div>
-                    </div>
-                    {m.key && (
-                      <div className="mb-1 font-mono text-primary-light break-all">key: {m.key}</div>
                     )}
-                    {m.headers && m.headers.length > 0 && (
-                      <div className="mb-1 flex flex-wrap gap-1">
-                        {m.headers.map((h, hi) => (
-                          <span
-                            key={hi}
-                            className="rounded bg-surface-raised px-1.5 py-0.5 font-mono text-[11px] text-content-secondary"
-                          >
-                            {h.key}: {h.value || "—"}
+                    {messages.length === 0 && !tailOn && !scanRes && (
+                      <div className="py-6 text-center text-xs text-content-faint">
+                        该起点之后没有可读消息（可用「跳到时间点」或「实时
+                        tail」继续观察）
+                      </div>
+                    )}
+                  </div>
+
+                  {detailMsg && (
+                    <aside className="sticky top-0 h-full w-[360px] shrink-0 self-start overflow-auto border-l border-line pl-3">
+                      <div className="space-y-3 text-xs">
+                        <div className="flex items-center">
+                          <span className="text-sm text-content-secondary">
+                            消息详情
                           </span>
-                        ))}
+                          <button
+                            type="button"
+                            onClick={() => setDetailMsg(null)}
+                            className="ml-auto cursor-pointer rounded p-1 text-content-faint hover:bg-surface-raised hover:text-content"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-[80px_1fr] gap-y-1.5">
+                          <span className="text-content-faint">Topic</span>
+                          <span className="break-all font-mono">
+                            {detailMsg.topic}
+                          </span>
+                          <span className="text-content-faint">分区</span>
+                          <span className="font-mono">
+                            {detailMsg.partition}
+                          </span>
+                          <span className="text-content-faint">Offset</span>
+                          <span className="font-mono">{detailMsg.offset}</span>
+                          <span className="text-content-faint">时间</span>
+                          <span className="font-mono">
+                            {fmtTime(detailMsg.timestamp)}
+                          </span>
+                          <span className="text-content-faint">大小</span>
+                          <span className="font-mono">
+                            {new TextEncoder().encode(detailMsg.value).length} B
+                          </span>
+                          <span className="text-content-faint">Key</span>
+                          <span className="break-all font-mono text-primary-light">
+                            {detailMsg.key || "—"}
+                          </span>
+                        </div>
+
+                        {detailMsg.headers && detailMsg.headers.length > 0 && (
+                          <div>
+                            <div className="mb-1 text-content-faint">
+                              Headers
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {detailMsg.headers.map((h, hi) => (
+                                <span
+                                  key={hi}
+                                  className="rounded bg-surface-raised px-1.5 py-0.5 font-mono text-[11px] text-content-secondary"
+                                >
+                                  {h.key}: {h.value || "—"}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <div>
+                          <div className="mb-1 flex items-center">
+                            <span className="text-content-faint">Value</span>
+                            <button
+                              type="button"
+                              onClick={() => copyText(detailMsg.value, "Value")}
+                              className="ml-auto cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
+                            >
+                              复制 Value
+                            </button>
+                          </div>
+                          <pre className="max-h-[320px] overflow-auto whitespace-pre-wrap break-all rounded border border-line-subtle bg-surface-panel p-2 font-mono text-content">
+                            {hexView
+                              ? hexDump(detailMsg.value)
+                              : pretty(detailMsg.value)}
+                          </pre>
+                        </div>
+
+                        <div className="flex gap-1">
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            onClick={() => copyText(detailMsg.key, "Key")}
+                          >
+                            复制 Key
+                          </Button>
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            onClick={() => openForward(detailMsg)}
+                          >
+                            转发
+                          </Button>
+                        </div>
                       </div>
-                    )}
-                    <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all font-mono text-content">
-                      {hexView ? hexDump(m.value) : pretty(m.value)}
-                    </pre>
-                  </div>
-                ))}
-                {messages.length > 0 && visibleMessages.length === 0 && (
-                  <div className="py-6 text-center text-xs text-content-faint">没有命中过滤条件的消息</div>
-                )}
-                {messages.length === 0 && !tailOn && !scanRes && (
-                  <div className="py-6 text-center text-xs text-content-faint">
-                    该起点之后没有可读消息（可用「跳到时间点」或「实时 tail」继续观察）
-                  </div>
-                )}
+                    </aside>
+                  )}
+                </div>
               </div>
             )}
 
-            {selected && tab === "partitions" && (
+            {selected && !toolsOpen && tab === "partitions" && (
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-xs text-content-muted">
                   <span>共 {partitions.length} 个分区</span>
@@ -1511,7 +2098,10 @@ export default function KafkaPage() {
                     variant="outlined"
                     className="ml-auto"
                     onClick={() => {
-                      reassignPartitions(connId, { topic: selected, dryRun: true })
+                      reassignPartitions(connId, {
+                        topic: selected,
+                        dryRun: true,
+                      })
                         .then((res) => {
                           setReassignPlan(res.assignments ?? []);
                           setReassignOpen(true);
@@ -1530,9 +2120,13 @@ export default function KafkaPage() {
                           if (res.error) {
                             message.warning(`部分分区选举失败：${res.error}`);
                           } else {
-                            message.success(`已对 ${res.partitions?.length ?? 0} 个分区触发首选 leader 选举`);
+                            message.success(
+                              `已对 ${res.partitions?.length ?? 0} 个分区触发首选 leader 选举`,
+                            );
                           }
-                          listPartitions(connId, selected).then(setPartitions).catch(() => undefined);
+                          listPartitions(connId, selected)
+                            .then(setPartitions)
+                            .catch(() => undefined);
                         })
                         .catch((e) => toastError("leader 选举失败", e));
                     }}
@@ -1571,7 +2165,11 @@ export default function KafkaPage() {
                       dataIndex: "replicas",
                       render: (v: number[]) => v.join(", "),
                     },
-                    { title: "ISR", dataIndex: "isr", render: (v: number[]) => v.join(", ") },
+                    {
+                      title: "ISR",
+                      dataIndex: "isr",
+                      render: (v: number[]) => v.join(", "),
+                    },
                     {
                       title: "末尾 Offset",
                       dataIndex: "endOffset",
@@ -1584,21 +2182,651 @@ export default function KafkaPage() {
               </div>
             )}
 
-            {selected && tab === "produce" && (
-              <div className="max-w-xl space-y-3">
-                <div className="text-sm text-content-secondary">向主题 {selected} 发送消息</div>
-                <Input value={prodKey} onChange={(e) => setProdKey(e.target.value)} placeholder="Key（可选）" />
-                <Input value={prodValue} onChange={(e) => setProdValue(e.target.value)} placeholder="Value（消息内容）" />
-                <Button type="primary" icon={<Send className="h-4 w-4" />} onClick={produce}>
-                  发送
-                </Button>
+            {toolsOpen && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-content">
+                    发送消息
+                  </span>
+                  <span className="text-[11px] text-content-faint">
+                    主题 / Key / Value 与「高级」批量投递共用同一份输入
+                  </span>
+                </div>
+
+                <div className="max-w-3xl space-y-2.5 rounded-lg border border-line-subtle bg-surface-panel p-3">
+                  <div className="grid grid-cols-1 gap-2.5 md:grid-cols-[minmax(0,1fr)_240px]">
+                    <div>
+                      <div className="mb-1 flex items-center gap-2 text-xs text-content-muted">
+                        目标主题
+                        <span className="text-danger">*</span>
+                        <span className="text-[10px] text-content-faint">
+                          {prodTopics.length > 1
+                            ? `已选 ${prodTopics.length} 个主题`
+                            : selectedTopic
+                              ? `${selectedTopic.internal ? "内部主题 · " : ""}${selectedTopic.partitions} 个分区`
+                              : "可多选"}
+                        </span>
+                      </div>
+                      <Select
+                        mode="multiple"
+                        showSearch
+                        allowClear
+                        value={prodTopics}
+                        onChange={switchTopic}
+                        placeholder={
+                          topics.length
+                            ? "选择要发送的主题"
+                            : "当前集群还没有主题，先创建"
+                        }
+                        style={{ width: "100%" }}
+                        options={shownTopics.map((t) => ({
+                          value: t.name,
+                          label: t.name,
+                        }))}
+                        maxTagCount="responsive"
+                        notFoundContent="没有匹配的主题"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-1 text-xs text-content-muted">
+                        Key（可选）
+                      </div>
+                      <Input
+                        value={prodKey}
+                        onChange={(e) => setProdKey(e.target.value)}
+                        placeholder="可选；批量投递支持 {{seq}} {{ts}} 等占位符"
+                        className="font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        if (advOpen) {
+                          if (simJob?.status === "running") return;
+                          runSim();
+                        } else {
+                          produce();
+                        }
+                      }
+                    }}
+                  >
+                    <div className="mb-1 flex items-center gap-2 text-xs text-content-muted">
+                      Value（消息内容）
+                      <span className="text-danger">*</span>
+                      <span className="ml-auto text-[10px] text-content-faint">
+                        {prodValue.length} 字符 · Ctrl+Enter{" "}
+                        {advOpen ? "投递" : "发送"}
+                      </span>
+                    </div>
+                    <Input.TextArea
+                      value={prodValue}
+                      onChange={(e) => setProdValue(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                          e.preventDefault();
+                          if (advOpen) {
+                            if (simJob?.status === "running") return;
+                            runSim();
+                          } else {
+                            produce();
+                          }
+                        }
+                      }}
+                      placeholder={'{"event":"test","ts":1700000000}'}
+                      autoSize={{ minRows: 8, maxRows: 18 }}
+                      className="font-mono"
+                    />
+                    {advOpen && (
+                      <div className="mt-1 text-[10px] text-content-faint">
+                        批量投递时这条 Value 作为模板，可用{" "}
+                        {"{{seq}} {{uuid}} {{ts}} {{topic}}"}{" "}
+                        占位符；留空则由后端生成内置 JSON
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 高级：分隔线上的胶囊折叠把手，展开后配置直接长在下方 */}
+                  <div className="relative flex items-center justify-center py-1">
+                    <div className="absolute inset-x-0 top-1/2 h-px bg-line-subtle" />
+                    <button
+                      type="button"
+                      title={advOpen ? "高级配置" : "高级配置"}
+                      onClick={() => setAdvOpen((o) => !o)}
+                      className={`relative z-10 flex cursor-pointer items-center gap-1 rounded-full border bg-surface-panel px-2.5 py-[3px] text-[11px] shadow-sm transition-colors ${
+                        advOpen
+                          ? "border-primary/40 text-primary"
+                          : "border-line text-content-muted hover:border-primary/40 hover:text-primary"
+                      }`}
+                    >
+                      {"高级设置"}
+                      <ChevronDown
+                        className={`h-3 w-3 transition-transform ${advOpen ? "rotate-180" : ""}`}
+                      />
+                    </button>
+                  </div>
+
+                  {advOpen && (
+                    <div className="space-y-2.5 rounded border border-line-subtle bg-surface-raised p-2">
+                      <div>
+                        <div className="mb-1 text-xs text-content-muted">
+                          观察消费者组（可选，用来对比发送前后的 lag）
+                        </div>
+                        <Select
+                          mode="multiple"
+                          value={simForm.groups}
+                          onChange={(v) =>
+                            setSimForm({ ...simForm, groups: v })
+                          }
+                          style={{ width: "100%" }}
+                          placeholder={
+                            groups.length
+                              ? "选择消费者组"
+                              : "当前集群没有消费者组"
+                          }
+                          options={groups.map((g) => ({
+                            value: g,
+                            label: g,
+                          }))}
+                          maxTagCount="responsive"
+                        />
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <div className="mb-1 text-xs text-content-muted">
+                            每主题条数
+                          </div>
+                          <InputNumber
+                            min={1}
+                            max={5000}
+                            value={simForm.count}
+                            onChange={(v) =>
+                              setSimForm({ ...simForm, count: v ?? 1 })
+                            }
+                            style={{ width: "100%" }}
+                          />
+                        </div>
+                        <div>
+                          <div className="mb-1 text-xs text-content-muted">
+                            速率（条/秒）
+                          </div>
+                          <InputNumber
+                            min={0}
+                            max={5000}
+                            value={simForm.rate}
+                            onChange={(v) =>
+                              setSimForm({ ...simForm, rate: v ?? 1 })
+                            }
+                            placeholder="0 不限速"
+                            style={{ width: "100%" }}
+                          />
+                        </div>
+                        <div>
+                          <div className="mb-1 text-xs text-content-muted">
+                            分区（-1 自动）
+                          </div>
+                          <InputNumber
+                            min={-1}
+                            max={9999}
+                            value={simForm.partition}
+                            onChange={(v) =>
+                              setSimForm({ ...simForm, partition: v ?? -1 })
+                            }
+                            style={{ width: "100%" }}
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <div className="mb-1 flex items-center gap-2 text-xs text-content-muted">
+                          Headers
+                          <span className="text-[10px] text-content-faint">
+                            值支持同样占位符
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSimForm({
+                                ...simForm,
+                                headers: [
+                                  ...simForm.headers,
+                                  { key: "", value: "" },
+                                ],
+                              })
+                            }
+                            className="ml-auto cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] text-content-muted hover:text-primary"
+                          >
+                            新增一行
+                          </button>
+                        </div>
+                        {simForm.headers.length === 0 ? (
+                          <div className="rounded border border-dashed border-line px-2 py-2 text-[11px] text-content-faint">
+                            没有 header，点「新增一行」添加
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {simForm.headers.map((h, i) => (
+                              <div
+                                key={i}
+                                className="flex items-center gap-1.5"
+                              >
+                                <Input
+                                  value={h.key}
+                                  placeholder="key"
+                                  className="font-mono"
+                                  onChange={(e) => {
+                                    const next = [...simForm.headers];
+                                    next[i] = {
+                                      ...next[i],
+                                      key: e.target.value,
+                                    };
+                                    setSimForm({ ...simForm, headers: next });
+                                  }}
+                                />
+                                <Input
+                                  value={h.value}
+                                  placeholder="value"
+                                  className="font-mono"
+                                  onChange={(e) => {
+                                    const next = [...simForm.headers];
+                                    next[i] = {
+                                      ...next[i],
+                                      value: e.target.value,
+                                    };
+                                    setSimForm({ ...simForm, headers: next });
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  title="删除该行"
+                                  onClick={() =>
+                                    setSimForm({
+                                      ...simForm,
+                                      headers: simForm.headers.filter(
+                                        (_, j) => j !== i,
+                                      ),
+                                    })
+                                  }
+                                  className="shrink-0 cursor-pointer rounded border border-line px-1.5 py-1 text-[11px] text-content-muted hover:border-danger/40 hover:text-danger"
+                                >
+                                  删除
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 循环发送：定时器在前端，关页面即停；开关只决定下方主按钮走不走循环 */}
+                      <div className="rounded border border-line-subtle">
+                        <div className="flex items-center gap-1.5 px-2 pb-0.5 pt-1.5 text-[11px] text-content-muted">
+                          <label className="flex cursor-pointer items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              checked={loopMode}
+                              disabled={simLoopStat.running}
+                              onChange={(e) => setLoopMode(e.target.checked)}
+                            />
+                            循环发送
+                          </label>
+                          <span className="text-[10px] text-content-faint">
+                            定时器在前端，关闭或刷新本页即停
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 px-2 pt-1">
+                          <div>
+                            <div className="mb-1 text-[10px] text-content-faint">
+                              间隔（秒）
+                            </div>
+                            <InputNumber
+                              min={1}
+                              max={3600}
+                              value={simLoop.intervalSec}
+                              disabled={simLoopStat.running}
+                              onChange={(v) =>
+                                setSimLoop({ ...simLoop, intervalSec: v ?? 5 })
+                              }
+                              style={{ width: "100%" }}
+                            />
+                          </div>
+                          <div>
+                            <div className="mb-1 text-[10px] text-content-faint">
+                              总量上限（条）
+                            </div>
+                            <InputNumber
+                              min={1}
+                              max={2000000}
+                              value={simLoop.totalLimit}
+                              disabled={simLoopStat.running}
+                              onChange={(v) =>
+                                setSimLoop({
+                                  ...simLoop,
+                                  totalLimit: v ?? 1000,
+                                })
+                              }
+                              style={{ width: "100%" }}
+                            />
+                          </div>
+                          <div>
+                            <div className="mb-1 text-[10px] text-content-faint">
+                              最大轮次（0 不限）
+                            </div>
+                            <InputNumber
+                              min={0}
+                              max={100000}
+                              value={simLoop.maxRounds}
+                              disabled={simLoopStat.running}
+                              onChange={(v) =>
+                                setSimLoop({ ...simLoop, maxRounds: v ?? 0 })
+                              }
+                              style={{ width: "100%" }}
+                            />
+                          </div>
+                          <div>
+                            <div className="mb-1 text-[10px] text-content-faint">
+                              连续失败即止
+                            </div>
+                            <InputNumber
+                              min={1}
+                              max={100}
+                              value={simLoop.failLimit}
+                              disabled={simLoopStat.running}
+                              onChange={(v) =>
+                                setSimLoop({ ...simLoop, failLimit: v ?? 5 })
+                              }
+                              style={{ width: "100%" }}
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 px-2 pb-2 pt-1.5">
+                          {simLoopStat.rounds > 0 ||
+                          simLoopStat.running ||
+                          simLoopStat.reason ? (
+                            <span className="text-[10px] text-content-muted">
+                              第 {simLoopStat.rounds} 轮 ｜ 已发{" "}
+                              {simLoopStat.sent} 条
+                              {simLoopStat.failed > 0 && (
+                                <span className="text-danger">
+                                  （失败 {simLoopStat.failed}）
+                                </span>
+                              )}
+                              {simLoopStat.reason && (
+                                <span className="text-content-faint">
+                                  {" "}
+                                  ｜ {simLoopStat.reason}
+                                </span>
+                              )}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-content-faint">
+                              每轮按上方参数发一次，达到任一条件即停止
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {advOpen ? (
+                      <>
+                        {simLoopStat.running ? (
+                          <Button
+                            variant="outlined"
+                            danger
+                            onClick={stopSimLoop}
+                          >
+                            停止循环
+                          </Button>
+                        ) : simJob?.status === "running" && connId ? (
+                          <Button
+                            variant="outlined"
+                            danger
+                            onClick={() =>
+                              cancelSim(connId, simJob.id).catch((e) =>
+                                toastError("取消失败", e),
+                              )
+                            }
+                          >
+                            取消
+                          </Button>
+                        ) : (
+                          <Button
+                            type="primary"
+                            icon={
+                              loopMode ? (
+                                <RotateCcw className="h-4 w-4" />
+                              ) : (
+                                <Send className="h-4 w-4" />
+                              )
+                            }
+                            loading={simStarting}
+                            disabled={prodTopics.length === 0}
+                            onClick={loopMode ? runSimLoop : runSim}
+                          >
+                            {loopMode ? "开始循环投递" : "批量投递"}
+                          </Button>
+                        )}
+                        <Button
+                          variant="outlined"
+                          disabled={!prodKey && !prodValue}
+                          onClick={() => {
+                            setProdKey("");
+                            setProdValue("");
+                          }}
+                        >
+                          清空
+                        </Button>
+                        <span className="ml-auto text-[11px] text-content-faint">
+                          {prodTopics.length === 0
+                            ? "先选至少一个目标主题"
+                            : loopMode
+                              ? `每轮 ${prodTopics.length} 个主题各投 ${simForm.count} 条，间隔 ${simLoop.intervalSec}s，上限 ${simLoop.totalLimit} 条${simLoop.maxRounds > 0 ? ` / ${simLoop.maxRounds} 轮` : ""}`
+                              : `将向 ${prodTopics.length} 个主题各投 ${simForm.count} 条，共 ${
+                                  prodTopics.length * simForm.count
+                                } 条（单次上限 20 个主题 / 每主题 5000 条）`}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          type="primary"
+                          icon={<Send className="h-4 w-4" />}
+                          onClick={produce}
+                          disabled={
+                            prodTopics.length === 0 || !prodValue.trim()
+                          }
+                        >
+                          发送
+                        </Button>
+                        <Button
+                          variant="outlined"
+                          disabled={!prodKey && !prodValue}
+                          onClick={() => {
+                            setProdKey("");
+                            setProdValue("");
+                          }}
+                        >
+                          清空
+                        </Button>
+                        <span className="ml-auto text-[11px] text-content-faint">
+                          {prodTopics.length === 0
+                            ? "先选一个目标主题"
+                            : !prodValue.trim()
+                              ? `将发送到 ${prodTopics.length > 1 ? `${prodTopics.length} 个主题` : prodTopics[0]}，先写点内容`
+                              : `将发送到 ${prodTopics.length > 1 ? `${prodTopics.length} 个主题` : prodTopics[0]}`}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  {(simJob ||
+                    simLoopStat.running ||
+                    simLoopStat.rounds > 0) && (
+                    <div className="space-y-2 rounded border border-line-subtle bg-surface-raised p-2">
+                      <div className="text-xs text-content-muted">投递进度</div>
+                      {!simJob ? (
+                        <div className="text-[11px] text-content-faint">
+                          还没有任务。
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex items-center gap-2 text-[11px]">
+                            <span
+                              className={
+                                simJob.status === "done"
+                                  ? "text-success"
+                                  : simJob.status === "error"
+                                    ? "text-danger"
+                                    : simJob.status === "cancelled"
+                                      ? "text-warning"
+                                      : "text-primary"
+                              }
+                            >
+                              {simJob.status === "done"
+                                ? "已完成"
+                                : simJob.status === "error"
+                                  ? "失败"
+                                  : simJob.status === "cancelled"
+                                    ? "已取消"
+                                    : "发送中"}
+                            </span>
+                            <span className="text-content-muted">
+                              {simJob.sent + simJob.failed}/{simJob.total}
+                            </span>
+                            {simJob.failed > 0 && (
+                              <span className="text-danger">
+                                失败 {simJob.failed}
+                              </span>
+                            )}
+                            {!advOpen &&
+                              simJob.status === "running" &&
+                              connId && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    cancelSim(connId, simJob.id).catch((e) =>
+                                      toastError("取消失败", e),
+                                    )
+                                  }
+                                  className="cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] text-content-muted hover:border-danger/40 hover:text-danger"
+                                >
+                                  取消
+                                </button>
+                              )}
+                            <span className="ml-auto font-mono text-content-faint">
+                              {simJob.id}
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded bg-surface-sunken">
+                            <div
+                              className="h-full bg-primary transition-all"
+                              style={{
+                                width: `${Math.min(
+                                  100,
+                                  Math.round(
+                                    ((simJob.sent + simJob.failed) /
+                                      Math.max(1, simJob.total)) *
+                                      100,
+                                  ),
+                                )}%`,
+                              }}
+                            />
+                          </div>
+                          {simJob.err && (
+                            <div className="text-[11px] text-danger">
+                              {simJob.err}
+                            </div>
+                          )}
+                          <div className="max-h-56 overflow-auto rounded border border-line-subtle">
+                            <table className="w-full text-[11px]">
+                              <thead className="sticky top-0 bg-surface-raised text-content-muted">
+                                <tr>
+                                  <th className="px-2 py-1 text-left">主题</th>
+                                  <th className="px-2 py-1 text-right">成功</th>
+                                  <th className="px-2 py-1 text-right">失败</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {simJob.byTopic.map((r) => (
+                                  <tr
+                                    key={r.topic}
+                                    className="border-t border-line-subtle"
+                                  >
+                                    <td
+                                      className="px-2 py-1 font-mono"
+                                      title={r.err || ""}
+                                    >
+                                      {r.topic}
+                                    </td>
+                                    <td className="px-2 py-1 text-right">
+                                      {r.sent}
+                                    </td>
+                                    <td
+                                      className={`px-2 py-1 text-right ${r.failed ? "text-danger" : ""}`}
+                                    >
+                                      {r.failed}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          {(simJob.baseline.length > 0 ||
+                            simJob.final.length > 0) && (
+                            <div className="space-y-1">
+                              <div className="text-[11px] text-content-muted">
+                                消费组 lag（发送前 → 发送后）
+                              </div>
+                              <div className="max-h-40 overflow-auto rounded border border-line-subtle">
+                                <table className="w-full text-[11px]">
+                                  <tbody>
+                                    {simJob.final.map((f) => {
+                                      const b = simJob.baseline.find(
+                                        (x) =>
+                                          x.group === f.group &&
+                                          x.topic === f.topic,
+                                      );
+                                      const before = b?.lag ?? 0;
+                                      return (
+                                        <tr
+                                          key={`${f.group}-${f.topic}`}
+                                          className="border-t border-line-subtle"
+                                        >
+                                          <td className="px-2 py-1 font-mono">
+                                            {f.group}
+                                          </td>
+                                          <td className="px-2 py-1 font-mono text-content-muted">
+                                            {f.topic}
+                                          </td>
+                                          <td className="px-2 py-1 text-right font-mono">
+                                            {before} →{" "}
+                                            <span className="text-primary">
+                                              {f.lag}
+                                            </span>
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
-            {selected && tab === "configs" && (
+            {selected && !toolsOpen && tab === "configs" && (
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-xs text-content-muted">
-                  <Settings2 className="h-3.5 w-3.5" /> 主题配置（{shownConfigs.length}）
+                  <Settings2 className="h-3.5 w-3.5" /> 主题配置（
+                  {shownConfigs.length}）
                   <label className="ml-auto flex cursor-pointer items-center gap-1 text-[11px]">
                     <input
                       type="checkbox"
@@ -1615,15 +2843,26 @@ export default function KafkaPage() {
                   pagination={{ pageSize: 50, hideOnSinglePage: true }}
                   scroll={{ x: "max-content" }}
                   columns={[
-                    { title: "配置项", dataIndex: "key", width: 260, render: (v: string) => <span className="font-mono text-[12px]">{v}</span> },
+                    {
+                      title: "配置项",
+                      dataIndex: "key",
+                      width: 260,
+                      render: (v: string) => (
+                        <span className="font-mono text-[12px]">{v}</span>
+                      ),
+                    },
                     {
                       title: "当前值",
                       dataIndex: "value",
                       render: (v: string, r: TopicConfig) =>
                         r.sensitive ? (
-                          <span className="text-content-faint">（敏感，不显示）</span>
+                          <span className="text-content-faint">
+                            （敏感，不显示）
+                          </span>
                         ) : (
-                          <span className="font-mono text-[12px] break-all">{v || "—"}</span>
+                          <span className="font-mono text-[12px] break-all">
+                            {v || "—"}
+                          </span>
                         ),
                     },
                     { title: "来源", dataIndex: "source", width: 130 },
@@ -1635,7 +2874,9 @@ export default function KafkaPage() {
                           <button
                             type="button"
                             className="cursor-pointer text-[11px] text-primary hover:underline"
-                            onClick={() => setCfgEdit({ key: r.key, value: r.value })}
+                            onClick={() =>
+                              setCfgEdit({ key: r.key, value: r.value })
+                            }
                           >
                             修改
                           </button>
@@ -1645,7 +2886,9 @@ export default function KafkaPage() {
                               okText="恢复"
                               cancelText="取消"
                               onConfirm={() => {
-                                alterTopicConfigs(connId, selected, [{ name: r.key, value: null }])
+                                alterTopicConfigs(connId, selected, [
+                                  { name: r.key, value: null },
+                                ])
                                   .then(() => {
                                     message.success("已恢复默认值");
                                     loadConfigs(selected);
@@ -1653,7 +2896,10 @@ export default function KafkaPage() {
                                   .catch((e) => toastError("恢复失败", e));
                               }}
                             >
-                              <button type="button" className="cursor-pointer text-[11px] text-content-muted hover:underline">
+                              <button
+                                type="button"
+                                className="cursor-pointer text-[11px] text-content-muted hover:underline"
+                              >
                                 恢复默认
                               </button>
                             </Popconfirm>
@@ -1664,16 +2910,22 @@ export default function KafkaPage() {
                   ]}
                 />
                 <div className="text-[11px] text-content-muted">
-                  默认隐藏「默认值」来源的配置项；改动会以 topic 动态配置写入（只影响这个主题）。
+                  默认隐藏「默认值」来源的配置项；改动会以 topic
+                  动态配置写入（只影响这个主题）。
                 </div>
               </div>
             )}
 
-            {showCluster && (
+            {!toolsOpen && showCluster && (
               <div className="space-y-3">
                 <div className="flex items-center gap-1.5 text-xs text-content-muted">
                   <Server className="h-3.5 w-3.5" /> 集群概览
-                  <Button size="small" variant="outlined" className="ml-auto" onClick={load}>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    className="ml-auto"
+                    onClick={load}
+                  >
                     重新读取
                   </Button>
                 </div>
@@ -1684,13 +2936,28 @@ export default function KafkaPage() {
                 ) : (
                   <>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-                      <InfoCell label="Cluster ID" value={cluster.clusterId || "—"} mono />
-                      <InfoCell label="Controller" value={String(cluster.controller)} />
-                      <InfoCell label="Broker 数" value={String(cluster.brokers.length)} />
-                      <InfoCell label="主题数" value={String(cluster.topicCount)} />
+                      <InfoCell
+                        label="Cluster ID"
+                        value={cluster.clusterId || "—"}
+                        mono
+                      />
+                      <InfoCell
+                        label="Controller"
+                        value={String(cluster.controller)}
+                      />
+                      <InfoCell
+                        label="Broker 数"
+                        value={String(cluster.brokers.length)}
+                      />
+                      <InfoCell
+                        label="主题数"
+                        value={String(cluster.topicCount)}
+                      />
                     </div>
                     <div className="rounded-lg border border-line-subtle bg-surface-panel p-3">
-                      <div className="mb-1 text-xs text-content-muted">配置的引导节点（bootstrap）</div>
+                      <div className="mb-1 text-xs text-content-muted">
+                        配置的引导节点（bootstrap）
+                      </div>
                       <div className="font-mono text-xs text-content-secondary">
                         {cluster.bootstrap.join(", ")}
                       </div>
@@ -1703,7 +2970,12 @@ export default function KafkaPage() {
                       columns={[
                         { title: "Node", dataIndex: "nodeId", width: 70 },
                         { title: "Host", dataIndex: "host" },
-                        { title: "Port", dataIndex: "port", width: 80, align: "right" },
+                        {
+                          title: "Port",
+                          dataIndex: "port",
+                          width: 80,
+                          align: "right",
+                        },
                         {
                           title: "Rack",
                           dataIndex: "rack",
@@ -1723,15 +2995,19 @@ export default function KafkaPage() {
                       ]}
                     />
                     <div className="rounded-lg border border-line-subtle bg-surface-panel p-3 text-[11px] leading-5 text-content-muted">
-                      ZooKeeper：{cluster.zookeeper || "未配置"}。Kafka 客户端连接只需要 bootstrap
-                      broker，不需要 ZooKeeper；ZK 模式集群（Kafka 2.x）的元数据由 ZooKeeper 维护，
-                      如需直接查看节点树，请在连接管理里另建一个 ZooKeeper 连接。
+                      ZooKeeper：{cluster.zookeeper || "未配置"}。Kafka
+                      客户端连接只需要 bootstrap broker，不需要 ZooKeeper；ZK
+                      模式集群（Kafka 2.x）的元数据由 ZooKeeper 维护，
+                      如需直接查看节点树，请在连接管理里另建一个 ZooKeeper
+                      连接。
                     </div>
 
                     {/* 分区健康：URP / 离线 / ISR 收缩 */}
                     <div className="flex items-center gap-1.5 text-xs text-content-muted">
                       <AlertCircle className="h-3.5 w-3.5" /> 分区健康
-                      {opsLoading && <Loader2 className="h-3 w-3 animate-spin" />}
+                      {opsLoading && (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      )}
                     </div>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                       <InfoCell
@@ -1740,24 +3016,40 @@ export default function KafkaPage() {
                       />
                       <InfoCell
                         label="副本不足 (URP)"
-                        value={health ? String(health.underReplicated.length) : "—"}
-                        tone={health && health.underReplicated.length > 0 ? "warn" : undefined}
+                        value={
+                          health ? String(health.underReplicated.length) : "—"
+                        }
+                        tone={
+                          health && health.underReplicated.length > 0
+                            ? "warn"
+                            : undefined
+                        }
                       />
                       <InfoCell
                         label="离线分区"
                         value={health ? String(health.offline.length) : "—"}
-                        tone={health && health.offline.length > 0 ? "danger" : undefined}
+                        tone={
+                          health && health.offline.length > 0
+                            ? "danger"
+                            : undefined
+                        }
                       />
                       <InfoCell
                         label="ISR 收缩"
                         value={health ? String(health.isrShrunk.length) : "—"}
-                        tone={health && health.isrShrunk.length > 0 ? "warn" : undefined}
+                        tone={
+                          health && health.isrShrunk.length > 0
+                            ? "warn"
+                            : undefined
+                        }
                       />
                     </div>
                     {health && health.isrShrunk.length > 0 ? (
                       <Table
                         size="small"
-                        rowKey={(r: PartitionHealth) => `${r.topic}-${r.partition}`}
+                        rowKey={(r: PartitionHealth) =>
+                          `${r.topic}-${r.partition}`
+                        }
                         dataSource={health.isrShrunk}
                         pagination={{ pageSize: 8, size: "small" }}
                         columns={[
@@ -1773,7 +3065,13 @@ export default function KafkaPage() {
                             title: "ISR",
                             dataIndex: "isr",
                             render: (v: number[], r: PartitionHealth) => (
-                              <span className={v.length < r.replicas.length ? "text-warning" : ""}>
+                              <span
+                                className={
+                                  v.length < r.replicas.length
+                                    ? "text-warning"
+                                    : ""
+                                }
+                              >
                                 {v.join(",")}
                               </span>
                             ),
@@ -1802,7 +3100,9 @@ export default function KafkaPage() {
                     {/* Broker 配置 */}
                     <div className="mt-2 flex items-center gap-1.5 text-xs text-content-muted">
                       <Settings2 className="h-3.5 w-3.5" /> Broker 配置
-                      <span className="text-content-faint">共 {brokerCfg.length} 项</span>
+                      <span className="text-content-faint">
+                        共 {brokerCfg.length} 项
+                      </span>
                       <div className="ml-auto flex items-center gap-1.5">
                         <Select
                           size="small"
@@ -1834,17 +3134,27 @@ export default function KafkaPage() {
                         (c) =>
                           (brokerSel === "all" || c.broker === brokerSel) &&
                           (!brokerQ.trim() ||
-                            c.key.toLowerCase().includes(brokerQ.trim().toLowerCase()))
+                            c.key
+                              .toLowerCase()
+                              .includes(brokerQ.trim().toLowerCase())),
                       )}
                       pagination={{ pageSize: 8, size: "small" }}
                       columns={[
                         { title: "Broker", dataIndex: "broker", width: 70 },
-                        { title: "配置项", dataIndex: "key", width: 220, ellipsis: true },
+                        {
+                          title: "配置项",
+                          dataIndex: "key",
+                          width: 220,
+                          ellipsis: true,
+                        },
                         {
                           title: "值",
                           dataIndex: "value",
                           ellipsis: true,
-                          render: (v: string) => v || <span className="text-content-faint">未设置</span>,
+                          render: (v: string) =>
+                            v || (
+                              <span className="text-content-faint">未设置</span>
+                            ),
                         },
                         { title: "来源", dataIndex: "source", width: 120 },
                         {
@@ -1877,7 +3187,9 @@ export default function KafkaPage() {
                     {/* ACL */}
                     <div className="mt-2 flex items-center gap-1.5 text-xs text-content-muted">
                       <Users className="h-3.5 w-3.5" /> ACL 授权
-                      <span className="text-content-faint">共 {acls.length} 条</span>
+                      <span className="text-content-faint">
+                        共 {acls.length} 条
+                      </span>
                       <Button
                         size="small"
                         variant="outlined"
@@ -1890,7 +3202,8 @@ export default function KafkaPage() {
                     </div>
                     {acls.length === 0 ? (
                       <div className="rounded-lg border border-line-subtle bg-surface-panel p-2.5 text-[11px] text-content-faint">
-                        没有 ACL 或 broker 未开启 authorizer（`authorizer.class.name`）。
+                        没有 ACL 或 broker 未开启
+                        authorizer（`authorizer.class.name`）。
                       </div>
                     ) : (
                       <Table
@@ -1903,8 +3216,16 @@ export default function KafkaPage() {
                         columns={[
                           { title: "Principal", dataIndex: "principal" },
                           { title: "Host", dataIndex: "host", width: 110 },
-                          { title: "资源类型", dataIndex: "resourceType", width: 100 },
-                          { title: "资源名", dataIndex: "resourceName", ellipsis: true },
+                          {
+                            title: "资源类型",
+                            dataIndex: "resourceType",
+                            width: 100,
+                          },
+                          {
+                            title: "资源名",
+                            dataIndex: "resourceName",
+                            ellipsis: true,
+                          },
                           { title: "操作", dataIndex: "operation", width: 90 },
                           {
                             title: "权限",
@@ -1922,8 +3243,15 @@ export default function KafkaPage() {
                             title: "",
                             width: 60,
                             render: (_: unknown, r: ACLRule) => (
-                              <Popconfirm title="删除这条 ACL？" onConfirm={() => removeACL(r)}>
-                                <Button size="small" variant="text" icon={<Trash2 className="h-3 w-3" />} />
+                              <Popconfirm
+                                title="删除这条 ACL？"
+                                onConfirm={() => removeACL(r)}
+                              >
+                                <Button
+                                  size="small"
+                                  variant="text"
+                                  icon={<Trash2 className="h-3 w-3" />}
+                                />
                               </Popconfirm>
                             ),
                           },
@@ -1934,11 +3262,14 @@ export default function KafkaPage() {
                     {/* 日志目录 */}
                     <div className="mt-2 flex items-center gap-1.5 text-xs text-content-muted">
                       <Server className="h-3.5 w-3.5" /> 日志目录
-                      <span className="text-content-faint">共 {logDirs.length} 个</span>
+                      <span className="text-content-faint">
+                        共 {logDirs.length} 个
+                      </span>
                     </div>
                     {logDirs.length === 0 ? (
                       <div className="rounded-lg border border-line-subtle bg-surface-panel p-2.5 text-[11px] text-content-faint">
-                        没有取到日志目录信息（broker 版本过低或未授权 DescribeLogDirs）。
+                        没有取到日志目录信息（broker 版本过低或未授权
+                        DescribeLogDirs）。
                       </div>
                     ) : (
                       <Table
@@ -1972,396 +3303,13 @@ export default function KafkaPage() {
               </div>
             )}
 
-            {tab === "sim" && (
-              <div className="space-y-3">
-                <div className="flex items-center gap-1.5 text-xs text-content-muted">
-                  <Send className="h-3.5 w-3.5" /> 模拟发送测试数据
-                  <span className="text-content-faint">
-                    多主题轮询投递，可同时观察消费者组的 lag 变化
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_360px]">
-                  <div className="space-y-2.5 rounded-lg border border-line-subtle bg-surface-panel p-3">
-                    <div>
-                      <div className="mb-1 text-xs text-content-muted">目标主题（可多选）</div>
-                      <Select
-                        mode="multiple"
-                        value={simForm.topics}
-                        onChange={(v) => setSimForm({ ...simForm, topics: v })}
-                        style={{ width: "100%" }}
-                        placeholder="选择要灌数据的主题"
-                        options={shownTopics.map((t) => ({ value: t.name, label: t.name }))}
-                        maxTagCount="responsive"
-                      />
-                    </div>
-                    <div>
-                      <div className="mb-1 text-xs text-content-muted">
-                        观察消费者组（可选，用来对比发送前后的 lag）
-                      </div>
-                      <Select
-                        mode="multiple"
-                        value={simForm.groups}
-                        onChange={(v) => setSimForm({ ...simForm, groups: v })}
-                        style={{ width: "100%" }}
-                        placeholder={groups.length ? "选择消费者组" : "当前集群没有消费者组"}
-                        options={groups.map((g) => ({ value: g, label: g }))}
-                        maxTagCount="responsive"
-                      />
-                    </div>
-                    <div className="grid grid-cols-3 gap-2">
-                      <div>
-                        <div className="mb-1 text-xs text-content-muted">每主题条数</div>
-                        <InputNumber
-                          min={1}
-                          max={5000}
-                          value={simForm.count}
-                          onChange={(v) => setSimForm({ ...simForm, count: v ?? 1 })}
-                          style={{ width: "100%" }}
-                        />
-                      </div>
-                      <div>
-                        <div className="mb-1 text-xs text-content-muted">速率（条/秒）</div>
-                        <InputNumber
-                          min={0}
-                          max={5000}
-                          value={simForm.rate}
-                          onChange={(v) => setSimForm({ ...simForm, rate: v ?? 1 })}
-                          placeholder="0 不限速"
-                          style={{ width: "100%" }}
-                        />
-                      </div>
-                      <div>
-                        <div className="mb-1 text-xs text-content-muted">分区（-1 自动）</div>
-                        <InputNumber
-                          min={-1}
-                          max={9999}
-                          value={simForm.partition}
-                          onChange={(v) => setSimForm({ ...simForm, partition: v ?? -1 })}
-                          style={{ width: "100%" }}
-                        />
-                      </div>
-                    </div>
-                    <div className="rounded border border-line-subtle">
-                      <button
-                        type="button"
-                        onClick={() => setSimAdvanced(!simAdvanced)}
-                        className="flex w-full items-center gap-1.5 px-2 pb-0.5 pt-1.5 text-[11px] text-content-muted hover:text-primary"
-                      >
-                        {simAdvanced ? (
-                          <ChevronDown className="h-3 w-3 shrink-0" />
-                        ) : (
-                          <ChevronRight className="h-3 w-3 shrink-0" />
-                        )}
-                        高级选项（内容模板 / Headers）
-                      </button>
-                      <div className="px-2 pb-1.5 pl-[22px] text-[10px] leading-4 text-content-faint">
-                        {simForm.valTpl.trim()
-                          ? `内容：自定义模板 ${simForm.valTpl.trim().length} 字符`
-                          : "内容：内置 JSON"}
-                        {" ｜ "}
-                        {simForm.headers.some((h) => h.key.trim())
-                          ? `${simForm.headers.filter((h) => h.key.trim()).length} 个 Header`
-                          : "无 Header"}
-                      </div>
-                      {simAdvanced && (
-                        <div className="space-y-2.5 border-t border-line-subtle p-2">
-                          <div>
-                            <div className="mb-1 text-xs text-content-muted">Value 模板</div>
-                            <Input.TextArea
-                              value={simForm.valTpl}
-                              onChange={(e) => setSimForm({ ...simForm, valTpl: e.target.value })}
-                              autoSize={{ minRows: 3, maxRows: 10 }}
-                              className="font-mono"
-                              placeholder={'留空由后端生成内置 JSON；可用 {{seq}} {{uuid}} {{ts}} {{topic}}'}
-                            />
-                          </div>
-                          <div>
-                            <div className="mb-1 flex items-center gap-2 text-xs text-content-muted">
-                              Headers
-                              <span className="text-[10px] text-content-faint">值支持同样占位符</span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setSimForm({
-                                    ...simForm,
-                                    headers: [...simForm.headers, { key: "", value: "" }],
-                                  })
-                                }
-                                className="ml-auto cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] text-content-muted hover:text-primary"
-                              >
-                                新增一行
-                              </button>
-                            </div>
-                            {simForm.headers.length === 0 ? (
-                              <div className="rounded border border-dashed border-line px-2 py-2 text-[11px] text-content-faint">
-                                没有 header，点「新增一行」添加
-                              </div>
-                            ) : (
-                              <div className="space-y-1.5">
-                                {simForm.headers.map((h, i) => (
-                                  <div key={i} className="flex items-center gap-1.5">
-                                    <Input
-                                      value={h.key}
-                                      placeholder="key"
-                                      className="font-mono"
-                                      onChange={(e) => {
-                                        const next = [...simForm.headers];
-                                        next[i] = { ...next[i], key: e.target.value };
-                                        setSimForm({ ...simForm, headers: next });
-                                      }}
-                                    />
-                                    <Input
-                                      value={h.value}
-                                      placeholder="value"
-                                      className="font-mono"
-                                      onChange={(e) => {
-                                        const next = [...simForm.headers];
-                                        next[i] = { ...next[i], value: e.target.value };
-                                        setSimForm({ ...simForm, headers: next });
-                                      }}
-                                    />
-                                    <button
-                                      type="button"
-                                      title="删除该行"
-                                      onClick={() =>
-                                        setSimForm({
-                                          ...simForm,
-                                          headers: simForm.headers.filter((_, j) => j !== i),
-                                        })
-                                      }
-                                      className="shrink-0 cursor-pointer rounded border border-line px-1.5 py-1 text-[11px] text-content-muted hover:border-danger/40 hover:text-danger"
-                                    >
-                                      删除
-                                    </button>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        type="primary"
-                        icon={<Send className="h-4 w-4" />}
-                        loading={simStarting}
-                        disabled={simJob?.status === "running"}
-                        onClick={runSim}
-                      >
-                        开始发送
-                      </Button>
-                      {simJob?.status === "running" && connId && (
-                        <Button
-                          variant="outlined"
-                          danger
-                          onClick={() => cancelSim(connId, simJob.id).catch((e) => toastError("取消失败", e))}
-                        >
-                          取消
-                        </Button>
-                      )}
-                      <span className="text-[11px] text-content-faint">
-                        单次上限 20 个主题 / 每主题 5000 条 / 合计 20000 条
-                      </span>
-                    </div>
-                    <div className="rounded border border-line-subtle bg-surface-panel">
-                      <div className="flex items-center gap-1.5 px-2 pb-0.5 pt-1.5 text-[11px] text-content-muted">
-                        循环发送
-                        <span className="text-[10px] text-content-faint">
-                          定时器在前端，关闭或刷新本页即停
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2 px-2 pt-1">
-                        <div>
-                          <div className="mb-1 text-[10px] text-content-faint">间隔（秒）</div>
-                          <InputNumber
-                            min={1}
-                            max={3600}
-                            value={simLoop.intervalSec}
-                            disabled={simLoopStat.running}
-                            onChange={(v) => setSimLoop({ ...simLoop, intervalSec: v ?? 5 })}
-                            style={{ width: "100%" }}
-                          />
-                        </div>
-                        <div>
-                          <div className="mb-1 text-[10px] text-content-faint">总量上限（条）</div>
-                          <InputNumber
-                            min={1}
-                            max={2000000}
-                            value={simLoop.totalLimit}
-                            disabled={simLoopStat.running}
-                            onChange={(v) => setSimLoop({ ...simLoop, totalLimit: v ?? 1000 })}
-                            style={{ width: "100%" }}
-                          />
-                        </div>
-                        <div>
-                          <div className="mb-1 text-[10px] text-content-faint">最大轮次（0 不限）</div>
-                          <InputNumber
-                            min={0}
-                            max={100000}
-                            value={simLoop.maxRounds}
-                            disabled={simLoopStat.running}
-                            onChange={(v) => setSimLoop({ ...simLoop, maxRounds: v ?? 0 })}
-                            style={{ width: "100%" }}
-                          />
-                        </div>
-                        <div>
-                          <div className="mb-1 text-[10px] text-content-faint">连续失败即止</div>
-                          <InputNumber
-                            min={1}
-                            max={100}
-                            value={simLoop.failLimit}
-                            disabled={simLoopStat.running}
-                            onChange={(v) => setSimLoop({ ...simLoop, failLimit: v ?? 5 })}
-                            style={{ width: "100%" }}
-                          />
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 px-2 pb-2 pt-1.5">
-                        {simLoopStat.running ? (
-                          <Button variant="outlined" danger onClick={stopSimLoop}>
-                            停止循环
-                          </Button>
-                        ) : (
-                          <Button
-                            variant="outlined"
-                            icon={<RotateCcw className="h-4 w-4" />}
-                            onClick={runSimLoop}
-                          >
-                            开始循环
-                          </Button>
-                        )}
-                        {simLoopStat.rounds > 0 || simLoopStat.running || simLoopStat.reason ? (
-                          <span className="text-[10px] text-content-muted">
-                            第 {simLoopStat.rounds} 轮 ｜ 已发 {simLoopStat.sent} 条
-                            {simLoopStat.failed > 0 && (
-                              <span className="text-danger">（失败 {simLoopStat.failed}）</span>
-                            )}
-                            {simLoopStat.reason && <span className="text-content-faint"> ｜ {simLoopStat.reason}</span>}
-                          </span>
-                        ) : (
-                          <span className="text-[10px] text-content-faint">
-                            每轮按上方参数发一次，达到任一条件即停止
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2 rounded-lg border border-line-subtle bg-surface-panel p-3">
-                    <div className="text-xs text-content-muted">进度</div>
-                    {!simJob ? (
-                      <div className="text-[11px] text-content-faint">还没有任务。选好主题后点「开始发送」。</div>
-                    ) : (
-                      <>
-                        <div className="flex items-center gap-2 text-[11px]">
-                          <span
-                            className={
-                              simJob.status === "done"
-                                ? "text-success"
-                                : simJob.status === "error"
-                                  ? "text-danger"
-                                  : simJob.status === "cancelled"
-                                    ? "text-warning"
-                                    : "text-primary"
-                            }
-                          >
-                            {simJob.status === "done"
-                              ? "已完成"
-                              : simJob.status === "error"
-                                ? "失败"
-                                : simJob.status === "cancelled"
-                                  ? "已取消"
-                                  : "发送中"}
-                          </span>
-                          <span className="text-content-muted">
-                            {simJob.sent + simJob.failed}/{simJob.total}
-                          </span>
-                          {simJob.failed > 0 && (
-                            <span className="text-danger">失败 {simJob.failed}</span>
-                          )}
-                          <span className="ml-auto font-mono text-content-faint">{simJob.id}</span>
-                        </div>
-                        <div className="h-1.5 w-full overflow-hidden rounded bg-surface-sunken">
-                          <div
-                            className="h-full bg-primary transition-all"
-                            style={{
-                              width: `${Math.min(
-                                100,
-                                Math.round(((simJob.sent + simJob.failed) / Math.max(1, simJob.total)) * 100)
-                              )}%`,
-                            }}
-                          />
-                        </div>
-                        {simJob.err && <div className="text-[11px] text-danger">{simJob.err}</div>}
-                        <div className="max-h-56 overflow-auto rounded border border-line-subtle">
-                          <table className="w-full text-[11px]">
-                            <thead className="sticky top-0 bg-surface-raised text-content-muted">
-                              <tr>
-                                <th className="px-2 py-1 text-left">主题</th>
-                                <th className="px-2 py-1 text-right">成功</th>
-                                <th className="px-2 py-1 text-right">失败</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {simJob.byTopic.map((r) => (
-                                <tr key={r.topic} className="border-t border-line-subtle">
-                                  <td className="px-2 py-1 font-mono" title={r.err || ""}>
-                                    {r.topic}
-                                  </td>
-                                  <td className="px-2 py-1 text-right">{r.sent}</td>
-                                  <td className={`px-2 py-1 text-right ${r.failed ? "text-danger" : ""}`}>
-                                    {r.failed}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                        {(simJob.baseline.length > 0 || simJob.final.length > 0) && (
-                          <div className="space-y-1">
-                            <div className="text-[11px] text-content-muted">消费组 lag（发送前 → 发送后）</div>
-                            <div className="max-h-40 overflow-auto rounded border border-line-subtle">
-                              <table className="w-full text-[11px]">
-                                <tbody>
-                                  {simJob.final.map((f) => {
-                                    const b = simJob.baseline.find(
-                                      (x) => x.group === f.group && x.topic === f.topic
-                                    );
-                                    const before = b?.lag ?? 0;
-                                    return (
-                                      <tr key={`${f.group}-${f.topic}`} className="border-t border-line-subtle">
-                                        <td className="px-2 py-1 font-mono">{f.group}</td>
-                                        <td className="px-2 py-1 font-mono text-content-muted">{f.topic}</td>
-                                        <td className="px-2 py-1 text-right font-mono">
-                                          {before} → <span className="text-primary">{f.lag}</span>
-                                        </td>
-                                      </tr>
-                                    );
-                                  })}
-                                </tbody>
-                              </table>
-                            </div>
-                            {simJob.status === "running" && (
-                              <div className="text-[10px] text-content-faint">
-                                lag 在发送结束后 1.5s 再采样一次
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {tab === "schema" && (
+            {!toolsOpen && tab === "schema" && (
               <div className="space-y-3">
                 <div className="flex items-center gap-1.5 text-xs text-content-muted">
                   <ListTree className="h-3.5 w-3.5" /> Schema Registry
-                  <span className="text-content-faint">共 {subjects.length} 个 subject</span>
+                  <span className="text-content-faint">
+                    共 {subjects.length} 个 subject
+                  </span>
                   <Button
                     size="small"
                     variant="outlined"
@@ -2375,9 +3323,11 @@ export default function KafkaPage() {
                 </div>
                 {srError ? (
                   <div className="rounded-lg border border-warning/35 bg-warning/5 p-3 text-[11px] leading-5 text-content-muted">
-                    该连接还没有可用的 Schema Registry：在「连接 → 编辑 → Schema Registry」里填地址（如
-                    http://127.0.0.1:8081）后重试。
-                    <div className="mt-1 font-mono text-[11px] text-warning">{srError}</div>
+                    该连接还没有可用的 Schema Registry：在「连接 → 编辑 → Schema
+                    Registry」里填地址（如 http://127.0.0.1:8081）后重试。
+                    <div className="mt-1 font-mono text-[11px] text-warning">
+                      {srError}
+                    </div>
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 gap-3 lg:grid-cols-[280px_1fr]">
@@ -2391,7 +3341,9 @@ export default function KafkaPage() {
                           <div
                             key={s.subject}
                             className={`cursor-pointer border-b border-line-subtle px-2.5 py-1.5 text-xs last:border-0 hover:bg-surface-raised ${
-                              srPick === s.subject ? "bg-primary/10 text-primary" : "text-content-secondary"
+                              srPick === s.subject
+                                ? "bg-primary/10 text-primary"
+                                : "text-content-secondary"
                             }`}
                             onClick={() => openSchema(s.subject, "latest")}
                           >
@@ -2399,7 +3351,8 @@ export default function KafkaPage() {
                               {s.subject}
                             </div>
                             <div className="text-[10px] text-content-faint">
-                              版本 {s.versions.length ? s.versions.join(", ") : "—"}
+                              版本{" "}
+                              {s.versions.length ? s.versions.join(", ") : "—"}
                             </div>
                           </div>
                         ))
@@ -2413,7 +3366,9 @@ export default function KafkaPage() {
                       ) : (
                         <>
                           <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-content-muted">
-                            <span className="font-mono text-content">{srSchema.subject}</span>
+                            <span className="font-mono text-content">
+                              {srSchema.subject}
+                            </span>
                             <span>版本 {srSchema.version}</span>
                             <span>id {srSchema.id}</span>
                             <span>{srSchema.schemaType}</span>
@@ -2421,7 +3376,9 @@ export default function KafkaPage() {
                               <Button
                                 size="small"
                                 variant="text"
-                                onClick={() => openSchema(srSchema.subject, "latest")}
+                                onClick={() =>
+                                  openSchema(srSchema.subject, "latest")
+                                }
                               >
                                 回到最新
                               </Button>
@@ -2440,14 +3397,20 @@ export default function KafkaPage() {
               </div>
             )}
 
-            {showClients && (
+            {!toolsOpen && showClients && (
               <div className="space-y-3">
                 <div className="flex items-center gap-1.5 text-xs text-content-muted">
-                  <MonitorSmartphone className="h-3.5 w-3.5" /> 客户端（消费者组成员）
+                  <MonitorSmartphone className="h-3.5 w-3.5" />{" "}
+                  客户端（消费者组成员）
                   <span className="text-content-faint">
                     共 {members.length} 行 / {groups.length} 个组
                   </span>
-                  <Button size="small" variant="outlined" className="ml-auto" onClick={load}>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    className="ml-auto"
+                    onClick={load}
+                  >
                     刷新
                   </Button>
                   <Button
@@ -2472,7 +3435,9 @@ export default function KafkaPage() {
                 </div>
                 <Table
                   size="small"
-                  rowKey={(r) => `${r.group}|${r.memberId || r.clientId || "empty"}`}
+                  rowKey={(r) =>
+                    `${r.group}|${r.memberId || r.clientId || "empty"}`
+                  }
                   dataSource={members}
                   pagination={{ pageSize: 20, hideOnSinglePage: true }}
                   scroll={{ x: "max-content" }}
@@ -2514,18 +3479,25 @@ export default function KafkaPage() {
                       dataIndex: "clientId",
                       render: (v: string) => v || "—",
                     },
-                    { title: "Client Host", dataIndex: "clientHost", render: (v: string) => v || "—" },
+                    {
+                      title: "Client Host",
+                      dataIndex: "clientHost",
+                      render: (v: string) => v || "—",
+                    },
                     {
                       title: "订阅主题",
                       dataIndex: "topics",
-                      render: (v: string[]) => (v && v.length ? v.join(", ") : "—"),
+                      render: (v: string[]) =>
+                        v && v.length ? v.join(", ") : "—",
                     },
                     {
                       title: "分配的分区",
                       dataIndex: "partitions",
                       render: (v: string[]) =>
                         v && v.length ? (
-                          <span className="font-mono text-[11px]">{v.join(", ")}</span>
+                          <span className="font-mono text-[11px]">
+                            {v.join(", ")}
+                          </span>
                         ) : (
                           "—"
                         ),
@@ -2540,14 +3512,18 @@ export default function KafkaPage() {
                       title: "Member ID",
                       dataIndex: "memberId",
                       render: (v: string) => (
-                        <span className="font-mono text-[11px] text-content-faint">{v || "—"}</span>
+                        <span className="font-mono text-[11px] text-content-faint">
+                          {v || "—"}
+                        </span>
                       ),
                     },
                   ]}
                 />
                 <div className="text-[11px] leading-5 text-content-muted">
-                  每一行是 DescribeGroups 返回的成员：Client ID / Host 是消费端自己报的标识与机器，「分配的分区」
-                  是该成员当前拿到的分区；成员数为 0 的行表示组已无在线消费者、只保留提交位点，可用「清理空组」一次删掉。
+                  每一行是 DescribeGroups 返回的成员：Client ID / Host
+                  是消费端自己报的标识与机器，「分配的分区」
+                  是该成员当前拿到的分区；成员数为 0
+                  的行表示组已无在线消费者、只保留提交位点，可用「清理空组」一次删掉。
                 </div>
               </div>
             )}
@@ -2568,7 +3544,11 @@ export default function KafkaPage() {
         <div className="space-y-3 py-2">
           <div>
             <div className="mb-1 text-xs text-content-muted">主题名</div>
-            <Input value={newTopic} onChange={(e) => setNewTopic(e.target.value)} placeholder="例如：order-events" />
+            <Input
+              value={newTopic}
+              onChange={(e) => setNewTopic(e.target.value)}
+              placeholder="例如：order-events"
+            />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -2609,7 +3589,9 @@ export default function KafkaPage() {
         destroyOnClose
       >
         <div className="space-y-3 py-2">
-          <div className="text-xs text-content-muted">当前 {partitions.length} 个分区，只能增加不能减少。</div>
+          <div className="text-xs text-content-muted">
+            当前 {partitions.length} 个分区，只能增加不能减少。
+          </div>
           <div>
             <div className="mb-1 text-xs text-content-muted">目标分区总数</div>
             <InputNumber
@@ -2630,9 +3612,20 @@ export default function KafkaPage() {
         onCancel={() => setResetOpen(false)}
         width={620}
         footer={[
-          <Button key="cancel" onClick={() => setResetOpen(false)}>取消</Button>,
-          <Button key="preview" onClick={() => runReset(true)}>预览</Button>,
-          <Button key="ok" type="primary" danger onClick={() => runReset(false)}>执行重置</Button>,
+          <Button key="cancel" onClick={() => setResetOpen(false)}>
+            取消
+          </Button>,
+          <Button key="preview" onClick={() => runReset(true)}>
+            预览
+          </Button>,
+          <Button
+            key="ok"
+            type="primary"
+            danger
+            onClick={() => runReset(false)}
+          >
+            执行重置
+          </Button>,
         ]}
         destroyOnClose
       >
@@ -2678,18 +3671,23 @@ export default function KafkaPage() {
           )}
           {resetStrategy === "timestamp" && (
             <div>
-              <div className="mb-1 text-xs text-content-muted">时间点（本地时间）</div>
+              <div className="mb-1 text-xs text-content-muted">
+                时间点（本地时间）
+              </div>
               <input
                 type="datetime-local"
                 value={resetTs}
                 onChange={(e) => setResetTs(e.target.value)}
                 className="w-full rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-content"
               />
-              <div className="mt-1 text-[11px] text-content-faint">重置到该时间点之后的第一条消息</div>
+              <div className="mt-1 text-[11px] text-content-faint">
+                重置到该时间点之后的第一条消息
+              </div>
             </div>
           )}
           <div className="text-[11px] leading-5 text-content-muted">
-            组里还有活跃消费者时 broker 会拒绝，先把消费端停掉；执行前建议先点「预览」核对 from → to。
+            组里还有活跃消费者时 broker
+            会拒绝，先把消费端停掉；执行前建议先点「预览」核对 from → to。
           </div>
           {resetPreview && (
             <Table
@@ -2700,8 +3698,18 @@ export default function KafkaPage() {
               columns={[
                 { title: "主题", dataIndex: "topic" },
                 { title: "分区", dataIndex: "partition", width: 70 },
-                { title: "当前 offset", dataIndex: "from", width: 120, align: "right" },
-                { title: "目标 offset", dataIndex: "to", width: 120, align: "right" },
+                {
+                  title: "当前 offset",
+                  dataIndex: "from",
+                  width: 120,
+                  align: "right",
+                },
+                {
+                  title: "目标 offset",
+                  dataIndex: "to",
+                  width: 120,
+                  align: "right",
+                },
               ]}
             />
           )}
@@ -2715,24 +3723,36 @@ export default function KafkaPage() {
         onCancel={() => setTrimOpen(false)}
         width={620}
         footer={[
-          <Button key="cancel" onClick={() => setTrimOpen(false)}>取消</Button>,
-          <Button key="preview" onClick={() => runTrim(true)}>预览</Button>,
-          <Button key="ok" type="primary" danger onClick={() => runTrim(false)}>执行删除</Button>,
+          <Button key="cancel" onClick={() => setTrimOpen(false)}>
+            取消
+          </Button>,
+          <Button key="preview" onClick={() => runTrim(true)}>
+            预览
+          </Button>,
+          <Button key="ok" type="primary" danger onClick={() => runTrim(false)}>
+            执行删除
+          </Button>,
         ]}
         destroyOnClose
       >
         <div className="space-y-3 py-2">
-          <Radio.Group value={trimMode} onChange={(e) => setTrimMode(e.target.value)}>
+          <Radio.Group
+            value={trimMode}
+            onChange={(e) => setTrimMode(e.target.value)}
+          >
             <Radio value="offset">截断到指定 offset</Radio>
             <Radio value="end">清空主题（删到末尾）</Radio>
           </Radio.Group>
           {trimMode === "offset" && (
             <div className="space-y-2">
               <div className="text-xs text-content-muted">
-                填每个分区的目标 offset：该 offset 之前的消息会被删除，它将成为分区新的最早 offset。
+                填每个分区的目标 offset：该 offset
+                之前的消息会被删除，它将成为分区新的最早 offset。
               </div>
               {partitions.length === 0 && (
-                <div className="text-[11px] text-content-faint">分区还没加载，先打开「分区」页签或刷新</div>
+                <div className="text-[11px] text-content-faint">
+                  分区还没加载，先打开「分区」页签或刷新
+                </div>
               )}
               {partitions.map((p) => (
                 <div key={p.partition} className="flex items-center gap-2">
@@ -2744,17 +3764,23 @@ export default function KafkaPage() {
                     max={p.endOffset}
                     value={trimOffsets[String(p.partition)] ?? 0}
                     onChange={(v) =>
-                      setTrimOffsets((s) => ({ ...s, [String(p.partition)]: v ?? 0 }))
+                      setTrimOffsets((s) => ({
+                        ...s,
+                        [String(p.partition)]: v ?? 0,
+                      }))
                     }
                     style={{ width: 160 }}
                   />
-                  <span className="text-[11px] text-content-faint">末尾 {p.endOffset}</span>
+                  <span className="text-[11px] text-content-faint">
+                    末尾 {p.endOffset}
+                  </span>
                 </div>
               ))}
             </div>
           )}
           <div className="rounded-md border border-danger/35 bg-danger/5 p-2 text-[11px] leading-5 text-danger">
-            删除不可恢复，且只对当前主题生效。生产环境建议先「预览」，确认受影响的分区与 low watermark。
+            删除不可恢复，且只对当前主题生效。生产环境建议先「预览」，确认受影响的分区与
+            low watermark。
           </div>
           {trimPreview && (
             <Table
@@ -2764,7 +3790,11 @@ export default function KafkaPage() {
               pagination={{ pageSize: 8, hideOnSinglePage: true }}
               columns={[
                 { title: "分区", dataIndex: "partition", width: 70 },
-                { title: "新的最早 offset", dataIndex: "lowWatermark", align: "right" },
+                {
+                  title: "新的最早 offset",
+                  dataIndex: "lowWatermark",
+                  align: "right",
+                },
               ]}
             />
           )}
@@ -2785,7 +3815,9 @@ export default function KafkaPage() {
           <div className="text-xs text-content-muted">留空表示恢复默认值。</div>
           <Input
             value={cfgEdit?.value ?? ""}
-            onChange={(e) => setCfgEdit((c) => (c ? { ...c, value: e.target.value } : c))}
+            onChange={(e) =>
+              setCfgEdit((c) => (c ? { ...c, value: e.target.value } : c))
+            }
             className="font-mono"
           />
         </div>
@@ -2804,7 +3836,8 @@ export default function KafkaPage() {
       >
         <div className="space-y-2 py-2 text-xs">
           <div className="text-content-muted">
-            以下 {cleanList.length} 个组当前没有在线成员，删除会连同已提交的位点一起清掉（不可恢复）。
+            以下 {cleanList.length}{" "}
+            个组当前没有在线成员，删除会连同已提交的位点一起清掉（不可恢复）。
           </div>
           <div className="max-h-64 overflow-auto rounded border border-line-subtle bg-surface-panel p-2 font-mono text-[11px] text-content-secondary">
             {cleanList.map((g) => (
@@ -2822,13 +3855,28 @@ export default function KafkaPage() {
         open={importOpen}
         onCancel={() => setImportOpen(false)}
         footer={[
-          <Button key="cancel" size="small" variant="outlined" onClick={() => setImportOpen(false)}>
+          <Button
+            key="cancel"
+            size="small"
+            variant="outlined"
+            onClick={() => setImportOpen(false)}
+          >
             取消
           </Button>,
-          <Button key="preview" size="small" variant="outlined" onClick={() => runImport(true)}>
+          <Button
+            key="preview"
+            size="small"
+            variant="outlined"
+            onClick={() => runImport(true)}
+          >
             校验预览
           </Button>,
-          <Button key="ok" size="small" type="primary" onClick={() => runImport(false)}>
+          <Button
+            key="ok"
+            size="small"
+            type="primary"
+            onClick={() => runImport(false)}
+          >
             提交
           </Button>,
         ]}
@@ -2837,8 +3885,10 @@ export default function KafkaPage() {
       >
         <div className="space-y-2 py-2 text-xs">
           <div className="text-content-muted">
-            每行 <span className="font-mono">topic,partition,offset</span>（也接受 tab 分隔或
-            <span className="font-mono"> topic-partition,offset</span>）。offset 必须落在该分区可读区间内，越界会被拒绝。
+            每行 <span className="font-mono">topic,partition,offset</span>
+            （也接受 tab 分隔或
+            <span className="font-mono"> topic-partition,offset</span>）。offset
+            必须落在该分区可读区间内，越界会被拒绝。
           </div>
           <Input.TextArea
             value={importText}
@@ -2849,7 +3899,9 @@ export default function KafkaPage() {
           />
           {importPreview && (
             <div className="rounded border border-line-subtle bg-surface-panel p-2">
-              <div className="mb-1 text-content-muted">预览 {importPreview.length} 行</div>
+              <div className="mb-1 text-content-muted">
+                预览 {importPreview.length} 行
+              </div>
               <div className="max-h-48 overflow-auto font-mono text-[11px]">
                 {importPreview.map((r) => (
                   <div key={`${r.topic}-${r.partition}`}>
@@ -2868,11 +3920,19 @@ export default function KafkaPage() {
         open={reassignOpen}
         onCancel={() => setReassignOpen(false)}
         onOk={() => {
-          reassignPartitions(connId, { topic: selected, assignments: reassignPlan, dryRun: false })
+          reassignPartitions(connId, {
+            topic: selected,
+            assignments: reassignPlan,
+            dryRun: false,
+          })
             .then((res) => {
-              message.success(`已提交 ${res.assignments?.length ?? 0} 个分区的重分配`);
+              message.success(
+                `已提交 ${res.assignments?.length ?? 0} 个分区的重分配`,
+              );
               setReassignOpen(false);
-              listPartitions(connId, selected).then(setPartitions).catch(() => undefined);
+              listPartitions(connId, selected)
+                .then(setPartitions)
+                .catch(() => undefined);
             })
             .catch((e) => toastError("重分配失败", e));
         }}
@@ -2883,7 +3943,8 @@ export default function KafkaPage() {
       >
         <div className="space-y-2 py-2 text-xs">
           <div className="text-content-muted">
-            按存活 broker 轮询生成的新副本摆放，副本数沿用当前配置。执行后 broker 会开始迁移数据，
+            按存活 broker 轮询生成的新副本摆放，副本数沿用当前配置。执行后
+            broker 会开始迁移数据，
             迁移期间磁盘与网络会有额外负载。请先核对再点执行。
           </div>
           <div className="max-h-80 overflow-auto rounded border border-line-subtle">
@@ -2899,8 +3960,12 @@ export default function KafkaPage() {
                 {reassignPlan.map((a) => (
                   <tr key={a.partition} className="border-t border-line-subtle">
                     <td className="px-2 py-1">{a.partition}</td>
-                    <td className="px-2 py-1 text-content-muted">{(a.current ?? []).join(", ") || "—"}</td>
-                    <td className="px-2 py-1 text-primary">{(a.replicas ?? []).join(", ")}</td>
+                    <td className="px-2 py-1 text-content-muted">
+                      {(a.current ?? []).join(", ") || "—"}
+                    </td>
+                    <td className="px-2 py-1 text-primary">
+                      {(a.replicas ?? []).join(", ")}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -2922,7 +3987,8 @@ export default function KafkaPage() {
       >
         <div className="space-y-3 py-2">
           <div className="text-xs text-content-muted">
-            源：{fwd?.topic} / 分区 {fwd?.partition} / offset {fwd?.offset}（转发会重新生产一条新消息，头部不会带上）
+            源：{fwd?.topic} / 分区 {fwd?.partition} / offset {fwd?.offset}
+            （转发会重新生产一条新消息，头部不会带上）
           </div>
           <div>
             <div className="mb-1 text-xs text-content-muted">目标主题</div>
@@ -2932,12 +3998,18 @@ export default function KafkaPage() {
               style={{ width: "100%" }}
               options={topics.map((t) => ({ value: t.name }))}
               placeholder="选择已有主题或直接输入新主题名"
-              filterOption={(input, opt) => String(opt?.value ?? "").includes(input)}
+              filterOption={(input, opt) =>
+                String(opt?.value ?? "").includes(input)
+              }
             />
           </div>
           <div>
             <div className="mb-1 text-xs text-content-muted">Key</div>
-            <Input value={fwdKey} onChange={(e) => setFwdKey(e.target.value)} className="font-mono" />
+            <Input
+              value={fwdKey}
+              onChange={(e) => setFwdKey(e.target.value)}
+              className="font-mono"
+            />
           </div>
           <div>
             <div className="mb-1 text-xs text-content-muted">Value</div>
@@ -2952,7 +4024,11 @@ export default function KafkaPage() {
       </Modal>
       {/* 修改 broker 配置 */}
       <Modal
-        title={brokerEdit ? `修改 broker ${brokerEdit.broker} 的 ${brokerEdit.key}` : "修改 broker 配置"}
+        title={
+          brokerEdit
+            ? `修改 broker ${brokerEdit.broker} 的 ${brokerEdit.key}`
+            : "修改 broker 配置"
+        }
         open={!!brokerEdit}
         onCancel={() => setBrokerEdit(null)}
         onOk={() => saveBrokerCfg(false)}
@@ -2961,10 +4037,19 @@ export default function KafkaPage() {
         destroyOnClose
         width={560}
         footer={[
-          <Button key="restore" variant="outlined" danger onClick={() => saveBrokerCfg(true)}>
+          <Button
+            key="restore"
+            variant="outlined"
+            danger
+            onClick={() => saveBrokerCfg(true)}
+          >
             恢复默认
           </Button>,
-          <Button key="cancel" variant="outlined" onClick={() => setBrokerEdit(null)}>
+          <Button
+            key="cancel"
+            variant="outlined"
+            onClick={() => setBrokerEdit(null)}
+          >
             取消
           </Button>,
           <Button key="ok" variant="solid" onClick={() => saveBrokerCfg(false)}>
@@ -2974,7 +4059,10 @@ export default function KafkaPage() {
       >
         <div className="space-y-3 py-2 text-xs">
           <div className="text-content-muted">
-            当前值：<span className="font-mono text-content">{brokerEdit?.value || "未设置"}</span>
+            当前值：
+            <span className="font-mono text-content">
+              {brokerEdit?.value || "未设置"}
+            </span>
             （来源 {brokerEdit?.source}）
           </div>
           <div>
@@ -2987,7 +4075,8 @@ export default function KafkaPage() {
             />
           </div>
           <div className="text-[11px] leading-5 text-content-faint">
-            写入的是 broker 动态配置，通常立即生效；「恢复默认」等价于删除这项动态覆盖。
+            写入的是 broker
+            动态配置，通常立即生效；「恢复默认」等价于删除这项动态覆盖。
           </div>
         </div>
       </Modal>
@@ -3005,14 +4094,17 @@ export default function KafkaPage() {
       >
         <div className="space-y-3 py-2">
           <div className="text-[11px] text-content-muted">
-            broker 需开启 authorizer（`authorizer.class.name`）才会生效。Principal 不带前缀时自动补
-            `User:`。
+            broker 需开启
+            authorizer（`authorizer.class.name`）才会生效。Principal
+            不带前缀时自动补 `User:`。
           </div>
           <div>
             <div className="mb-1 text-xs text-content-muted">Principal</div>
             <Input
               value={aclForm.principal}
-              onChange={(e) => setAclForm({ ...aclForm, principal: e.target.value })}
+              onChange={(e) =>
+                setAclForm({ ...aclForm, principal: e.target.value })
+              }
               placeholder="alice 或 User:alice"
               className="font-mono"
             />
@@ -3022,7 +4114,9 @@ export default function KafkaPage() {
               <div className="mb-1 text-xs text-content-muted">Host</div>
               <Input
                 value={aclForm.host}
-                onChange={(e) => setAclForm({ ...aclForm, host: e.target.value })}
+                onChange={(e) =>
+                  setAclForm({ ...aclForm, host: e.target.value })
+                }
                 className="font-mono"
               />
             </div>
@@ -3052,7 +4146,9 @@ export default function KafkaPage() {
                   options={topics.map((t) => ({ value: t.name }))}
                   style={{ width: "100%" }}
                   placeholder="主题名"
-                  filterOption={(input, opt) => String(opt?.value ?? "").includes(input)}
+                  filterOption={(input, opt) =>
+                    String(opt?.value ?? "").includes(input)
+                  }
                 />
               ) : (
                 <AutoComplete
@@ -3061,7 +4157,9 @@ export default function KafkaPage() {
                   options={groups.map((g) => ({ value: g }))}
                   style={{ width: "100%" }}
                   placeholder="消费者组名"
-                  filterOption={(input, opt) => String(opt?.value ?? "").includes(input)}
+                  filterOption={(input, opt) =>
+                    String(opt?.value ?? "").includes(input)
+                  }
                 />
               )}
             </div>
@@ -3073,7 +4171,15 @@ export default function KafkaPage() {
                 value={aclForm.operation}
                 onChange={(v) => setAclForm({ ...aclForm, operation: v })}
                 style={{ width: "100%" }}
-                options={["read", "write", "create", "delete", "alter", "describe", "all"].map((v) => ({
+                options={[
+                  "read",
+                  "write",
+                  "create",
+                  "delete",
+                  "alter",
+                  "describe",
+                  "all",
+                ].map((v) => ({
                   value: v,
                   label: v,
                 }))}
@@ -3122,11 +4228,18 @@ function InfoCell({
   tone?: "warn" | "danger";
 }) {
   const toneCls =
-    tone === "danger" ? "text-danger" : tone === "warn" ? "text-warning" : "text-content";
+    tone === "danger"
+      ? "text-danger"
+      : tone === "warn"
+        ? "text-warning"
+        : "text-content";
   return (
     <div className="rounded-lg border border-line-subtle bg-surface-panel p-2.5">
       <div className="text-[11px] text-content-muted">{label}</div>
-      <div className={`truncate text-sm ${toneCls} ${mono ? "font-mono text-xs" : ""}`} title={value}>
+      <div
+        className={`truncate text-sm ${toneCls} ${mono ? "font-mono text-xs" : ""}`}
+        title={value}
+      >
         {value}
       </div>
     </div>

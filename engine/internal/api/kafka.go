@@ -209,11 +209,15 @@ func (h *KafkaHandler) messages(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.ParseInt(q.Get("offset"), 10, 64)
 	ts, _ := strconv.ParseInt(q.Get("timestamp"), 10, 64)
+	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
 	mq := kafkax.MessageQuery{
 		Topic:     q.Get("topic"),
 		Offset:    offset,
 		Timestamp: ts,
 		Limit:     limit,
+		// order=desc：只看最近 limit 条并按时间倒序，before 用来往更早翻页
+		Reverse:  q.Get("order") == "desc",
+		BeforeMs: before,
 	}
 	if raw := q.Get("partition"); raw != "" {
 		p, err := strconv.Atoi(raw)
