@@ -35,7 +35,7 @@ const GROUP_ORDER: { key: string; label: string; match: string[] }[] = [
   { key: "cache", label: "缓存", match: ["redis"] },
   { key: "doc", label: "文档库", match: ["mongodb"] },
   { key: "search", label: "检索", match: ["elasticsearch"] },
-  { key: "mq", label: "消息队列", match: ["kafka", "rabbitmq"] },
+  { key: "mq", label: "消息队列", match: ["mq", "kafka", "rabbitmq"] },
   { key: "coord", label: "协调服务", match: ["zookeeper"] },
   { key: "remote", label: "远程", match: ["ssh"] },
 ];
@@ -62,19 +62,23 @@ export default function ConnectionPage() {
     () =>
       GROUP_ORDER.map((g) => ({
         ...g,
-        items: connections.filter((c) => g.match.includes(c.category || c.type)),
+        items: connections.filter(
+          (c) => g.match.includes(c.category ?? "") || g.match.includes(c.type ?? "")
+        ),
       })).filter((g) => g.items.length > 0),
     [connections]
   );
 
   const stats = useMemo(() => {
     const count = (keys: string[]) =>
-      connections.filter((c) => keys.includes(c.category || c.type)).length;
+      connections.filter(
+        (c) => keys.includes(c.category ?? "") || keys.includes(c.type ?? "")
+      ).length;
     return {
       total: connections.length,
       domains: groups.length,
       dbs: count(["database", "mysql", "postgresql", "dm"]),
-      mid: count(["redis", "mongodb", "elasticsearch", "kafka", "rabbitmq", "zookeeper"]),
+      mid: count(["redis", "mongodb", "elasticsearch", "mq", "kafka", "rabbitmq", "zookeeper"]),
       remote: count(["ssh"]),
     };
   }, [connections, groups.length]);
@@ -85,7 +89,8 @@ export default function ConnectionPage() {
     GROUP_ORDER.forEach((g, i) => g.match.forEach((m) => (rank[m] = i)));
     return [...connections].sort(
       (a, b) =>
-        (rank[a.category || a.type] ?? 99) - (rank[b.category || b.type] ?? 99) ||
+        (rank[a.category ?? a.type] ?? rank[a.type ?? ""] ?? 99) -
+          (rank[b.category ?? b.type] ?? rank[b.type ?? ""] ?? 99) ||
         a.name.localeCompare(b.name)
     );
   }, [connections]);

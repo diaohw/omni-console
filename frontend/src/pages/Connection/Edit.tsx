@@ -29,7 +29,7 @@ import { createGroup, listGroups } from "../../api/groups";
 import { testConnection } from "../../api/connections";
 import BrandIcon from "../../components/ui/BrandIcon";
 import PageHeader from "../../components/ui/PageHeader";
-import { CATEGORY_OPTIONS } from "../../components/ui/typeMeta";
+import { CATEGORY_OPTIONS, MQ_SUBTYPES } from "../../components/ui/typeMeta";
 import { cn } from "../../lib/cn";
 import { hostWithPorts } from "../../lib/connAddr";
 import type {
@@ -57,21 +57,35 @@ const DEFAULT_PORT: Record<string, number> = {
 // 数据库类：使用「常规 / 选项 / 高级」三组配置 + 独立表 db_connection
 const DB_TYPES: ConnType[] = ["mysql", "postgresql", "dm"];
 
+// 消息队列大类下的子类（与 typeMeta 的 MQ_SUBTYPES 对应）
+const MQ_TYPES: ConnType[] = ["kafka", "rabbitmq"];
+
+/** 下拉选项标签：左侧品牌 logo + 右侧名称 */
+function TypeOptionLabel({ type, label }: { type: string; label: string }) {
+  return (
+    <span className="flex items-center gap-2">
+      <BrandIcon type={type} size={14} />
+      <span>{label}</span>
+    </span>
+  );
+}
+
 // 大类型 → 默认具体类型
 const CATEGORY_DEFAULT_TYPE: Record<string, ConnType> = {
   database: "mysql",
   redis: "redis",
   mongodb: "mongodb",
   elasticsearch: "elasticsearch",
-  kafka: "kafka",
-  rabbitmq: "rabbitmq",
+  mq: "kafka",
   zookeeper: "zookeeper",
   ssh: "ssh",
 };
 
 /** 具体类型 → 大类型 */
 function categoryOf(t: ConnType): string {
-  return DB_TYPES.includes(t) ? "database" : t;
+  if (DB_TYPES.includes(t)) return "database";
+  if (t === "kafka" || t === "rabbitmq") return "mq";
+  return t;
 }
 
 /**
@@ -184,6 +198,8 @@ export default function ConnectionEditPage() {
     if (existing) {
       setForm({
         ...existing,
+        // 老数据 category 可能还是 kafka/rabbitmq，回填时归一到 mq 大类
+        category: categoryOf(existing.type),
         // Kafka 的老配置把端口存在 port 里，回填时并进地址，免得一进来就提示缺端口
         host: existing.type === "kafka" ? hostWithPorts(existing.host, existing.port, ",") : existing.host,
         rememberPassword: existing.rememberPassword ?? true,
@@ -202,7 +218,11 @@ export default function ConnectionEditPage() {
   const hasNetTabs = !isDb && form.type !== "ssh";
   const typeLabel =
     CONN_TYPE_OPTIONS.find((o) => o.value === form.type)?.label ?? form.type;
-  const activeCategory = DB_TYPES.includes(form.type) ? "database" : form.category;
+  const activeCategory = DB_TYPES.includes(form.type)
+    ? "database"
+    : form.type === "kafka" || form.type === "rabbitmq"
+      ? "mq"
+      : form.category;
 
   const back = () => navigate("/connections");
 
@@ -475,6 +495,7 @@ export default function ConnectionEditPage() {
                         setGroups={setGroups}
                         setExtra={setExtra}
                         onChange={() => setTestState(null)}
+                        onTypeChange={onTypeChange}
                       />
                     ),
                   },
@@ -504,6 +525,7 @@ export default function ConnectionEditPage() {
                 setGroups={setGroups}
                 setExtra={setExtra}
                 onChange={() => setTestState(null)}
+                onTypeChange={onTypeChange}
               />
             )}
           </div>
@@ -594,9 +616,9 @@ function GeneralTab({
           <Select
             value={form.type}
             options={[
-              { label: "MySQL", value: "mysql" },
-              { label: "PostgreSQL", value: "postgresql" },
-              { label: "达梦 DM", value: "dm" },
+              { label: <TypeOptionLabel type="mysql" label="MySQL" />, value: "mysql" },
+              { label: <TypeOptionLabel type="postgresql" label="PostgreSQL" />, value: "postgresql" },
+              { label: <TypeOptionLabel type="dm" label="达梦 DM" />, value: "dm" },
             ]}
             onChange={(v) => onTypeChange(v as string)}
             style={{ width: "100%" }}
@@ -986,6 +1008,7 @@ function StandardForm({
   setGroups,
   setExtra,
   onChange,
+  onTypeChange,
 }: {
   form: ConnConfig;
   setForm: React.Dispatch<React.SetStateAction<ConnConfig>>;
@@ -993,9 +1016,11 @@ function StandardForm({
   setGroups: React.Dispatch<React.SetStateAction<GroupInfo[]>>;
   setExtra: (key: string, value: string) => void;
   onChange: () => void;
+  onTypeChange: (v: string) => void;
 }) {
   const scope = DATA_SCOPE[form.type];
   const isKafka = form.type === "kafka";
+  const isMq = MQ_TYPES.includes(form.type);
 
   return (
     <div className="space-y-5">
@@ -1010,12 +1035,24 @@ function StandardForm({
             }}
           />
         </Field>
-        {/* 类型只由页头那行图标决定，这里只做只读回显，避免两个入口互相打架 */}
+        {/* 消息队列子类在名称后方选择；其余类型只由页头图标决定，这里只读回显 */}
         <Field label="类型">
-          <div className="flex h-8 items-center gap-2 rounded-lg border border-line bg-surface-sunken px-2.5 text-[13px] text-content-muted">
-            <BrandIcon type={form.type} size={14} />
-            {CONN_TYPE_OPTIONS.find((o) => o.value === form.type)?.label ?? form.type}
-          </div>
+          {isMq ? (
+            <Select
+              value={form.type}
+              options={MQ_SUBTYPES.map((o) => ({
+                label: <TypeOptionLabel type={o.value} label={o.label} />,
+                value: o.value,
+              }))}
+              onChange={(v) => onTypeChange(v)}
+              style={{ width: "100%" }}
+            />
+          ) : (
+            <div className="flex h-8 items-center gap-2 rounded-lg border border-line bg-surface-sunken px-2.5 text-[13px] text-content-muted">
+              <BrandIcon type={form.type} size={14} />
+              {CONN_TYPE_OPTIONS.find((o) => o.value === form.type)?.label ?? form.type}
+            </div>
+          )}
         </Field>
       </div>
 

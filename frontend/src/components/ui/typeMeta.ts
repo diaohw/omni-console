@@ -98,6 +98,13 @@ export const TYPE_META: Record<string, TypeMeta> = {
     brand: rabbitmqSvg,
     route: "rabbitmq",
   },
+  mq: {
+    icon: MessageSquare,
+    label: "消息队列",
+    color: "#64748B",
+    colorDark: "#94A3B8",
+    route: "mq",
+  },
   zookeeper: {
     icon: FolderTree,
     label: "ZooKeeper",
@@ -135,10 +142,15 @@ export const CATEGORY_OPTIONS: { value: string; label: string }[] = [
   { value: "redis", label: "Redis" },
   { value: "mongodb", label: "MongoDB" },
   { value: "elasticsearch", label: "Elasticsearch" },
-  { value: "kafka", label: "Kafka" },
-  { value: "rabbitmq", label: "RabbitMQ" },
+  { value: "mq", label: "消息队列" },
   { value: "zookeeper", label: "ZooKeeper" },
   { value: "ssh", label: "SSH" },
+];
+
+/** 消息队列大类下的具体子类（后续 RocketMQ / MQTT 在此处追加），各 broker 工作台与后端实现保持独立 */
+export const MQ_SUBTYPES: { label: string; value: string }[] = [
+  { label: "Kafka", value: "kafka" },
+  { label: "RabbitMQ", value: "rabbitmq" },
 ];
 
 /** 路由段 → 域名称（面包屑、标题用） */

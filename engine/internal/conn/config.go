@@ -57,17 +57,20 @@ const (
 	CategoryRedis     ConnCategory = "redis"
 	CategoryMongo     ConnCategory = "mongodb"
 	CategoryES        ConnCategory = "elasticsearch"
+	CategoryMQ        ConnCategory = "mq" // 消息队列大类：Kafka / RabbitMQ / RocketMQ / MQTT 等
 	CategoryKafka     ConnCategory = "kafka"
 	CategoryRabbitMQ  ConnCategory = "rabbitmq"
 	CategoryZookeeper ConnCategory = "zookeeper"
 	CategorySSH       ConnCategory = "ssh"
 )
 
-// CategoryOf 返回具体类型所属的大类型（数据库类归为 database）。
+// CategoryOf 返回具体类型所属的大类型（数据库类归为 database；消息队列归为 mq）。
 func CategoryOf(t ConnType) ConnCategory {
 	switch t {
 	case TypeMySQL, TypePostgres, TypeDM:
 		return CategoryDatabase
+	case TypeKafka, TypeRabbitMQ:
+		return CategoryMQ
 	}
 	return ConnCategory(t)
 }

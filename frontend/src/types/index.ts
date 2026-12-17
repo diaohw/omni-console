@@ -50,7 +50,7 @@ export interface ConnConfig {
   id: string;
   name: string;
   groupId?: string; // 分组 ID（关联 connection_group）
-  // 大类型：database / redis / mongodb / elasticsearch / kafka / rabbitmq / zookeeper / ssh
+  // 大类型：database / redis / mongodb / elasticsearch / mq / zookeeper / ssh（mq 下细分 kafka / rabbitmq）
   category?: string;
   type: ConnType;
   host: string;
