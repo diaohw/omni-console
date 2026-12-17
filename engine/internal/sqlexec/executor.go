@@ -12,6 +12,7 @@ import (
 
 	"omni-console/engine/internal/conn"
 	"omni-console/engine/internal/dialect"
+	"omni-console/engine/internal/idle"
 )
 
 // Column 结果集列信息。
@@ -63,6 +64,7 @@ func (e *Executor) GetDB(cfg *conn.ConnConfig) (*sql.DB, error) {
 		db, ok := e.dbs[cfg.ID]
 		e.mu.RUnlock()
 		if ok {
+			idle.Touch(idleKey(cfg.ID))
 			return db, nil
 		}
 	}
@@ -86,12 +88,22 @@ func (e *Executor) GetDB(cfg *conn.ConnConfig) (*sql.DB, error) {
 	// 并发首连时可能已被其它请求写入，复用已存在的池，关掉本次多余连接
 	if cached, ok := e.dbs[cfg.ID]; ok {
 		_ = db.Close()
+		idle.Touch(idleKey(cfg.ID))
 		return cached, nil
 	}
 	e.dbs[cfg.ID] = db
 	e.dialects[cfg.ID] = d
+	// 登记空闲回收：工作台关闭后不再有查询，超时由 janitor 关闭连接池
+	id := cfg.ID
+	idle.Track(idleKey(id), func() error {
+		e.Invalidate(id)
+		return nil
+	})
 	return db, nil
 }
+
+// idleKey 空闲登记表的键，跨域共用一张表，用域名做前缀。
+func idleKey(id string) string { return "sql:" + id }
 
 // resolveConfig 若配置了 SSH 跳板机，则建立隧道并返回指向隧道本地端口的配置副本。
 func (e *Executor) resolveConfig(cfg *conn.ConnConfig) (*conn.ConnConfig, error) {
@@ -398,6 +410,23 @@ func (e *Executor) dialectDB(cfg *conn.ConnConfig) (*sql.DB, dialect.Dialect, er
 		return nil, nil, err
 	}
 	return db, d, nil
+}
+
+// Invalidate 丢弃某连接的缓存连接池（连接配置被改/删后调用，也用于空闲回收）。
+// 未结束的流式会话不受影响，它们自己持有 rows 与专用连接。
+func (e *Executor) Invalidate(id string) {
+	if id == "" {
+		return
+	}
+	e.mu.Lock()
+	db, ok := e.dbs[id]
+	delete(e.dbs, id)
+	delete(e.dialects, id)
+	e.mu.Unlock()
+	idle.Drop(idleKey(id))
+	if ok && db != nil {
+		_ = db.Close()
+	}
 }
 
 // Close 关闭所有缓存的连接池与未结束的流式查询会话。

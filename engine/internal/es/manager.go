@@ -17,6 +17,7 @@ import (
 	"github.com/elastic/go-elasticsearch/v8/esapi"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/idle"
 	"omni-console/engine/internal/tlsutil"
 )
 
@@ -40,6 +41,7 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*elasticsearch.Client, error)
 		c, ok := m.clients[key]
 		m.mu.RUnlock()
 		if ok {
+			idle.Touch(idleKey(key))
 			return c, nil
 		}
 	}
@@ -53,11 +55,33 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*elasticsearch.Client, error)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existed, ok := m.clients[key]; ok {
+		idle.Touch(idleKey(key))
 		return existed, nil
 	}
 	m.clients[key] = client
+	idle.Track(idleKey(key), func() error {
+		m.evict(key)
+		return nil
+	})
 	return client, nil
 }
+
+// evict 移除缓存客户端并关闭空闲 TCP 连接（go-elasticsearch 没有显式 Close）。
+func (m *Manager) evict(key string) {
+	m.mu.Lock()
+	c := m.clients[key]
+	delete(m.clients, key)
+	m.mu.Unlock()
+	idle.Drop(idleKey(key))
+	if c != nil {
+		if tr, ok := c.Transport.(interface{ CloseIdleConnections() }); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
+// idleKey 空闲登记表的键，跨域共用一张表，用域名做前缀。
+func idleKey(key string) string { return "es:" + key }
 
 // buildClient 组装 ES 客户端：SSH 隧道 + TLS（https）。
 func buildClient(cfg *conn.ConnConfig, tunnel func(cfg *conn.ConnConfig, target string) (string, error)) (*elasticsearch.Client, error) {
@@ -125,6 +149,7 @@ func (m *Manager) Invalidate(connID string) {
 	for k := range m.clients {
 		if k == connID || strings.HasPrefix(k, connID+"#") {
 			delete(m.clients, k)
+			idle.Drop(idleKey(k))
 		}
 	}
 }

@@ -56,6 +56,14 @@ type StoreConfig struct {
 	DSN string
 }
 
+// RuntimeConfig 运行期策略（可热更新，无需重启）。
+type RuntimeConfig struct {
+	// IdleTimeoutMinutes 连接缓存空闲回收阈值（分钟）。0 表示不自动回收。
+	// 引擎按「最后一次使用时间 + 该阈值」关闭 Kafka/SSH/SQL/Redis/Mongo/ES/ZK
+	// 的缓存客户端，避免关掉页面后端仍长期占着远程连接。
+	IdleTimeoutMinutes int
+}
+
 // Config 引擎配置。
 type Config struct {
 	Mode  string // standalone | sidecar | cluster
@@ -63,7 +71,8 @@ type Config struct {
 	// WorkerID 雪花 ID 的机器号（0–1023）。单机部署用 0 或 1；
 	// 多实例部署时必须各不相同，否则可能生成重复 ID。
 	WorkerID int64
-	Store StoreConfig
+	Store    StoreConfig
+	Runtime  RuntimeConfig
 }
 
 // Default 返回内置默认配置。
@@ -78,6 +87,9 @@ func Default() *Config {
 			Port:    5432,
 			User:    "postgres",
 			SSLMode: "disable",
+		},
+		Runtime: RuntimeConfig{
+			IdleTimeoutMinutes: 15,
 		},
 	}
 }
@@ -227,6 +239,13 @@ func Parse(text string) *Config {
 			case "dsn":
 				cfg.Store.DSN = val
 			}
+		case "runtime":
+			switch key {
+			case "idle_timeout_minutes", "idle_timeout":
+				if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+					cfg.Runtime.IdleTimeoutMinutes = n
+				}
+			}
 		}
 	}
 
@@ -288,6 +307,11 @@ func Render(cfg *Config) string {
 		b.WriteString("# SQLite 数据文件路径（留空使用默认路径）\n")
 		b.WriteString("path = " + cfg.Store.Path + "\n")
 	}
+
+	b.WriteString("\n[runtime]\n")
+	b.WriteString("# 缓存连接的空闲回收阈值（分钟）：超过该时长未使用的 Kafka/SSH/SQL/Redis/\n")
+	b.WriteString("# Mongo/ES/ZooKeeper 客户端会被后端自动关闭；0 表示不自动回收\n")
+	b.WriteString("idle_timeout_minutes = " + strconv.Itoa(cfg.Runtime.IdleTimeoutMinutes) + "\n")
 	return b.String()
 }
 

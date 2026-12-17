@@ -21,6 +21,7 @@ import (
 	"omni-console/engine/internal/config"
 	"omni-console/engine/internal/conn"
 	"omni-console/engine/internal/idgen"
+	"omni-console/engine/internal/idle"
 	esx "omni-console/engine/internal/es"
 	kafkax "omni-console/engine/internal/kafka"
 	mongox "omni-console/engine/internal/mongo"
@@ -33,9 +34,20 @@ import (
 	zkx "omni-console/engine/internal/zookeeper"
 )
 
-// Run 初始化引擎（存储、能力域、连接服务、HTTP API）并阻塞启动。
-// storeDriver: sqlite | postgres | mysql；storeDSN: 对应连接串 / 文件路径。
-func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
+// Run 按配置初始化引擎（存储、能力域、连接服务、HTTP API）并阻塞启动。
+func Run(cfg *config.Config) error {
+	mode, addr, workerID := cfg.Mode, cfg.Addr, cfg.WorkerID
+	storeDriver, storeDSN := cfg.Store.Driver, cfg.Store.ConnectionString()
+
+	// 缓存连接的空闲回收：阈值来自 config.ini [runtime]，设置页保存后热更新
+	idle.Default.SetTimeout(time.Duration(cfg.Runtime.IdleTimeoutMinutes) * time.Minute)
+	go idle.Default.Run(context.Background(), 30*time.Second)
+	if cfg.Runtime.IdleTimeoutMinutes > 0 {
+		log.Printf("[omni-engine] 空闲连接回收: %d 分钟内未使用即关闭", cfg.Runtime.IdleTimeoutMinutes)
+	} else {
+		log.Printf("[omni-engine] 空闲连接回收: 已关闭（连接只在删除连接或退出时释放）")
+	}
+
 	// 初始化雪花 ID 生成器（worker 由配置指定，多实例必须各不相同）
 	if idErr := idgen.Init(workerID); idErr != nil {
 		return fmt.Errorf("初始化 ID 生成器失败: %w", idErr)
@@ -102,7 +114,7 @@ func Run(mode, addr, storeDriver, storeDSN string, workerID int64) error {
 	// 改了地址/账号/证书还复用旧客户端，表现就是配置已经正确却一直连不上。
 	for _, invalidate := range []func(string){
 		redisMgr.Invalidate, mongoMgr.Invalidate, esMgr.Invalidate,
-		kafkaMgr.Invalidate, zkMgr.Invalidate, sshMgr.Invalidate,
+		kafkaMgr.Invalidate, zkMgr.Invalidate, sshMgr.Invalidate, exec.Invalidate,
 	} {
 		connSvc.OnChange(invalidate)
 	}

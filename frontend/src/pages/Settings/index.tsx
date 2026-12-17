@@ -1,5 +1,14 @@
 import { useEffect, useState } from "react";
-import { App, Button, Input, Segmented, Select, Switch, Tag } from "antd";
+import {
+  App,
+  Button,
+  Input,
+  InputNumber,
+  Segmented,
+  Select,
+  Switch,
+  Tag,
+} from "antd";
 import {
   Palette,
   Table2,
@@ -14,8 +23,10 @@ import {
   getEngineSettings,
   testEngineSettings,
   saveEngineSettings,
+  getRuntimeSettings,
+  saveRuntimeSettings,
 } from "../../api/settings";
-import type { EngineSettings } from "../../api/settings";
+import type { EngineSettings, RuntimeSettings } from "../../api/settings";
 import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import { useThemeStore } from "../../stores/themeStore";
 import { THEMES, getPalette } from "../../theme/palettes";
@@ -63,6 +74,35 @@ export default function SettingsPage() {
       .then(setEngine)
       .catch(() => message.error("读取存储配置失败"));
   }, [tab, engine, message]);
+
+  // 运行期策略：连接空闲回收
+  const [runtime, setRuntime] = useState<RuntimeSettings | null>(null);
+  const [savingRuntime, setSavingRuntime] = useState(false);
+  useEffect(() => {
+    if (tab !== "storage" || runtime) return;
+    getRuntimeSettings()
+      .then(setRuntime)
+      .catch(() => message.error("读取运行期设置失败"));
+  }, [tab, runtime, message]);
+
+  const patchRuntime = (p: Partial<RuntimeSettings>) =>
+    setRuntime((s) => (s ? { ...s, ...p } : s));
+
+  const doSaveRuntime = () => {
+    if (!runtime) return;
+    setSavingRuntime(true);
+    saveRuntimeSettings({ idleTimeoutMinutes: runtime.idleTimeoutMinutes })
+      .then((saved) => {
+        setRuntime(saved);
+        message.success(
+          saved.idleTimeoutMinutes === 0
+            ? "已关闭自动回收"
+            : `已保存：空闲超过 ${saved.idleTimeoutMinutes} 分钟即关闭缓存连接`,
+        );
+      })
+      .catch((e) => message.error(e?.response?.data?.error || "保存失败"))
+      .finally(() => setSavingRuntime(false));
+  };
 
   const patchEngine = (p: Partial<EngineSettings>) =>
     setEngine((s) => (s ? { ...s, ...p } : s));
@@ -409,6 +449,52 @@ export default function SettingsPage() {
                       </div>
                     </div>
                   )}
+                </>
+              )}
+            </Section>
+          )}
+
+          {tab === "storage" && (
+            <Section
+              title="连接空闲回收"
+              desc="关掉页面后后端不会立刻断开远程连接；超过阈值未使用就自动关闭，避免长期占用 broker 会话与数据库连接"
+            >
+              {!runtime ? (
+                <p className="py-4 text-center text-xs text-content-faint">
+                  加载中…
+                </p>
+              ) : (
+                <>
+                  <Field label="空闲阈值">
+                    <InputNumber
+                      min={0}
+                      max={10080}
+                      value={runtime.idleTimeoutMinutes}
+                      onChange={(v) =>
+                        patchRuntime({ idleTimeoutMinutes: Number(v ?? 0) })
+                      }
+                      addonAfter="分钟"
+                      style={{ width: 180 }}
+                    />
+                  </Field>
+                  <p className="text-xs text-content-faint">
+                    对 Kafka、SSH、SQL、Redis、MongoDB、Elasticsearch、ZooKeeper
+                    生效； 0 表示不自动回收（连接只在删除连接或引擎退出时关闭）。默认{" "}
+                    {runtime.defaultIdleTimeoutMinutes} 分钟。
+                  </p>
+                  <div className="flex items-center gap-3">
+                    <Button
+                      type="primary"
+                      size="small"
+                      onClick={doSaveRuntime}
+                      loading={savingRuntime}
+                    >
+                      保存
+                    </Button>
+                    <span className="text-xs text-content-faint">
+                      当前已登记 {runtime.cachedConnections} 个缓存连接（保存后立即生效，无需重启）
+                    </span>
+                  </div>
                 </>
               )}
             </Section>

@@ -29,7 +29,8 @@ func main() {
 	}
 
 	log.Printf("[sidecar] 存储驱动: %s", cfg.Store.Driver)
-	if err := app.Run("sidecar", cfg.Addr, cfg.Store.Driver, cfg.Store.ConnectionString(), cfg.WorkerID); err != nil {
+	cfg.Mode = "sidecar"
+	if err := app.Run(cfg); err != nil {
 		log.Fatalf("[sidecar] 启动失败: %v", err)
 	}
 }

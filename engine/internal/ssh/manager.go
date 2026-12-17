@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/idle"
 )
 
 // FileInfo 文件/目录信息。
@@ -87,6 +88,7 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*ssh.Client, error) {
 		c, ok := m.clients[cfg.ID]
 		m.mu.RUnlock()
 		if ok {
+			idle.Touch(idleKey(cfg.ID))
 			return c, nil
 		}
 	}
@@ -108,12 +110,22 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*ssh.Client, error) {
 	defer m.mu.Unlock()
 	if existed, ok := m.clients[cfg.ID]; ok {
 		_ = client.Close()
+		idle.Touch(idleKey(cfg.ID))
 		return existed, nil
 	}
 	m.clients[cfg.ID] = client
+	// 登记空闲回收：终端页关掉后不再有请求，超时由 janitor 关闭
+	id := cfg.ID
+	idle.Track(idleKey(id), func() error {
+		m.Invalidate(id)
+		return nil
+	})
 	go m.watch(cfg.ID, client)
 	return client, nil
 }
+
+// idleKey 空闲登记表的键，跨域共用一张表，用域名做前缀。
+func idleKey(id string) string { return "ssh:" + id }
 
 // watch 连接断开后自动摘掉缓存。否则服务端重启 sshd、网络闪断之后，
 // 后续请求会一直复用这条死连接（表现为 rejected: connect failed (open failed)）。
@@ -132,6 +144,7 @@ func (m *Manager) drop(id string, client *ssh.Client) {
 		delete(m.clients, id)
 	}
 	m.mu.Unlock()
+	idle.Drop(idleKey(id))
 }
 
 // isConnBroken 判断错误是否属于「连接已不可用」：这类错误剔缓存后重连一次可以恢复；
@@ -668,6 +681,7 @@ func (m *Manager) Invalidate(id string) {
 		delete(m.clients, id)
 	}
 	m.mu.Unlock()
+	idle.Drop(idleKey(id))
 	if client != nil {
 		_ = client.Close()
 	}

@@ -40,6 +40,7 @@ import {
   listTopics,
   listGroups,
   listMessages,
+  messagesStreamUrl,
   listPartitions,
   listGroupLags,
   produceMessage,
@@ -637,36 +638,34 @@ export default function KafkaPage() {
 
   useEffect(load, [connId]);
 
-  // tail：从「目前最新」开始每 3 秒拉一次新消息，按 partition+offset 去重
+  // tail：SSE 实时推送。后端从「当前末尾」起消费，只推这一刻之后写入的消息，
+  // 不再由前端定时轮询；断线由浏览器自动重连，重连瞬间补拉一次末尾避免漏消息。
   useEffect(() => {
     if (!tailOn || !selected || !connId || scanRes) return;
     const partition = partFilter === "all" ? undefined : Number(partFilter);
-    let stopped = false;
     const seen = new Set<string>();
     setMessages([]);
-    // 先取一次基线：只记下已有的末尾消息，不展示，避免把历史数据当成新消息
-    listMessages(connId, selected, { offset: -1, limit: 100, partition })
-      .then((base) => {
-        base.forEach((m) => seen.add(`${m.partition}-${m.offset}`));
-      })
-      .catch(() => undefined);
-    const timer = setInterval(() => {
-      listMessages(connId, selected, { offset: -1, limit: 100, partition })
-        .then((fresh) => {
-          if (stopped || fresh.length === 0) return;
-          const add = fresh.filter(
-            (m) => !seen.has(`${m.partition}-${m.offset}`),
-          );
-          add.forEach((m) => seen.add(`${m.partition}-${m.offset}`));
-          if (add.length === 0) return;
-          setMessages((prev) => [...prev, ...add].slice(-500));
-        })
-        .catch(() => undefined);
-    }, 3000);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
+    const push = (list: KafkaMessage[]) => {
+      const add = list.filter((m) => !seen.has(`${m.partition}-${m.offset}`));
+      if (add.length === 0) return;
+      add.forEach((m) => seen.add(`${m.partition}-${m.offset}`));
+      setMessages((prev) => [...prev, ...add].slice(-500));
     };
+    const es = new EventSource(messagesStreamUrl(connId, selected, partition));
+    es.addEventListener("messages", (ev) => {
+      try {
+        push(JSON.parse((ev as MessageEvent).data) as KafkaMessage[]);
+      } catch {
+        // 半个帧/非法 JSON：跳过，等下一批
+      }
+    });
+    es.addEventListener("error", () => {
+      // readyState=CONNECTING 表示浏览器正在自动重连；期间补拉末尾，填补断线窗口
+      listMessages(connId, selected, { offset: -1, limit: 100, partition })
+        .then(push)
+        .catch(() => undefined);
+    });
+    return () => es.close();
   }, [tailOn, selected, partFilter, scanRes, connId]);
 
   if (!connId || !conn) {
@@ -1847,7 +1846,7 @@ export default function KafkaPage() {
                 )}
                 {tailOn && (
                   <div className="mb-2 text-[11px] text-success">
-                    实时 tail 中：每 3 秒拉取新消息，最多保留 500 条
+                    实时 tail 中：SSE 推送新消息，最多保留 500 条
                   </div>
                 )}
                 {filter && (
@@ -1879,7 +1878,7 @@ export default function KafkaPage() {
                           ? {
                               emptyText: (
                                 <span className="text-xs text-content-faint">
-                                  实时接收中：等待新消息写入（每 3 秒拉取一次）
+                                  实时接收中：等待新消息写入（SSE 推送）
                                 </span>
                               ),
                             }

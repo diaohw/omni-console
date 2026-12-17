@@ -1595,6 +1595,40 @@ paths:
           schema: { type: integer, default: 50 }
       responses:
         '200': { description: 消息数组 }
+  /api/kafka/{id}/messages/stream:
+    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    get:
+      tags: [Kafka]
+      summary: 实时接收消息（SSE）
+      description: |
+        以 `text/event-stream` 推送新消息，替代前端定时轮询。
+
+        - 先定位到各分区末尾，因此**只推送连接建立之后写入的消息**，不重放历史。
+        - 事件：`ready`（已定位末尾，带 topic/partition）、`messages`（Message 数组，
+          与 `/api/kafka/{id}/messages` 同结构）、`error`（失败原因，随后关流）。
+        - 每 15 秒发一次 `: keepalive` 注释行保活。
+        - 客户端断开（关标签/切页）时后端随之退出，不留空转 consumer。
+        - EventSource 带不了请求头，cluster 模式用 `?token=` 传会话 token。
+      parameters:
+        - name: topic
+          in: query
+          required: true
+          schema: { type: string }
+        - name: partition
+          in: query
+          description: 不传表示订阅所有分区
+          schema: { type: integer }
+        - name: token
+          in: query
+          description: cluster 模式的会话 token（EventSource 无法设置请求头）
+          schema: { type: string }
+      responses:
+        '200':
+          description: SSE 事件流
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '404': { description: 连接不存在 }
   /api/kafka/{id}/produce:
     parameters: [{ $ref: '#/components/parameters/ConnId' }]
     post:
@@ -1814,6 +1848,43 @@ paths:
                 properties:
                   ok: { type: boolean }
                   message: { type: string }
+
+  /api/settings/runtime:
+    get:
+      tags: [引擎设置]
+      summary: 读取运行期策略（连接空闲回收）
+      responses:
+        '200':
+          description: 当前生效值
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  idleTimeoutMinutes: { type: integer, description: 超过该分钟数未使用即关闭缓存连接；0 表示不回收 }
+                  defaultIdleTimeoutMinutes: { type: integer, description: 内置默认值（15） }
+                  idleTimeoutSeconds: { type: integer }
+                  cachedConnections: { type: integer, description: 当前已登记的缓存连接数 }
+                  configPath: { type: string }
+    put:
+      tags: [引擎设置]
+      summary: 更新空闲回收阈值（写 config.ini 并立即生效）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idleTimeoutMinutes]
+              properties:
+                idleTimeoutMinutes:
+                  type: integer
+                  minimum: 0
+                  maximum: 10080
+                  description: 0 表示不自动回收
+      responses:
+        '200': { description: 更新后的运行期设置 }
+        '400': { description: 取值越界 }
 
   # ---------------- WebSocket ----------------
   /ws/terminal/{id}:

@@ -17,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/idle"
 	"omni-console/engine/internal/tlsutil"
 )
 
@@ -343,6 +344,7 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) *redis.Client {
 	c, ok := m.clients[cacheKey]
 	m.mu.RUnlock()
 	if ok {
+		idle.Touch(idleKey(cacheKey))
 		return c
 	}
 	client := redis.NewClient(opts)
@@ -351,11 +353,31 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) *redis.Client {
 	defer m.mu.Unlock()
 	if existed, ok := m.clients[cacheKey]; ok {
 		_ = client.Close()
+		idle.Touch(idleKey(cacheKey))
 		return existed
 	}
 	m.clients[cacheKey] = client
+	idle.Track(idleKey(cacheKey), func() error {
+		m.evict(cacheKey)
+		return nil
+	})
 	return client
 }
+
+// evict 关闭并移除单个缓存客户端（空闲回收与配置变更共用）。
+func (m *Manager) evict(cacheKey string) {
+	m.mu.Lock()
+	c, ok := m.clients[cacheKey]
+	delete(m.clients, cacheKey)
+	m.mu.Unlock()
+	idle.Drop(idleKey(cacheKey))
+	if ok {
+		_ = c.Close()
+	}
+}
+
+// idleKey 空闲登记表的键，跨域共用一张表，用域名做前缀。
+func idleKey(cacheKey string) string { return "redis:" + cacheKey }
 
 // optionsOf 组装客户端参数与缓存键。
 //
@@ -450,6 +472,7 @@ func (m *Manager) Invalidate(id string) {
 		if k == id || strings.HasPrefix(k, id+"#") {
 			drop = append(drop, c)
 			delete(m.clients, k)
+			idle.Drop(idleKey(k))
 		}
 	}
 	m.mu.Unlock()

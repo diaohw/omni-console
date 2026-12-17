@@ -284,6 +284,27 @@ export async function listMessages(
   return data;
 }
 
+/**
+ * 实时接收（tail）的 SSE 地址。后端用专用 consumer 从「当前末尾」开始消费，
+ * 只推送打开之后写入的消息；断线由浏览器 EventSource 自动重连。
+ *
+ * EventSource 带不了请求头，cluster 模式用 ?token= 兜底（后端已支持）。
+ */
+export function messagesStreamUrl(
+  id: string,
+  topic: string,
+  partition?: number
+): string {
+  const isTauri =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const base = isTauri ? "http://127.0.0.1:18000/api" : `${location.origin}/api`;
+  const qs = new URLSearchParams({ topic });
+  if (partition !== undefined) qs.set("partition", String(partition));
+  const token = localStorage.getItem("omni.auth.token");
+  if (token) qs.set("token", token);
+  return `${base}/kafka/${id}/messages/stream?${qs.toString()}`;
+}
+
 export interface SearchResult {
   messages: KafkaMessage[];
   scanned: number;

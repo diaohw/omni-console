@@ -15,6 +15,7 @@ import (
 	"github.com/go-zookeeper/zk"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/idle"
 	"omni-console/engine/internal/tlsutil"
 )
 
@@ -91,6 +92,7 @@ func (m *Manager) getConn(cfg *conn.ConnConfig) (*zk.Conn, error) {
 		c, ok := m.conns[key]
 		m.mu.RUnlock()
 		if ok {
+			idle.Touch(idleKey(key))
 			return c, nil
 		}
 	}
@@ -106,11 +108,31 @@ func (m *Manager) getConn(cfg *conn.ConnConfig) (*zk.Conn, error) {
 	defer m.mu.Unlock()
 	if existed, ok := m.conns[key]; ok {
 		c.Close()
+		idle.Touch(idleKey(key))
 		return existed, nil
 	}
 	m.conns[key] = c
+	idle.Track(idleKey(key), func() error {
+		m.evict(key)
+		return nil
+	})
 	return c, nil
 }
+
+// evict 关闭并移除单个缓存连接（空闲回收与配置变更共用）。
+func (m *Manager) evict(key string) {
+	m.mu.Lock()
+	c, ok := m.conns[key]
+	delete(m.conns, key)
+	m.mu.Unlock()
+	idle.Drop(idleKey(key))
+	if ok && c != nil {
+		c.Close()
+	}
+}
+
+// idleKey 空闲登记表的键，跨域共用一张表，用域名做前缀。
+func idleKey(key string) string { return "zk:" + key }
 
 // connOf 建立 ZooKeeper 连接：SSH 隧道 + TLS + 认证。
 func connOf(cfg *conn.ConnConfig, tunnel func(*conn.ConnConfig, string) (string, error)) (*zk.Conn, error) {
@@ -195,6 +217,7 @@ func (m *Manager) Invalidate(connID string) {
 		if k == connID || strings.HasPrefix(k, connID+"#") {
 			drop = append(drop, c)
 			delete(m.conns, k)
+			idle.Drop(idleKey(k))
 		}
 	}
 	m.mu.Unlock()

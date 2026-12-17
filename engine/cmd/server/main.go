@@ -40,13 +40,11 @@ func main() {
 		cfg.Store.DSN = *dsn
 	}
 
-	dsnValue := cfg.Store.ConnectionString()
-
 	log.Printf("[server] 配置文件: %s", path)
 	log.Printf("[server] 存储驱动: %s", cfg.Store.Driver)
 	log.Printf("[server] 连接串  : %s", cfg.Store.Redacted())
 
-	if err := app.Run(cfg.Mode, cfg.Addr, cfg.Store.Driver, dsnValue, cfg.WorkerID); err != nil {
+	if err := app.Run(cfg); err != nil {
 		log.Fatalf("[server] 启动失败: %v", err)
 	}
 }

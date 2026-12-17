@@ -17,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/idle"
 	"omni-console/engine/internal/tlsutil"
 )
 
@@ -39,6 +40,7 @@ func (m *Manager) getClient(ctx context.Context, cfg *conn.ConnConfig) (*mongo.C
 		c, ok := m.clients[cacheKeyOf(cfg)]
 		m.mu.RUnlock()
 		if ok {
+			idle.Touch(idleKey(cacheKeyOf(cfg)))
 			return c, nil
 		}
 	}
@@ -70,11 +72,31 @@ func (m *Manager) getClient(ctx context.Context, cfg *conn.ConnConfig) (*mongo.C
 	defer m.mu.Unlock()
 	if existed, ok := m.clients[key]; ok {
 		_ = client.Disconnect(ctx)
+		idle.Touch(idleKey(key))
 		return existed, nil
 	}
 	m.clients[key] = client
+	idle.Track(idleKey(key), func() error {
+		m.evict(key)
+		return nil
+	})
 	return client, nil
 }
+
+// evict 断开并移除单个缓存客户端（空闲回收与配置变更共用）。
+func (m *Manager) evict(key string) {
+	m.mu.Lock()
+	c, ok := m.clients[key]
+	delete(m.clients, key)
+	m.mu.Unlock()
+	idle.Drop(idleKey(key))
+	if ok {
+		_ = c.Disconnect(context.Background())
+	}
+}
+
+// idleKey 空闲登记表的键，跨域共用一张表，用域名做前缀。
+func idleKey(key string) string { return "mongo:" + key }
 
 // clientOptions 组装客户端参数：凭据（URL 转义）+ TLS。
 // TLS 证书校验使用用户填写的真实主机名，走隧道时连接地址会变成 127.0.0.1。
@@ -150,6 +172,7 @@ func (m *Manager) Invalidate(connID string) {
 		if k == connID || strings.HasPrefix(k, connID+"#") {
 			drop = append(drop, c)
 			delete(m.clients, k)
+			idle.Drop(idleKey(k))
 		}
 	}
 	m.mu.Unlock()

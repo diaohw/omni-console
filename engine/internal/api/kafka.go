@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"omni-console/engine/internal/conn"
@@ -38,6 +39,7 @@ func (h *KafkaHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/kafka/{id}/groups", h.deleteGroup)
 	mux.HandleFunc("GET /api/kafka/{id}/groupmembers", h.groupMembers)
 	mux.HandleFunc("GET /api/kafka/{id}/messages", h.messages)
+	mux.HandleFunc("GET /api/kafka/{id}/messages/stream", h.messagesStream)
 	mux.HandleFunc("GET /api/kafka/{id}/messages/search", h.searchMessages)
 	mux.HandleFunc("GET /api/kafka/{id}/partitions", h.partitions)
 	mux.HandleFunc("POST /api/kafka/{id}/produce", h.produce)
@@ -236,6 +238,88 @@ func (h *KafkaHandler) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+// messagesStream 实时接收（SSE）：从当前末尾开始推送新消息。
+//
+// 事件：
+//   - ready    连接已定位到末尾，附带 topic / partition
+//   - messages 一批新消息（Message 数组，与列表接口同结构）
+//   - error    连接/消费失败的原因，随后关闭；浏览器 EventSource 会自行重连
+//
+// 客户端断开（关标签、切页）时 r.Context() 取消，StreamMessages 随之退出，
+// 后端不会留下空转的 consumer。
+func (h *KafkaHandler) messagesStream(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	q := r.URL.Query()
+	topic := strings.TrimSpace(q.Get("topic"))
+	if topic == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("topic 不能为空"))
+		return
+	}
+	var partition *int32
+	if raw := q.Get("partition"); raw != "" {
+		p, err := strconv.Atoi(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("分区号 %q 不合法", raw))
+			return
+		}
+		pp := int32(p)
+		partition = &pp
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("当前服务不支持流式响应"))
+		return
+	}
+
+	hdr := w.Header()
+	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
+	hdr.Set("Cache-Control", "no-cache")
+	hdr.Set("Connection", "keep-alive")
+	// 反向代理（nginx）默认会缓冲响应，实时流必须显式关掉
+	hdr.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	ready, _ := json.Marshal(map[string]any{"topic": topic, "partition": partition})
+	_, _ = fmt.Fprintf(w, "event: ready\ndata: %s\n\n", ready)
+	flusher.Flush()
+
+	const heartbeat = 15 * time.Second
+	lastBeat := time.Now()
+	ctx := r.Context()
+	err = h.mgr.StreamMessages(ctx, cfg, topic, partition, func(batch []kafkax.Message) error {
+		if len(batch) > 0 {
+			data, err := json.Marshal(batch)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "event: messages\ndata: %s\n\n", data); err != nil {
+				return err
+			}
+			flusher.Flush()
+			lastBeat = time.Now()
+			return nil
+		}
+		// 空批次：HTTP/1.1 空闲连接会被中间设备掐断，定期发注释行保活
+		if time.Since(lastBeat) >= heartbeat {
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return err
+			}
+			flusher.Flush()
+			lastBeat = time.Now()
+		}
+		return nil
+	})
+	if err != nil && ctx.Err() == nil {
+		payload, _ := json.Marshal(map[string]string{"message": err.Error()})
+		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", payload)
+		flusher.Flush()
+	}
 }
 
 // searchMessages 服务端扫描匹配 key / value / header，返回命中结果与已扫描条数。

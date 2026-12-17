@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"omni-console/engine/internal/config"
+	"omni-console/engine/internal/idle"
 	"omni-console/engine/internal/store"
 )
 
@@ -61,6 +62,63 @@ func (h *SettingsHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/settings/engine", h.getEngine)
 	mux.HandleFunc("POST /api/settings/engine/test", h.testEngine)
 	mux.HandleFunc("PUT /api/settings/engine", h.putEngine)
+	mux.HandleFunc("GET /api/settings/runtime", h.getRuntime)
+	mux.HandleFunc("PUT /api/settings/runtime", h.putRuntime)
+}
+
+// RuntimeSettingsDTO 运行期策略设置（连接空闲回收）。
+type RuntimeSettingsDTO struct {
+	// IdleTimeoutMinutes 超过该分钟数未使用的缓存连接会被自动关闭；0 表示不回收
+	IdleTimeoutMinutes        int    `json:"idleTimeoutMinutes"`
+	DefaultIdleTimeoutMinutes int    `json:"defaultIdleTimeoutMinutes"`
+	IdleTimeoutSeconds        int    `json:"idleTimeoutSeconds"`
+	// CachedConnections 当前登记在回收表里的连接数（诊断用）
+	CachedConnections int    `json:"cachedConnections"`
+	ConfigPath        string `json:"configPath"`
+}
+
+// getRuntime 返回当前生效的空闲回收配置。
+func (h *SettingsHandler) getRuntime(w http.ResponseWriter, r *http.Request) {
+	minutes := int(idle.Default.Timeout() / time.Minute)
+	writeJSON(w, http.StatusOK, RuntimeSettingsDTO{
+		IdleTimeoutMinutes:        minutes,
+		DefaultIdleTimeoutMinutes: int(idle.DefaultIdleTimeout / time.Minute),
+		IdleTimeoutSeconds:        int(idle.Default.Timeout() / time.Second),
+		CachedConnections:         idle.Default.Len(),
+		ConfigPath:                h.configPath,
+	})
+}
+
+// putRuntime 保存空闲回收阈值：写 config.ini 并立即生效，无需重启。
+func (h *SettingsHandler) putRuntime(w http.ResponseWriter, r *http.Request) {
+	var in RuntimeSettingsDTO
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if in.IdleTimeoutMinutes < 0 || in.IdleTimeoutMinutes > 7*24*60 {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("空闲超时需在 0–10080 分钟之间（0 表示不回收）"))
+		return
+	}
+	cur, err := config.Load(h.configPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	next := *cur
+	next.Runtime.IdleTimeoutMinutes = in.IdleTimeoutMinutes
+	if err := config.Save(h.configPath, &next); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	idle.Default.SetTimeout(time.Duration(in.IdleTimeoutMinutes) * time.Minute)
+	writeJSON(w, http.StatusOK, RuntimeSettingsDTO{
+		IdleTimeoutMinutes:        in.IdleTimeoutMinutes,
+		DefaultIdleTimeoutMinutes: int(idle.DefaultIdleTimeout / time.Minute),
+		IdleTimeoutSeconds:        in.IdleTimeoutMinutes * 60,
+		CachedConnections:         idle.Default.Len(),
+		ConfigPath:                h.configPath,
+	})
 }
 
 func (h *SettingsHandler) toDTO(cfg *config.Config) EngineSettingsDTO {

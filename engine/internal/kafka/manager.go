@@ -21,6 +21,7 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/idle"
 	"omni-console/engine/internal/tlsutil"
 )
 
@@ -318,6 +319,7 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*kgo.Client, error) {
 		m.mu.Lock()
 		if c, ok := m.clients[cfg.ID]; ok && c.fp == fp {
 			m.mu.Unlock()
+			idle.Touch(idleKey(cfg.ID))
 			return c.client, nil
 		}
 		m.mu.Unlock()
@@ -339,14 +341,24 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*kgo.Client, error) {
 		if existed.fp == fp {
 			// 并发首连已经建好，复用并关掉本次多余的
 			client.Close()
+			idle.Touch(idleKey(cfg.ID))
 			return existed.client, nil
 		}
 		// 配置已变更：旧客户端指向旧 broker，必须先关再换
 		existed.client.Close()
 	}
 	m.clients[cfg.ID] = cached{fp: fp, client: client}
+	// 登记空闲回收：关掉页面后没有请求再来 Touch，超时即由 janitor 关闭
+	id := cfg.ID
+	idle.Track(idleKey(id), func() error {
+		m.Invalidate(id)
+		return nil
+	})
 	return client, nil
 }
+
+// idleKey 空闲登记表的键，跨域共用一张表，用域名做前缀。
+func idleKey(id string) string { return "kafka:" + id }
 
 // Invalidate 丢弃某连接的缓存客户端（保存/删除连接后调用，避免复用旧配置）。
 func (m *Manager) Invalidate(id string) {
@@ -357,6 +369,7 @@ func (m *Manager) Invalidate(id string) {
 	c, ok := m.clients[id]
 	delete(m.clients, id)
 	m.mu.Unlock()
+	idle.Drop(idleKey(id))
 	if ok {
 		c.client.Close()
 	}
@@ -2283,6 +2296,85 @@ func recordToMessage(r *kgo.Record) Message {
 		Value:     string(r.Value),
 		Timestamp: r.Timestamp.UnixMilli(),
 		Headers:   headers,
+	}
+}
+
+// StreamMessages 从「当前末尾」开始消费主题，把之后新写入的消息逐批回调，
+// 直到 ctx 取消或回调返回错误。
+//
+// 用于实时接收（SSE）：先用 AtEnd() 定位到各分区末尾，因此不会把历史消息
+// 重放一遍，语义就是「从打开这一刻起的新消息」。没有新消息时也会回调一次
+// 空批次（PollFetches 最多等 FetchMaxWait），调用方据此发心跳。
+func (m *Manager) StreamMessages(
+	ctx context.Context,
+	cfg *conn.ConnConfig,
+	topic string,
+	partition *int32,
+	onBatch func([]Message) error,
+) error {
+	topic = strings.TrimSpace(topic)
+	if topic == "" {
+		return fmt.Errorf("kafka: 主题名不能为空")
+	}
+	base, err := m.getClient(cfg)
+	if err != nil {
+		return err
+	}
+	admin := kadm.NewClient(base)
+	ends, err := admin.ListEndOffsets(ctx, topic)
+	if err != nil {
+		return Explain(cfg, err)
+	}
+	parts, ok := ends[topic]
+	if !ok || len(parts) == 0 {
+		return fmt.Errorf("kafka: 主题 %q 不存在或没有可用分区", topic)
+	}
+	assign := map[int32]kgo.Offset{}
+	if partition != nil {
+		if _, ok := parts[*partition]; !ok {
+			return fmt.Errorf("kafka: 主题 %q 没有分区 %d", topic, *partition)
+		}
+		assign[*partition] = kgo.NewOffset().AtEnd()
+	} else {
+		for p := range parts {
+			assign[p] = kgo.NewOffset().AtEnd()
+		}
+	}
+	consumerOpts, err := ClientOpts(cfg, m.tunnel)
+	if err != nil {
+		return Explain(cfg, err)
+	}
+	opts := append(consumerOpts, kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: assign}))
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		return Explain(cfg, err)
+	}
+	defer cl.Close()
+
+	for {
+		fetches := cl.PollFetches(ctx)
+		if ctx.Err() != nil || fetches.IsClientClosed() {
+			return nil
+		}
+		var fetchErr error
+		fetches.EachError(func(_ string, _ int32, e error) {
+			if errors.Is(e, context.DeadlineExceeded) || errors.Is(e, context.Canceled) {
+				return
+			}
+			if fetchErr == nil {
+				fetchErr = e
+			}
+		})
+		if fetchErr != nil {
+			return Explain(cfg, fetchErr)
+		}
+		batch := make([]Message, 0, fetches.NumRecords())
+		fetches.EachRecord(func(r *kgo.Record) {
+			batch = append(batch, recordToMessage(r))
+		})
+		if err := onBatch(batch); err != nil {
+			return err
+		}
 	}
 }
 
