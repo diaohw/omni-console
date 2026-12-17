@@ -7,6 +7,8 @@ export type ConnType =
   | "elasticsearch"
   | "kafka"
   | "rabbitmq"
+  | "rocketmq"
+  | "mqtt"
   | "zookeeper"
   | "ssh";
 

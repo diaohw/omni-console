@@ -15,6 +15,8 @@ const (
 	TypeES        ConnType = "elasticsearch"
 	TypeKafka     ConnType = "kafka"
 	TypeRabbitMQ  ConnType = "rabbitmq"
+	TypeRocketMQ  ConnType = "rocketmq"
+	TypeMQTT      ConnType = "mqtt"
 	TypeZookeeper ConnType = "zookeeper"
 	TypeSSH       ConnType = "ssh"
 )
@@ -69,7 +71,7 @@ func CategoryOf(t ConnType) ConnCategory {
 	switch t {
 	case TypeMySQL, TypePostgres, TypeDM:
 		return CategoryDatabase
-	case TypeKafka, TypeRabbitMQ:
+	case TypeKafka, TypeRabbitMQ, TypeRocketMQ, TypeMQTT:
 		return CategoryMQ
 	}
 	return ConnCategory(t)

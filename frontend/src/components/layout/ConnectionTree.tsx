@@ -66,6 +66,8 @@ const TYPE_ICON: Record<string, LucideIcon> = {
   elasticsearch: Search,
   kafka: MessageSquare,
   rabbitmq: MessageSquare,
+  rocketmq: MessageSquare,
+  mqtt: MessageSquare,
   zookeeper: FolderTree,
   ssh: Terminal,
 };
@@ -79,6 +81,8 @@ const TYPE_ROUTE: Record<string, string> = {
   elasticsearch: "/es",
   kafka: "/kafka",
   rabbitmq: "/rabbitmq",
+  rocketmq: "/rocketmq",
+  mqtt: "/mqtt",
   zookeeper: "/zk",
   ssh: "/terminal",
 };
@@ -92,6 +96,8 @@ const TYPE_LABEL: Record<string, string> = {
   elasticsearch: "Elasticsearch",
   kafka: "Kafka",
   rabbitmq: "RabbitMQ",
+  rocketmq: "RocketMQ",
+  mqtt: "MQTT",
   zookeeper: "Zookeeper",
   ssh: "SSH",
 };

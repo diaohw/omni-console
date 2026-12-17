@@ -16,6 +16,8 @@ const CONN_ROUTE: Record<string, string> = {
   elasticsearch: "es",
   kafka: "kafka",
   rabbitmq: "rabbitmq",
+  rocketmq: "rocketmq",
+  mqtt: "mqtt",
   zookeeper: "zk",
   ssh: "terminal",
 };

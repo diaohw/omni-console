@@ -76,6 +76,8 @@ export const CONN_TYPE_OPTIONS: { label: string; value: string }[] = [
   { label: "Elasticsearch", value: "elasticsearch" },
   { label: "Kafka", value: "kafka" },
   { label: "RabbitMQ", value: "rabbitmq" },
+  { label: "RocketMQ", value: "rocketmq" },
+  { label: "MQTT", value: "mqtt" },
   { label: "Zookeeper", value: "zookeeper" },
   { label: "SSH", value: "ssh" },
 ];

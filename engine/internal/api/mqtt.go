@@ -1,0 +1,95 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+
+	"omni-console/engine/internal/conn"
+	mqttx "omni-console/engine/internal/mqtt"
+)
+
+// MQTTHandler MQTT(EMQX) 操作 HTTP API。
+type MQTTHandler struct {
+	mgr   *mqttx.Manager
+	conns *conn.Service
+}
+
+// NewMQTTHandler 构造 MQTT Handler。
+func NewMQTTHandler(mgr *mqttx.Manager, conns *conn.Service) *MQTTHandler {
+	return &MQTTHandler{mgr: mgr, conns: conns}
+}
+
+// Register 注册 MQTT 路由。
+func (h *MQTTHandler) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/mqtt/{id}/clients", h.clients)
+	mux.HandleFunc("GET /api/mqtt/{id}/subscriptions", h.subscriptions)
+	mux.HandleFunc("GET /api/mqtt/{id}/topics", h.topics)
+	mux.HandleFunc("POST /api/mqtt/{id}/publish", h.publish)
+}
+
+func (h *MQTTHandler) clients(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	list, err := h.mgr.Clients(r.Context(), cfg)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *MQTTHandler) subscriptions(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	list, err := h.mgr.Subscriptions(r.Context(), cfg)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *MQTTHandler) topics(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	list, err := h.mgr.Topics(r.Context(), cfg)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+type mqttPublishReq struct {
+	Topic   string `json:"topic"`
+	Payload string `json:"payload"`
+	QoS     int    `json:"qos"`
+	Retain  bool   `json:"retain"`
+}
+
+func (h *MQTTHandler) publish(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req mqttPublishReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := h.mgr.Publish(r.Context(), cfg, req.Topic, req.Payload, req.QoS, req.Retain); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}

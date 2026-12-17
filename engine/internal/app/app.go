@@ -25,7 +25,9 @@ import (
 	esx "omni-console/engine/internal/es"
 	kafkax "omni-console/engine/internal/kafka"
 	mongox "omni-console/engine/internal/mongo"
+	mqttx "omni-console/engine/internal/mqtt"
 	mqx "omni-console/engine/internal/rabbitmq"
+	rmqx "omni-console/engine/internal/rocketmq"
 	redisx "omni-console/engine/internal/redis"
 	"omni-console/engine/internal/sqlexec"
 	sshx "omni-console/engine/internal/ssh"
@@ -68,6 +70,8 @@ func Run(cfg *config.Config) error {
 	capability.RegisterES(reg)
 	capability.RegisterKafka(reg)
 	capability.RegisterRabbitMQ(reg)
+	capability.RegisterMQTT(reg)
+	capability.RegisterRocketMQ(reg)
 	capability.RegisterZookeeper(reg)
 	capability.RegisterSSH(reg)
 
@@ -107,6 +111,8 @@ func Run(cfg *config.Config) error {
 	defer kafkaMgr.Close()
 
 	mqMgr := mqx.NewManager(tunnel)
+	mqttMgr := mqttx.NewManager(tunnel)
+	rmqMgr := rmqx.NewManager(tunnel)
 	zkMgr := zkx.NewManager(tunnel)
 	defer zkMgr.Close()
 
@@ -134,6 +140,8 @@ func Run(cfg *config.Config) error {
 	api.NewESHandler(esMgr, connSvc).Register(mux)
 	api.NewKafkaHandler(kafkaMgr, connSvc).Register(mux)
 	api.NewRabbitMQHandler(mqMgr, connSvc).Register(mux)
+	api.NewMQTTHandler(mqttMgr, connSvc).Register(mux)
+	api.NewRocketMQHandler(rmqMgr, connSvc).Register(mux)
 	api.NewZookeeperHandler(zkMgr, connSvc).Register(mux)
 	api.NewSSHHandler(sshMgr, connSvc).Register(mux)
 	api.NewTerminalHandler(sshMgr, connSvc).Register(mux)

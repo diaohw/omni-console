@@ -1,0 +1,82 @@
+version: "3.8"
+
+# 消息队列追加栈：RocketMQ（NameServer + Broker）与 EMQX（MQTT broker）。
+# 用法（v1 docker-compose 不兼容时按下面等价的 docker run 启动）：
+#   docker-compose -f docker-compose.yml -f docker-compose.mq.yml up -d
+#
+# 端口约定：
+#   RocketMQ NameServer  9876（仅旧版 remoting 客户端使用）
+#   RocketMQ Broker      10911 / 10909 / 10912
+#   RocketMQ Proxy gRPC  8081（5.x SDK 接入点；8080 为 remoting）
+#   EMQX MQTT TCP       11883（映射到容器 1883；本机 1883 被系统 mosquitto 占用）
+#   EMQX Dashboard/REST 18083，默认账号 admin / public
+#   EMQX TLS / WS        8883 / 8083
+#
+# 注意：RocketMQ 5.x 客户端（Go SDK）经 Proxy gRPC 接入，连接配置里的端口填 8081；
+# Broker 以 --enable-proxy 内嵌启动 Proxy。
+# 镜像以 uid 3000(rocketmq) 运行，命名卷默认属主 root，首次起卷后需纠权，否则写存储失败：
+#   docker run --rm --user root -v omni-rocketmq-store:/store -v omni-rocketmq-logs:/logs \
+#     apache/rocketmq:5.3.1 chown -R 3000:3000 /store /logs
+
+networks:
+  omni-net:
+    driver: bridge
+
+services:
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.3.1
+    container_name: omni-rocketmq-namesrv
+    command: nameserver
+    networks:
+      - omni-net
+    ports:
+      - "9876:9876"
+    restart: unless-stopped
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.3.1
+    container_name: omni-rocketmq-broker
+    command: broker -n rocketmq-namesrv:9876 --enable-proxy -c /home/rocketmq/rocketmq-5.3.1/conf/broker.conf
+    environment:
+      - NAMESRV_ADDR=rocketmq-namesrv:9876
+    volumes:
+      - ./rocketmq/broker.conf:/home/rocketmq/rocketmq-5.3.1/conf/broker.conf
+      - rocketmq-store:/home/rocketmq/store
+      - rocketmq-logs:/home/rocketmq/logs
+    ports:
+      - "10911:10911"
+      - "10909:10909"
+      - "10912:10912"
+      - "8080:8080"
+      - "8081:8081"
+    networks:
+      - omni-net
+    depends_on:
+      - rocketmq-namesrv
+    restart: unless-stopped
+
+  emqx:
+    image: emqx/emqx:5.8
+    container_name: omni-emqx
+    environment:
+      # 容器内主机名解析失败会导致 Erlang 节点起不来，固定为 127.0.0.1
+      - EMQX_NODE__NAME=emqx@127.0.0.1
+      - EMQX_DASHBOARD__DEFAULT_USERNAME=admin
+      - EMQX_DASHBOARD__DEFAULT_PASSWORD=public
+    ports:
+      - "11883:1883"
+      - "18083:18083"
+      - "8883:8883"
+      - "8083:8083"
+    networks:
+      - omni-net
+    volumes:
+      - emqx-data:/opt/emqx/data
+      - emqx-log:/opt/emqx/log
+    restart: unless-stopped
+
+volumes:
+  rocketmq-store:
+  rocketmq-logs:
+  emqx-data:
+  emqx-log:

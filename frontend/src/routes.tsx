@@ -14,6 +14,8 @@ const MongoPage = lazy(() => import("./pages/Mongo"));
 const ElasticsearchPage = lazy(() => import("./pages/Elasticsearch"));
 const KafkaPage = lazy(() => import("./pages/Kafka"));
 const RabbitMQPage = lazy(() => import("./pages/RabbitMQ"));
+const RocketMQPage = lazy(() => import("./pages/RocketMQ"));
+const MQTTPage = lazy(() => import("./pages/MQTT"));
 const ZookeeperPage = lazy(() => import("./pages/Zookeeper"));
 const TerminalPage = lazy(() => import("./pages/Terminal"));
 const SettingsPage = lazy(() => import("./pages/Settings"));
@@ -48,6 +50,8 @@ export const pageRoutes: RouteObject[] = [
   { path: "/es/:connId", element: page(<ElasticsearchPage />) },
   { path: "/kafka/:connId", element: page(<KafkaPage />) },
   { path: "/rabbitmq/:connId", element: page(<RabbitMQPage />) },
+  { path: "/rocketmq/:connId", element: page(<RocketMQPage />) },
+  { path: "/mqtt/:connId", element: page(<MQTTPage />) },
   { path: "/zk/:connId", element: page(<ZookeeperPage />) },
   { path: "/terminal/:connId", element: page(<TerminalPage />) },
   { path: "/settings", element: page(<SettingsPage />) },

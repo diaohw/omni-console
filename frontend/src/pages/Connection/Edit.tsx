@@ -50,6 +50,8 @@ const DEFAULT_PORT: Record<string, number> = {
   elasticsearch: 9200,
   kafka: 9092,
   rabbitmq: 5672,
+  rocketmq: 8081,
+  mqtt: 18083,
   zookeeper: 2181,
   ssh: 22,
 };
@@ -58,7 +60,7 @@ const DEFAULT_PORT: Record<string, number> = {
 const DB_TYPES: ConnType[] = ["mysql", "postgresql", "dm"];
 
 // 消息队列大类下的子类（与 typeMeta 的 MQ_SUBTYPES 对应）
-const MQ_TYPES: ConnType[] = ["kafka", "rabbitmq"];
+const MQ_TYPES: ConnType[] = ["kafka", "rabbitmq", "rocketmq", "mqtt"];
 
 /** 下拉选项标签：左侧品牌 logo + 右侧名称 */
 function TypeOptionLabel({ type, label }: { type: string; label: string }) {
@@ -84,7 +86,7 @@ const CATEGORY_DEFAULT_TYPE: Record<string, ConnType> = {
 /** 具体类型 → 大类型 */
 function categoryOf(t: ConnType): string {
   if (DB_TYPES.includes(t)) return "database";
-  if (t === "kafka" || t === "rabbitmq") return "mq";
+  if (MQ_TYPES.includes(t)) return "mq";
   return t;
 }
 
@@ -116,6 +118,11 @@ const DATA_SCOPE: Partial<
     label: "VHost",
     placeholder: "/",
     help: "留空为默认虚拟主机 /",
+  },
+  rocketmq: {
+    label: "默认消费组",
+    placeholder: "omni-console-consumer",
+    help: "消息浏览时使用的消费组，留空则用默认组",
   },
 };
 
@@ -220,7 +227,7 @@ export default function ConnectionEditPage() {
     CONN_TYPE_OPTIONS.find((o) => o.value === form.type)?.label ?? form.type;
   const activeCategory = DB_TYPES.includes(form.type)
     ? "database"
-    : form.type === "kafka" || form.type === "rabbitmq"
+    : MQ_TYPES.includes(form.type)
       ? "mq"
       : form.category;
 

@@ -7,6 +7,8 @@ import mongodbSvg from "../../assets/brands/mongodb.svg";
 import elasticsearchSvg from "../../assets/brands/elasticsearch.svg";
 import kafkaSvg from "../../assets/brands/apachekafka.svg";
 import rabbitmqSvg from "../../assets/brands/rabbitmq.svg";
+import rocketmqSvg from "../../assets/brands/rocketmq.svg";
+import mqttSvg from "../../assets/brands/mqtt.svg";
 
 /**
  * 能力域的图标与配色单一来源。
@@ -98,6 +100,22 @@ export const TYPE_META: Record<string, TypeMeta> = {
     brand: rabbitmqSvg,
     route: "rabbitmq",
   },
+  rocketmq: {
+    icon: MessageSquare,
+    label: "RocketMQ",
+    color: "#DC4F2E",
+    colorDark: "#F07A5A",
+    brand: rocketmqSvg,
+    route: "rocketmq",
+  },
+  mqtt: {
+    icon: MessageSquare,
+    label: "MQTT",
+    color: "#7A4FA0",
+    colorDark: "#A987D0",
+    brand: mqttSvg,
+    route: "mqtt",
+  },
   mq: {
     icon: MessageSquare,
     label: "消息队列",
@@ -151,6 +169,8 @@ export const CATEGORY_OPTIONS: { value: string; label: string }[] = [
 export const MQ_SUBTYPES: { label: string; value: string }[] = [
   { label: "Kafka", value: "kafka" },
   { label: "RabbitMQ", value: "rabbitmq" },
+  { label: "RocketMQ", value: "rocketmq" },
+  { label: "MQTT", value: "mqtt" },
 ];
 
 /** 路由段 → 域名称（面包屑、标题用） */
@@ -161,6 +181,8 @@ export const ROUTE_LABEL: Record<string, string> = {
   es: "Elasticsearch",
   kafka: "Kafka",
   rabbitmq: "RabbitMQ",
+  rocketmq: "RocketMQ",
+  mqtt: "MQTT",
   zk: "ZooKeeper",
   terminal: "SSH 终端",
   connections: "连接管理",
