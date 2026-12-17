@@ -33,6 +33,7 @@ export const PREF_KEYS = {
   connectionsView: "connections.view",
   sidebarCollapsed: "ui.sidebarCollapsed",
   esCondCollapsed: "es.condCollapsed",
+  mongoCondCollapsed: "mongo.condCollapsed",
 } as const;
 
 export type PrefKey = (typeof PREF_KEYS)[keyof typeof PREF_KEYS];

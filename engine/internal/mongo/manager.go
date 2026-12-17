@@ -179,6 +179,25 @@ func (m *Manager) Collections(ctx context.Context, cfg *conn.ConnConfig, db stri
 // Find 按 filter 查询文档，返回归一化后的 map 列表。
 // skip 为可选参数（不传按 0 处理），用于分页。
 func (m *Manager) Find(ctx context.Context, cfg *conn.ConnConfig, db, coll, filterJSON string, limit int, skip ...int) ([]map[string]any, error) {
+	o := FindOpts{Limit: limit}
+	if len(skip) > 0 {
+		o.Skip = skip[0]
+	}
+	return m.FindWithOpts(ctx, cfg, db, coll, filterJSON, o)
+}
+
+// FindOpts 查询选项：分页 + 排序。
+type FindOpts struct {
+	Limit int
+	Skip  int
+	// SortField 排序字段，支持 a.b 这种嵌套路径；空表示按服务端自然顺序
+	SortField string
+	// SortDir 1 升序，-1 降序；0 按升序
+	SortDir int
+}
+
+// FindWithOpts 带排序的查询。排序按 BSON 值比较，数字字段就是数值序。
+func (m *Manager) FindWithOpts(ctx context.Context, cfg *conn.ConnConfig, db, coll, filterJSON string, o FindOpts) ([]map[string]any, error) {
 	client, err := m.getClient(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -190,11 +209,18 @@ func (m *Manager) Find(ctx context.Context, cfg *conn.ConnConfig, db, coll, filt
 		}
 	}
 	opts := options.Find()
-	if limit > 0 {
-		opts.SetLimit(int64(limit))
+	if o.Limit > 0 {
+		opts.SetLimit(int64(o.Limit))
 	}
-	if len(skip) > 0 && skip[0] > 0 {
-		opts.SetSkip(int64(skip[0]))
+	if o.Skip > 0 {
+		opts.SetSkip(int64(o.Skip))
+	}
+	if f := strings.TrimSpace(o.SortField); f != "" {
+		dir := 1
+		if o.SortDir < 0 {
+			dir = -1
+		}
+		opts.SetSort(bson.D{{Key: f, Value: dir}})
 	}
 	cursor, err := client.Database(db).Collection(coll).Find(ctx, filter, opts)
 	if err != nil {
@@ -214,6 +240,21 @@ func (m *Manager) Find(ctx context.Context, cfg *conn.ConnConfig, db, coll, filt
 		out = append(out, doc)
 	}
 	return out, cursor.Err()
+}
+
+// Count 统计 filter 命中的文档数，供前端显示总数与页码。
+func (m *Manager) Count(ctx context.Context, cfg *conn.ConnConfig, db, coll, filterJSON string) (int64, error) {
+	client, err := m.getClient(ctx, cfg)
+	if err != nil {
+		return 0, err
+	}
+	filter := bson.M{}
+	if filterJSON != "" {
+		if err := bson.UnmarshalExtJSON([]byte(filterJSON), true, &filter); err != nil {
+			return 0, fmt.Errorf("mongo: 非法 filter JSON: %w", err)
+		}
+	}
+	return client.Database(db).Collection(coll).CountDocuments(ctx, filter)
 }
 
 // InsertDoc 插入一条文档（docJSON 为扩展 JSON）。

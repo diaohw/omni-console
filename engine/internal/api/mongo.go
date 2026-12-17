@@ -24,6 +24,7 @@ func (h *MongoHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/mongo/{id}/databases", h.databases)
 	mux.HandleFunc("GET /api/mongo/{id}/collections", h.collections)
 	mux.HandleFunc("POST /api/mongo/{id}/find", h.find)
+	mux.HandleFunc("POST /api/mongo/{id}/count", h.count)
 	mux.HandleFunc("POST /api/mongo/{id}/insert", h.insert)
 	mux.HandleFunc("POST /api/mongo/{id}/update", h.update)
 	mux.HandleFunc("POST /api/mongo/{id}/delete", h.delete)
@@ -67,6 +68,35 @@ type mongoFindReq struct {
 	Filter     string `json:"filter"`
 	Limit      int    `json:"limit"`
 	Skip       int    `json:"skip"`
+	// 排序：字段支持 a.b 嵌套路径，Dir 1 升序 -1 降序，字段为空表示不排序
+	SortField string `json:"sortField"`
+	SortDir   int    `json:"sortDir"`
+}
+
+type mongoCountReq struct {
+	Database   string `json:"database"`
+	Collection string `json:"collection"`
+	Filter     string `json:"filter"`
+}
+
+// count 返回 filter 命中的文档总数，前端据此显示总条数与页码。
+func (h *MongoHandler) count(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req mongoCountReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	n, err := h.mgr.Count(r.Context(), cfg, req.Database, req.Collection, req.Filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"count": n})
 }
 
 func (h *MongoHandler) find(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +113,12 @@ func (h *MongoHandler) find(w http.ResponseWriter, r *http.Request) {
 	if req.Limit <= 0 {
 		req.Limit = 100
 	}
-	docs, err := h.mgr.Find(r.Context(), cfg, req.Database, req.Collection, req.Filter, req.Limit, req.Skip)
+	docs, err := h.mgr.FindWithOpts(r.Context(), cfg, req.Database, req.Collection, req.Filter, mongox.FindOpts{
+		Limit:     req.Limit,
+		Skip:      req.Skip,
+		SortField: req.SortField,
+		SortDir:   req.SortDir,
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

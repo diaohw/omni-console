@@ -12,13 +12,16 @@ export async function listMongoCollections(id: string, db: string): Promise<stri
   return data;
 }
 
+export type MongoSort = { field: string; dir: 1 | -1 };
+
 export async function findDocuments(
   id: string,
   database: string,
   collection: string,
   filter: string,
   limit = 100,
-  skip = 0
+  skip = 0,
+  sort?: MongoSort | null
 ): Promise<Record<string, unknown>[]> {
   const { data } = await http.post<Record<string, unknown>[]>(`/mongo/${id}/find`, {
     database,
@@ -26,8 +29,25 @@ export async function findDocuments(
     filter,
     limit,
     skip,
+    sortField: sort?.field ?? "",
+    sortDir: sort?.dir ?? 0,
   });
   return data;
+}
+
+/** 命中条数：分页要显示总条数/末页，必须由服务端数，不能按当前页推断 */
+export async function countDocuments(
+  id: string,
+  database: string,
+  collection: string,
+  filter: string
+): Promise<number> {
+  const { data } = await http.post<{ count: number }>(`/mongo/${id}/count`, {
+    database,
+    collection,
+    filter,
+  });
+  return data.count ?? 0;
 }
 
 export async function insertDocument(

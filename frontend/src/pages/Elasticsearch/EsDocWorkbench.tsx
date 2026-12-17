@@ -3,8 +3,6 @@ import Editor from "@monaco-editor/react";
 import { App, AutoComplete, Button, Checkbox, Input, Modal, Select, Tooltip } from "antd";
 import {
   AlertTriangle,
-  ChevronLeft,
-  ChevronRight,
   Copy,
   MoveHorizontal,
   Pencil,
@@ -14,6 +12,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import ColumnPicker, { useColumnChoice } from "../../components/domain/ColumnPicker";
+import Pager from "../../components/domain/Pager";
 import { toastError } from "../../lib/toast";
 import { useThemeStore } from "../../stores/themeStore";
 import { onPrefChange, prefGet, PREF_KEYS, setPref } from "../../stores/prefsStore";
@@ -330,7 +330,8 @@ export default function EsDocWorkbench({
   const total = totalOf(result);
   const pageCount = Math.max(1, Math.ceil(total / size));
 
-  const columns = useMemo(() => {
+  /** 出现过的字段都留着给「列」选择器挑，表格默认只铺前 MAX_COLUMNS 列 */
+  const allColumns = useMemo(() => {
     const seen: string[] = [];
     hits.forEach((h) => {
       const flat: Record<string, string> = {};
@@ -339,8 +340,10 @@ export default function EsDocWorkbench({
         if (!seen.includes(k)) seen.push(k);
       });
     });
-    return seen.slice(0, MAX_COLUMNS);
+    return seen.slice(0, 80);
   }, [hits]);
+  const colChoice = useColumnChoice(index ? `es.${connId}.${index}` : "", allColumns, MAX_COLUMNS);
+  const columns = colChoice.selected;
 
   // 列变多或窗口变窄时判断是否需要横向滚动
   useEffect(() => {
@@ -491,34 +494,52 @@ export default function EsDocWorkbench({
       .finally(() => setSaving(false));
   };
 
+  /** 写操作、列选择、DSL 都并进条件行右侧，别再单独占一行 */
+  const tools = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <Button size="small" icon={<Plus className="h-3.5 w-3.5" />} onClick={openCreate}>
+        新增文档
+      </Button>
+      <Tooltip title="批量删除选中的文档">
+        <Button
+          size="small"
+          danger
+          icon={<Trash2 className="h-3.5 w-3.5" />}
+          disabled={checked.length === 0}
+          onClick={removeChecked}
+        >
+          删除{checked.length ? `（${checked.length}）` : ""}
+        </Button>
+      </Tooltip>
+      <ColumnPicker
+        allColumns={allColumns}
+        selected={colChoice.selected}
+        onChange={colChoice.set}
+        onReset={colChoice.reset}
+        showId={colChoice.showId}
+        onShowIdChange={colChoice.setShowId}
+      />
+      <button
+        type="button"
+        onClick={() => setDslVisible(true)}
+        className="cursor-pointer rounded px-1 py-0.5 text-[11px] text-content-faint hover:bg-surface-raised hover:text-content"
+        title="查看引擎本次生成的 DSL"
+      >
+        DSL
+      </button>
+      <span className="mx-0.5 h-4 w-px bg-line" />
+    </div>
+  );
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* 条件区：展开时一行一条，收起时压成一行摘要，把高度让给结果表 */}
-      {condCollapsed ? (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-surface-panel px-3 py-1.5">
-          <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-content-faint" />
-          <span
-            className="min-w-0 flex-1 truncate text-[11px] text-content-muted"
-            title={condSummary}
-          >
-            {condSummary || "未设条件，查询全部文档"}
-          </span>
-          <Button
-            size="small"
-            type="primary"
-            icon={<Search className="h-3.5 w-3.5" />}
-            loading={loading}
-            onClick={() => runQuery(0)}
-          >
-            查询
-          </Button>
-          <Button size="small" type="text" onClick={() => toggleCond(false)}>
-            展开条件
-          </Button>
-        </div>
-      ) : (
-      <div className="max-h-[45%] shrink-0 overflow-auto border-b border-line bg-surface-panel px-3 py-2">
-        <div className="space-y-1.5">
+      {/* 条件区：收起只藏条件行，下面那排按钮原样不动，避免界面整块跳位 */}
+      <div
+        className={`flex shrink-0 flex-col border-b border-line bg-surface-panel px-3 ${
+          condCollapsed ? "py-1.5" : "py-2"
+        }`}
+      >
+        {!condCollapsed && (
+        <div className="max-h-[38vh] space-y-1.5 overflow-auto">
                 {rows.map((r, i) => (
                   <div key={r.key} className="flex items-center gap-1.5">
                     {i === 0 ? (
@@ -599,122 +620,61 @@ export default function EsDocWorkbench({
                     </Tooltip>
                   </div>
                 ))}
-              </div>
-              <div className="flex items-center gap-2 border-t border-line-subtle pt-2">
-                <Button
-                  size="small"
-                  icon={<Plus className="h-3.5 w-3.5" />}
-                  onClick={() => setRows((p) => [...p, emptyRow()])}
-                >
-                  添加条件
-                </Button>
-                <span className="text-[11px] text-content-faint">
-                  多条件之间按「{logic === "and" ? "且" : "或"}」组合，点行首切换
-                </span>
-                <Button
-                  size="small"
-                  onClick={() => {
-                    setRows([emptyRow()]);
-                    setLogic("and");
-                  }}
-                >
-                  清空条件
-                </Button>
-                <Button
-                  size="small"
-                  type="text"
-                  onClick={() => toggleCond(true)}
-                  title="收起条件，把高度让给结果表"
-                >
-                  收起条件
-                </Button>
-                <Button
-                  size="small"
-                  type="primary"
-                  className="ml-auto"
-                  icon={<Search className="h-3.5 w-3.5" />}
-                  loading={loading}
-                  onClick={() => runQuery(0)}
-                >
-                  查询
-                </Button>
-              </div>
-      </div>
-      )}
-
-      {/* 工具行：写操作 + 条件摘要 + 分页，紧贴结果表 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface-panel px-3 py-1.5">
-        <Button size="small" icon={<Plus className="h-3.5 w-3.5" />} onClick={openCreate}>
-          新增文档
-        </Button>
-        <Tooltip title="批量删除选中的文档">
+        </div>
+        )}
+        <div
+          className={`flex flex-wrap items-center gap-2 ${
+            condCollapsed ? "" : "border-t border-line-subtle pt-2"
+          }`}
+        >
           <Button
             size="small"
-            danger
-            icon={<Trash2 className="h-3.5 w-3.5" />}
-            disabled={checked.length === 0}
-            onClick={removeChecked}
+            icon={<Plus className="h-3.5 w-3.5" />}
+            onClick={() => setRows((p) => [...p, emptyRow()])}
           >
-            删除{checked.length ? `（${checked.length}）` : ""}
+            添加条件
           </Button>
-        </Tooltip>
-
-        <div className="flex items-center gap-1.5 text-[11px] text-content-muted">
-          {overflowX && (
-            <Tooltip title="表格较宽，可左右滚动查看更多列；操作列固定在右侧">
-              <span className="flex items-center gap-0.5 text-content-faint">
-                <MoveHorizontal className="h-3 w-3" />
-                可横向滚动
-              </span>
-            </Tooltip>
+          {condCollapsed ? (
+            <span
+              className="max-w-[38%] min-w-0 truncate text-[11px] text-content-muted"
+              title={condSummary}
+            >
+              {condSummary || "未设条件，查询全部文档"}
+            </span>
+          ) : (
+            <span className="text-[11px] text-content-faint">
+              多条件之间按「{logic === "and" ? "且" : "或"}」组合，点行首切换
+            </span>
           )}
-          <span
-            title={`本页 ${hits.length} 条${
-              typeof result?.took === "number" ? ` · 耗时 ${result.took} ms` : ""
-            }${columns.length >= MAX_COLUMNS ? ` · 仅显示前 ${MAX_COLUMNS} 列，点行看完整文档` : ""}`}
-          >
-            共 {total.toLocaleString()} 条
-          </span>
-          <span className="text-content-faint">每页</span>
-          <Select
+          <Button
             size="small"
-            className="w-20"
-            value={size}
-            onChange={(v) => {
-              setSize(v);
-              runQuery(0, v);
+            onClick={() => {
+              setRows([emptyRow()]);
+              setLogic("and");
             }}
-            options={PAGE_SIZES.map((n) => ({ value: n, label: `${n} 条` }))}
-          />
-          <button
-            type="button"
-            disabled={page <= 0 || loading}
-            onClick={() => runQuery(page - 1)}
-            className="cursor-pointer rounded p-1 text-content-muted hover:bg-surface-raised hover:text-content disabled:cursor-not-allowed disabled:opacity-40"
-            title="上一页"
           >
-            <ChevronLeft className="h-3.5 w-3.5" />
-          </button>
-          <span className="tabular-nums">
-            {page + 1} / {pageCount}
-          </span>
-          <button
-            type="button"
-            disabled={page + 1 >= pageCount || loading}
-            onClick={() => runQuery(page + 1)}
-            className="cursor-pointer rounded p-1 text-content-muted hover:bg-surface-raised hover:text-content disabled:cursor-not-allowed disabled:opacity-40"
-            title="下一页"
+            清空条件
+          </Button>
+          <Button
+            size="small"
+            type="text"
+            onClick={() => toggleCond(!condCollapsed)}
+            title={condCollapsed ? "展开条件行" : "收起条件行，把高度让给结果表"}
           >
-            <ChevronRight className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setDslVisible(true)}
-            className="cursor-pointer rounded px-1 py-0.5 text-content-faint hover:bg-surface-raised hover:text-content"
-            title="查看引擎本次生成的 DSL"
-          >
-            DSL
-          </button>
+            {condCollapsed ? "展开条件" : "收起条件"}
+          </Button>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {tools}
+            <Button
+              size="small"
+              type="primary"
+              icon={<Search className="h-3.5 w-3.5" />}
+              loading={loading}
+              onClick={() => runQuery(0)}
+            >
+              查询
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -730,9 +690,11 @@ export default function EsDocWorkbench({
                   onChange={(e) => setChecked(e.target.checked ? hits.map((h) => h._id) : [])}
                 />
               </th>
-              <th className="sticky left-8 z-20 border-b border-r border-line border-r-line-subtle bg-surface-panel px-2 py-1.5 text-left font-normal">
-                _id
-              </th>
+              {colChoice.showId && (
+                <th className="sticky left-8 z-20 border-b border-r border-line border-r-line-subtle bg-surface-panel px-2 py-1.5 text-left font-normal">
+                  _id
+                </th>
+              )}
               {columns.map((c) => (
                 <th
                   key={c}
@@ -773,12 +735,14 @@ export default function EsDocWorkbench({
                       }
                     />
                   </td>
-                  <td
-                    className="sticky left-8 z-10 max-w-[200px] truncate border-r border-line-subtle bg-surface-panel px-2 py-1 font-mono text-content-muted group-hover:bg-surface-raised"
-                    title={h._id}
-                  >
-                    {h._id}
-                  </td>
+                  {colChoice.showId && (
+                    <td
+                      className="sticky left-8 z-10 max-w-[200px] truncate border-r border-line-subtle bg-surface-panel px-2 py-1 font-mono text-content-muted group-hover:bg-surface-raised"
+                      title={h._id}
+                    >
+                      {h._id}
+                    </td>
+                  )}
                   {columns.map((c) => (
                     <td
                       key={c}
@@ -818,14 +782,14 @@ export default function EsDocWorkbench({
             })}
             {!loading && hits.length === 0 && (
               <tr>
-                <td colSpan={columns.length + 3} className="px-3 py-8 text-center text-content-faint">
+                <td colSpan={columns.length + 2 + (colChoice.showId ? 1 : 0)} className="px-3 py-8 text-center text-content-faint">
                   {total > 0 ? "当前页没有数据" : "没有匹配的文档，换个条件试试"}
                 </td>
               </tr>
             )}
             {loading && hits.length === 0 && (
               <tr>
-                <td colSpan={columns.length + 3} className="px-3 py-8 text-center text-content-faint">
+                <td colSpan={columns.length + 2 + (colChoice.showId ? 1 : 0)} className="px-3 py-8 text-center text-content-faint">
                   查询中…
                 </td>
               </tr>
@@ -834,6 +798,45 @@ export default function EsDocWorkbench({
         </table>
       </div>
 
+      {/* 页脚：总条数、每页条数、翻页，和 Mongo 工作台保持一致 */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-line bg-surface-panel px-3 py-1.5 text-xs text-content-muted">
+        {overflowX && (
+          <Tooltip title="表格较宽，可左右滚动查看更多列；操作列固定在右侧">
+            <span className="flex shrink-0 items-center gap-0.5 text-content-faint">
+              <MoveHorizontal className="h-3 w-3" />
+              可横向滚动
+            </span>
+          </Tooltip>
+        )}
+        <span
+          className="shrink-0 whitespace-nowrap tabular-nums"
+          title={`本页 ${hits.length} 条${
+            typeof result?.took === "number" ? ` · 耗时 ${result.took} ms` : ""
+          }`}
+        >
+          共 {total.toLocaleString()} 条 · 第 {page + 1} / {pageCount} 页
+        </span>
+        <span className="flex shrink-0 items-center gap-1">
+          <span className="text-content-faint">每页</span>
+          <Select
+            size="small"
+            className="w-20"
+            value={size}
+            onChange={(v) => {
+              setSize(v);
+              runQuery(0, v);
+            }}
+            options={PAGE_SIZES.map((n) => ({ value: n, label: `${n} 条` }))}
+          />
+        </span>
+        <Pager
+          className="ml-auto"
+          page={page + 1}
+          pages={pageCount}
+          disabled={loading}
+          onChange={(p) => runQuery(p - 1)}
+        />
+      </div>
       {/* 文档详情 / 编辑 */}
       <Modal
         open={Boolean(docModal)}
