@@ -1,5 +1,10 @@
 // Omni Console 桌面壳入口：启动引擎 sidecar 子进程并承载前端 UI。
 // 引擎 sidecar 监听 127.0.0.1:18000，前端经 HTTP/WebSocket 直连。
+//
+// release 版按 GUI 程序启动，不再附带控制台窗口；debug（tauri dev）保留控制台，
+// 方便看 sidecar 的 stdout / stderr。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use tauri::Manager;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
@@ -11,10 +16,11 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
             // 存储与部署参数交给引擎自己的 config.ini（%APPDATA%\omni-console\config.ini），
-            // 桌面端只覆盖 mode/addr：单机模式（standalone）不鉴权，端口固定 18000 供前端直连。
+            // 桌面端只覆盖监听地址；sidecar 入口本身就是单机模式（standalone，免登录），
+            // 端口固定 18000 供前端直连。
             let sidecar = app.shell().sidecar("omni-engine").expect("引擎 sidecar 未找到");
             let (mut rx, child) = sidecar
-                .args(["--mode", "standalone", "--addr", "127.0.0.1:18000"])
+                .args(["--addr", "127.0.0.1:18000"])
                 .spawn()
                 .expect("引擎 sidecar 启动失败");
 

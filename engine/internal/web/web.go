@@ -4,18 +4,19 @@
 //
 //	cd frontend && npm run build        # 生成 frontend/dist
 //	scripts/build.ps1                   # 复制 dist 到 internal/web/dist 并编译
+//
+// 桌面端（Tauri）的 UI 由壳自己提供，构建 sidecar 时加 -tags nodist 即可跳过
+// 这份嵌入（distFS 为空，Enabled() 返回 false），引擎只管 API。
 package web
 
 import (
-	"embed"
 	"io/fs"
 	"net/http"
 	"path"
 	"strings"
 )
 
-//go:embed all:dist
-var distFS embed.FS
+// distFS 由 dist_embedded.go（默认）或 dist_nodist.go（-tags nodist）提供。
 
 // FS 返回前端静态资源根目录（dist 的内容）。
 func FS() (fs.FS, error) {
