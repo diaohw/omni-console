@@ -4,12 +4,13 @@ import {
   Plus,
   Database,
   Trash2,
-  Play,
   Pencil,
   PlugZap,
   LayoutGrid,
   Rows3,
   Loader2,
+  Lock,
+  Network,
 } from "lucide-react";
 import { App, Button, Segmented, Tag } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
@@ -28,14 +29,13 @@ import { connAddr } from "../../lib/connAddr";
 import { onPrefChange, prefGet, PREF_KEYS, setPref } from "../../stores/prefsStore";
 
 
-
 /** 列表分组的展示顺序（与侧栏一致） */
 const GROUP_ORDER: { key: string; label: string; match: string[] }[] = [
   { key: "database", label: "数据库", match: ["database", "mysql", "postgresql", "dm"] },
   { key: "cache", label: "缓存", match: ["redis"] },
   { key: "doc", label: "文档库", match: ["mongodb"] },
   { key: "search", label: "检索", match: ["elasticsearch"] },
-  { key: "mq", label: "消息队列", match: ["mq", "kafka", "rabbitmq"] },
+  { key: "mq", label: "消息队列", match: ["mq", "kafka", "rabbitmq", "rocketmq", "mqtt"] },
   { key: "coord", label: "协调服务", match: ["zookeeper"] },
   { key: "remote", label: "远程", match: ["ssh"] },
 ];
@@ -49,7 +49,7 @@ export default function ConnectionPage() {
   const deleteConn = useDeleteConnection();
   const navigate = useNavigate();
   const [testing, setTesting] = useState<string | null>(null);
-  // 磁贴（默认）：所有连接等权重的图标格子；卡片：带操作区的详情卡
+  // 磁贴（默认）：所有连接等权重的图标格子；卡片：按能力域分组的详情卡
   const [view, setView] = useState<"tile" | "card">(() =>
     prefGet(VIEW_KEY) === "card" ? "card" : "tile"
   );
@@ -78,7 +78,7 @@ export default function ConnectionPage() {
       total: connections.length,
       domains: groups.length,
       dbs: count(["database", "mysql", "postgresql", "dm"]),
-      mid: count(["redis", "mongodb", "elasticsearch", "mq", "kafka", "rabbitmq", "zookeeper"]),
+      mid: count(["redis", "mongodb", "elasticsearch", "mq", "kafka", "rabbitmq", "rocketmq", "mqtt", "zookeeper"]),
       remote: count(["ssh"]),
     };
   }, [connections, groups.length]);
@@ -123,7 +123,7 @@ export default function ConnectionPage() {
       .finally(() => setTesting(null));
   };
 
-  /** 磁贴上的小图标按钮：阻止冒泡，避免触发整块打开 */
+  /** 卡片上的小图标按钮：阻止冒泡，避免触发整块打开 */
   const iconAction = (
     label: string,
     icon: React.ReactNode,
@@ -139,20 +139,74 @@ export default function ConnectionPage() {
         onClick();
       }}
       className={cn(
-        "flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint transition-colors",
-        danger ? "hover:bg-danger/10 hover:text-danger" : "hover:bg-surface-sunken hover:text-content"
+        "flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-content-faint transition-colors",
+        danger ? "hover:bg-danger/10 hover:text-danger" : "hover:bg-surface-raised hover:text-content"
       )}
     >
       {icon}
     </button>
   );
 
-  /** 磁贴：所有连接同级、同一尺寸，图标当主角；域只作右上角注脚 */
-  const tile = (c: ConnConfig) => {
+  /** 卡片徽标：分组、只读、SSL、SSH 隧道、标签 */
+  const badges = (c: ConnConfig) => {
+    const list: React.ReactNode[] = [];
+    if (c.group) {
+      list.push(
+        <Tag key="group" bordered={false} className="mr-0 px-1.5 py-0 text-[10px] leading-4 text-content-muted">
+          {c.group}
+        </Tag>
+      );
+    }
+    if (c.readOnly) {
+      list.push(
+        <Tag key="ro" bordered={false} className="mr-0 px-1.5 py-0 text-[10px] leading-4 text-warning">
+          只读
+        </Tag>
+      );
+    }
+    if (c.ssl?.enabled) {
+      list.push(
+        <span key="ssl" className="inline-flex items-center gap-1 text-[10px] leading-4 text-content-muted">
+          <Lock className="h-3 w-3" />
+          SSL
+        </span>
+      );
+    }
+    if (c.sshEnabled) {
+      list.push(
+        <span key="ssh" className="inline-flex items-center gap-1 text-[10px] leading-4 text-content-muted">
+          <Network className="h-3 w-3" />
+          SSH 隧道
+        </span>
+      );
+    }
+    (c.tags ?? []).forEach((t) =>
+      list.push(
+        <Tag key={`tag-${t}`} bordered={false} className="mr-0 px-1.5 py-0 text-[10px] leading-4 text-content-muted">
+          {t}
+        </Tag>
+      )
+    );
+    return list;
+  };
+
+  /** 统一连接卡片：图标盒 + 名称/类型 + 地址 + 徽标行，悬停出操作 */
+  const card = (c: ConnConfig) => {
     const meta = typeMeta(connIconType(c));
+    const color = dark ? meta.colorDark : meta.color;
     const open = () => navigate(`/${meta.route}/${c.id}`);
-    const domainLabel =
-      GROUP_ORDER.find((g) => g.match.includes(c.category || c.type))?.label ?? "";
+    const typeLabel = CONN_TYPE_OPTIONS.find((o) => o.value === c.type)?.label ?? c.type;
+    const badgeList = [
+      <span
+        key="type"
+        className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] leading-3"
+        style={{ color, background: `${color}14` }}
+      >
+        {typeLabel}
+      </span>,
+      ...badges(c),
+    ];
+
     return (
       <div
         key={c.id}
@@ -165,16 +219,27 @@ export default function ConnectionPage() {
             open();
           }
         }}
-        className="group relative flex cursor-pointer flex-col gap-3 rounded-lg border border-line bg-surface-panel p-3 transition-[border-color,box-shadow,transform] duration-150 hover:-translate-y-px hover:border-primary/45 hover:shadow-panel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+        className="group relative flex cursor-pointer flex-col gap-3 rounded-xl border border-line bg-surface-panel p-3.5 transition-[border-color,box-shadow,transform] duration-150 hover:-translate-y-px hover:border-primary/45 hover:shadow-panel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
       >
-        <div className="flex items-start justify-between">
+        <div className="flex items-start gap-3">
           <span
-            className="flex h-10 w-10 items-center justify-center rounded-lg"
-            style={{ background: `${dark ? meta.colorDark : meta.color}26` }}
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg"
+            style={{ background: `${color}1F` }}
           >
-            <BrandIcon type={connIconType(c)} size={26} />
+            <BrandIcon type={connIconType(c)} size={24} />
           </span>
-          <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[13px] font-medium leading-5 text-content" title={c.name}>
+              {c.name}
+            </div>
+            <div
+              className="mt-1 truncate font-mono text-[11px] leading-4 text-content-faint"
+              title={connAddr(c)}
+            >
+              {connAddr(c)}
+            </div>
+          </div>
+          <div className="flex shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
             {iconAction(
               "测试连通性",
               testing === c.id ? (
@@ -189,117 +254,11 @@ export default function ConnectionPage() {
           </div>
         </div>
 
-        <div className="min-w-0">
-          <div className="flex items-baseline gap-2">
-            <span
-              className="truncate text-[13px] font-medium leading-5 text-content"
-              title={c.name}
-            >
-              {c.name}
-            </span>
-            <span className="ml-auto shrink-0 text-[10px] leading-4 text-content-faint">
-              {domainLabel}
-            </span>
+        {badgeList.length > 0 && (
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            {badgeList}
           </div>
-          <div className="truncate font-mono text-[11px] leading-4 text-content-faint">
-            {connAddr(c)}
-          </div>
-        </div>
-      </div>
-    );
-  };
-
-  const card = (c: ConnConfig) => {
-    const meta = typeMeta(connIconType(c));
-    const open = () => navigate(`/${meta.route}/${c.id}`);
-    return (
-      <div
-        key={c.id}
-        role="button"
-        tabIndex={0}
-        onClick={open}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            open();
-          }
-        }}
-        className="group relative flex cursor-pointer flex-col rounded-lg border border-line bg-surface-panel p-3 transition-[border-color,box-shadow] duration-150 hover:border-primary/45 hover:shadow-panel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-      >
-        <div className="flex items-start gap-2.5">
-          <span
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md"
-            style={{ background: `${meta.color}18` }}
-          >
-            <BrandIcon type={connIconType(c)} size={20} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <h3 className="truncate text-[13px] font-medium text-content" title={c.name}>
-              {c.name}
-            </h3>
-            <p className="mt-0.5 truncate font-mono text-[11px] text-content-faint">
-              {connAddr(c)}
-            </p>
-          </div>
-          <div className="flex shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                openEdit(c);
-              }}
-              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint transition-colors hover:bg-surface-raised hover:text-content"
-              aria-label="编辑连接"
-              title="编辑"
-            >
-              <Pencil className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                handleDelete(c.id);
-              }}
-              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-faint transition-colors hover:bg-danger/10 hover:text-danger"
-              aria-label="删除连接"
-              title="删除"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-
-        <div className="mt-2 flex flex-wrap items-center gap-1">
-          <Tag bordered={false} style={{ color: meta.color, background: `${meta.color}14` }}>
-            {CONN_TYPE_OPTIONS.find((o) => o.value === c.type)?.label ?? c.type}
-          </Tag>
-          {c.group && <Tag bordered={false}>{c.group}</Tag>}
-        </div>
-
-        <div className="mt-3 flex items-center gap-1.5 border-t border-line-subtle pt-2.5">
-          <Button
-            size="small"
-            type="primary"
-            icon={<Play className="h-3 w-3" />}
-            onClick={(e) => {
-              e.stopPropagation();
-              open();
-            }}
-          >
-            打开
-          </Button>
-          <Button
-            size="small"
-            icon={<PlugZap className="h-3 w-3" />}
-            loading={testing === c.id}
-            onClick={(e) => {
-              e.stopPropagation();
-              handleTest(c);
-            }}
-          >
-            测试
-          </Button>
-        </div>
+        )}
       </div>
     );
   };
@@ -343,7 +302,7 @@ export default function ConnectionPage() {
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <StatTile
                 large
                 label="连接总数"
@@ -356,15 +315,15 @@ export default function ConnectionPage() {
             </div>
 
             {view === "tile" ? (
-              <div className="mt-6 grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(180px,1fr))]">
-                {ordered.map(tile)}
+              <div className="mt-5 grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(220px,1fr))]">
+                {ordered.map(card)}
               </div>
             ) : (
-              <div className="mt-6 space-y-6">
+              <div className="mt-5 space-y-6">
                 {groups.map((g) => (
                   <section key={g.key}>
                     <div className="mb-2.5 flex items-center gap-2">
-                      <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-content-faint">
+                      <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-content-muted">
                         {g.label}
                       </span>
                       <span className="font-mono text-[10px] text-content-faint">
@@ -372,7 +331,7 @@ export default function ConnectionPage() {
                       </span>
                       <span className="h-px flex-1 bg-line-subtle" />
                     </div>
-                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
                       {g.items.map(card)}
                     </div>
                   </section>

@@ -5,7 +5,7 @@ import { cn } from "../../lib/cn";
 /**
  * 连接类型的图形标识。
  * 有品牌矢量图的（MySQL / PostgreSQL / Redis / MongoDB / ES / Kafka / RabbitMQ）
- * 用 mask 上色，颜色随主题取亮/暗两档品牌色；没有的退回线性图标。
+ * 直接以 <img> 渲染本地打包的 SVG；没有的退回线性图标。
  */
 export default function BrandIcon({
   type,
@@ -35,23 +35,14 @@ export default function BrandIcon({
   }
 
   return (
-    <span
-      aria-label={meta.label}
-      role="img"
-      className={cn("inline-block shrink-0", className)}
-      style={{
-        width: size,
-        height: size,
-        backgroundColor: color ?? "currentColor",
-        maskImage: `url(${meta.brand})`,
-        maskSize: "contain",
-        maskRepeat: "no-repeat",
-        maskPosition: "center",
-        WebkitMaskImage: `url(${meta.brand})`,
-        WebkitMaskSize: "contain",
-        WebkitMaskRepeat: "no-repeat",
-        WebkitMaskPosition: "center",
-      }}
+    <img
+      src={meta.brand}
+      alt={meta.label}
+      width={size}
+      height={size}
+      draggable={false}
+      className={cn("shrink-0 object-contain", className)}
+      style={color ? { color } : undefined}
     />
   );
 }
