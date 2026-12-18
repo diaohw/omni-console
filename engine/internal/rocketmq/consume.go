@@ -51,7 +51,7 @@ func (m *Manager) ConsumeStats(ctx context.Context, cfg *conn.ConnConfig, group,
 			"consumerGroup": group,
 			"topic":         topic,
 			"queueId":       qid,
-		})
+		}, nil)
 		if err == nil {
 			consumed = offsetFromExt(resp)
 		}
@@ -60,7 +60,7 @@ func (m *Manager) ConsumeStats(ctx context.Context, cfg *conn.ConnConfig, group,
 		maxResp, err := remotingInvoke(ctx, addr, cmdGetMaxOffset, map[string]string{
 			"topic":   topic,
 			"queueId": qid,
-		})
+		}, nil)
 		if err == nil {
 			brokerEnd = offsetFromExt(maxResp)
 			if brokerEnd < 0 {
@@ -91,7 +91,7 @@ func (m *Manager) ResetOffset(ctx context.Context, cfg *conn.ConnConfig, group, 
 		"topic":         topic,
 		"queueId":       strconv.Itoa(int(queueId)),
 		"commitOffset":  strconv.FormatInt(offset, 10),
-	})
+	}, nil)
 	return err
 }
 
@@ -100,7 +100,7 @@ func (m *Manager) Members(ctx context.Context, cfg *conn.ConnConfig, group strin
 	addr := brokerAddr(cfg)
 	resp, err := remotingInvoke(ctx, addr, cmdGetConsumerList, map[string]string{
 		"consumerGroup": group,
-	})
+	}, nil)
 	if err != nil {
 		return nil, err
 	}

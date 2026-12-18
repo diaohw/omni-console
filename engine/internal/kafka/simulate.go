@@ -74,8 +74,9 @@ type SimJob struct {
 	FinishedAt *time.Time       `json:"finishedAt,omitempty"`
 
 	// mu 保护上面的计数字段：后台 goroutine 写、HTTP 请求读
-	mu     sync.Mutex
-	cancel context.CancelFunc
+	mu       sync.Mutex
+	cancel   context.CancelFunc
+	watchers map[chan *SimJob]struct{}
 }
 
 // StartSim 启动一个模拟发送任务，立即返回任务快照（Status=running）。
@@ -179,6 +180,32 @@ func (m *Manager) CancelSim(jobID string) error {
 	return nil
 }
 
+// WatchSim 订阅模拟发送任务进度：返回当前快照、后续快照通道与取消订阅函数。
+// 通道缓冲 4 条，接收方跟不上时丢弃旧进度，避免阻塞发送 goroutine。
+func (m *Manager) WatchSim(jobID string) (*SimJob, <-chan *SimJob, func()) {
+	m.mu.Lock()
+	job, ok := m.sims[jobID]
+	m.mu.Unlock()
+	if !ok {
+		return nil, nil, func() {}
+	}
+	ch := make(chan *SimJob, 4)
+	job.mu.Lock()
+	if job.watchers == nil {
+		job.watchers = map[chan *SimJob]struct{}{}
+	}
+	job.watchers[ch] = struct{}{}
+	snap := job.snapshotLocked()
+	job.mu.Unlock()
+	unsub := func() {
+		job.mu.Lock()
+		delete(job.watchers, ch)
+		job.mu.Unlock()
+		close(ch)
+	}
+	return snap, ch, unsub
+}
+
 // runSim 后台执行：先记基线 lag，再按速率发消息，最后再取一次 lag。
 func (m *Manager) runSim(ctx context.Context, cfg *conn.ConnConfig, job *SimJob, req SimRequest) {
 	client, err := m.getClient(cfg)
@@ -258,13 +285,25 @@ func (m *Manager) runSim(ctx context.Context, cfg *conn.ConnConfig, job *SimJob,
 	job.setFinal(m.simLagSnapshot(context.Background(), cfg, job.Groups, job.Topics))
 }
 
-// progress 写入发送进度（拷贝 results，避免和快照读取共用切片）。
+// progress 写入发送进度（拷贝 results，避免和快照读取共用切片），并通知订阅者。
 func (job *SimJob) progress(results []SimTopicResult, sent, failed uint64) {
 	job.mu.Lock()
 	job.ByTopic = append([]SimTopicResult{}, results...)
 	job.Sent = sent
 	job.Failed = failed
+	job.notifyLocked()
 	job.mu.Unlock()
+}
+
+// notifyLocked 向所有订阅者推送一份快照。调用方须持有 job.mu。
+func (job *SimJob) notifyLocked() {
+	snap := job.snapshotLocked()
+	for ch := range job.watchers {
+		select {
+		case ch <- snap:
+		default: // 缓冲满：丢弃旧进度，接收方拿到的是最新快照
+		}
+	}
 }
 
 func (job *SimJob) setBaseline(rows []SimGroupLag) {
@@ -279,16 +318,22 @@ func (job *SimJob) setFinal(rows []SimGroupLag) {
 	job.mu.Unlock()
 }
 
-// snapshot 返回一份可安全序列化的副本。
-func (job *SimJob) snapshot() *SimJob {
-	job.mu.Lock()
-	defer job.mu.Unlock()
+// snapshotLocked 返回一份可安全序列化的副本。调用方须持有 job.mu。
+func (job *SimJob) snapshotLocked() *SimJob {
 	cp := *job
 	cp.ByTopic = append([]SimTopicResult{}, job.ByTopic...)
 	cp.Baseline = append([]SimGroupLag{}, job.Baseline...)
 	cp.Final = append([]SimGroupLag{}, job.Final...)
 	cp.cancel = nil
+	cp.watchers = nil
 	return &cp
+}
+
+// snapshot 返回一份可安全序列化的副本。
+func (job *SimJob) snapshot() *SimJob {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	return job.snapshotLocked()
 }
 
 func finishJob(job *SimJob, status, errMsg string) {
@@ -299,6 +344,12 @@ func finishJob(job *SimJob, status, errMsg string) {
 	job.FinishedAt = &now
 	cancel := job.cancel
 	job.cancel = nil
+	job.notifyLocked()
+	for ch := range job.watchers {
+		delete(job.watchers, ch)
+		close(ch)
+	}
+	job.watchers = nil
 	job.mu.Unlock()
 	if cancel != nil {
 		cancel()

@@ -1,4 +1,5 @@
 import { http } from "./client";
+import type { BatchJob } from "./batch";
 
 export type RmqRow = Record<string, unknown>;
 
@@ -158,6 +159,33 @@ export async function rmqPublish(
   properties: Record<string, unknown> = {}
 ): Promise<void> {
   await http.post(`/rabbitmq/${id}/publish`, { vhost, exchange, routingKey, payload, properties });
+}
+
+export interface RmqBatchReq {
+  vhost: string;
+  exchange: string;
+  routingKey: string;
+  payload: string;
+  properties: Record<string, unknown>;
+  count: number;
+  rate?: number;
+}
+
+export async function rmqStartBatch(
+  id: string,
+  req: RmqBatchReq
+): Promise<BatchJob> {
+  const { data } = await http.post<BatchJob>(`/rabbitmq/${id}/publish/batch`, req);
+  return data;
+}
+
+export async function rmqGetBatch(id: string, job: string): Promise<BatchJob> {
+  const { data } = await http.get<BatchJob>(`/rabbitmq/${id}/publish/batch/${job}`);
+  return data;
+}
+
+export async function rmqCancelBatch(id: string, job: string): Promise<void> {
+  await http.post(`/rabbitmq/${id}/publish/batch/${job}/cancel`);
 }
 
 // ---------- administrator：用户 / 权限 / 策略 / 参数 / 定义 ----------
@@ -396,6 +424,9 @@ export const rmq = {
   closeChannel: rmqCloseChannel,
   getMessages: rmqGetMessages,
   publish: rmqPublish,
+  startBatch: rmqStartBatch,
+  getBatch: rmqGetBatch,
+  cancelBatch: rmqCancelBatch,
   users: rmqUsers,
   permissions: rmqPermissions,
   policies: rmqPolicies,

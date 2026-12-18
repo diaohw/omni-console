@@ -54,6 +54,10 @@ func (h *RabbitMQHandler) Register(mux *http.ServeMux) {
 	// 消息浏览 / 发布
 	mux.HandleFunc("POST /api/rabbitmq/{id}/messages", h.messages)
 	mux.HandleFunc("POST /api/rabbitmq/{id}/publish", h.publish)
+	mux.HandleFunc("POST /api/rabbitmq/{id}/publish/batch", h.startBatch)
+	mux.HandleFunc("GET /api/rabbitmq/{id}/publish/batch/{job}", h.batchStatus)
+	mux.HandleFunc("GET /api/rabbitmq/{id}/publish/batch/{job}/stream", h.batchStream)
+	mux.HandleFunc("POST /api/rabbitmq/{id}/publish/batch/{job}/cancel", h.cancelBatch)
 
 	// administrator：用户 / 权限 / 策略 / 参数 / 定义
 	mux.HandleFunc("GET /api/rabbitmq/{id}/users", h.users)
@@ -456,7 +460,55 @@ func (h *RabbitMQHandler) publish(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// ---------- administrator：用户 / 权限 / 策略 / 参数 / 定义 ----------
+// 批量投递：投递任务后立刻返回 jobId，进度靠 GET 轮询，避免长时间占用单次请求。
+func (h *RabbitMQHandler) startBatch(w http.ResponseWriter, r *http.Request) {
+	cfg, ok := h.load(w, r)
+	if !ok {
+		return
+	}
+	var req mqx.BatchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	job, err := h.mgr.StartBatch(cfg, req)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *RabbitMQHandler) batchStatus(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.load(w, r); !ok {
+		return
+	}
+	job, err := h.mgr.BatchOf(r.PathValue("job"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *RabbitMQHandler) cancelBatch(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.load(w, r); !ok {
+		return
+	}
+	if err := h.mgr.CancelBatch(r.PathValue("job")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// batchStream 批量任务进度 SSE 推送，替代前端轮询。
+func (h *RabbitMQHandler) batchStream(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.load(w, r); !ok {
+		return
+	}
+	serveBatchStream(w, r, h.mgr.WatchBatch, r.PathValue("job"))
+}
 
 func (h *RabbitMQHandler) users(w http.ResponseWriter, r *http.Request) {
 	cfg, ok := h.load(w, r)

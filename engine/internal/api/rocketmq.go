@@ -31,7 +31,14 @@ func (h *RocketMQHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/rocketmq/{id}/groups/{group}/members", h.groupMembers)
 	mux.HandleFunc("POST /api/rocketmq/{id}/groups/reset", h.resetOffset)
 	mux.HandleFunc("POST /api/rocketmq/{id}/messages", h.messages)
+	mux.HandleFunc("POST /api/rocketmq/{id}/messages/query", h.queryMessages)
+	mux.HandleFunc("POST /api/rocketmq/{id}/messages/dlq", h.dlqMessages)
+	mux.HandleFunc("POST /api/rocketmq/{id}/messages/trace", h.messageTrace)
 	mux.HandleFunc("POST /api/rocketmq/{id}/publish", h.publish)
+	mux.HandleFunc("POST /api/rocketmq/{id}/publish/batch", h.startBatch)
+	mux.HandleFunc("GET /api/rocketmq/{id}/publish/batch/{job}", h.batchStatus)
+	mux.HandleFunc("GET /api/rocketmq/{id}/publish/batch/{job}/stream", h.batchStream)
+	mux.HandleFunc("POST /api/rocketmq/{id}/publish/batch/{job}/cancel", h.cancelBatch)
 }
 
 func (h *RocketMQHandler) topics(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +222,100 @@ func (h *RocketMQHandler) messages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+func (h *RocketMQHandler) queryMessages(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req rocketQueryReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	queueID := int32(-1)
+	if req.QueueId != nil {
+		queueID = *req.QueueId
+	}
+	list, err := h.mgr.QueryMessages(r.Context(), cfg, rmqx.MessageQuery{
+		Group:   req.Group,
+		Topic:   req.Topic,
+		Key:     req.Key,
+		MsgId:   req.MsgId,
+		Tag:     req.Tag,
+		BeginMs: req.BeginMs,
+		EndMs:   req.EndMs,
+		QueueId: queueID,
+		Offset:  req.Offset,
+		Limit:   req.Limit,
+		Order:   req.Order,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *RocketMQHandler) dlqMessages(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req struct {
+		Group string `json:"group"`
+		Limit int    `json:"limit"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	list, err := h.mgr.QueryDLQMessages(r.Context(), cfg, req.Group, req.Limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (h *RocketMQHandler) messageTrace(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req struct {
+		Group string `json:"group"`
+		Topic string `json:"topic"`
+		MsgId string `json:"msgId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	stages, err := h.mgr.MessageTrace(r.Context(), cfg, req.Group, req.Topic, req.MsgId)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, stages)
+}
+
+type rocketQueryReq struct {
+	Group   string `json:"group"`
+	Topic   string `json:"topic"`
+	Key     string `json:"key"`
+	MsgId   string `json:"msgId"`
+	Tag     string `json:"tag"`
+	BeginMs int64  `json:"beginMs"`
+	EndMs   int64  `json:"endMs"`
+	QueueId *int32 `json:"queueId"`
+	Offset  int64  `json:"offset"`
+	Limit   int    `json:"limit"`
+	Order   string `json:"order"`
+}
+
 type rocketPublishReq struct {
 	Topic   string `json:"topic"`
 	Tag     string `json:"tag"`
@@ -239,4 +340,58 @@ func (h *RocketMQHandler) publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sent": sent})
+}
+
+// 批量投递：投递任务后立刻返回 jobId，进度由 SSE 推送，避免长时间占用单次请求。
+func (h *RocketMQHandler) startBatch(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req rmqx.BatchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	job, err := h.mgr.StartBatch(cfg, req)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *RocketMQHandler) batchStatus(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	job, err := h.mgr.BatchOf(r.PathValue("job"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *RocketMQHandler) cancelBatch(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err := h.mgr.CancelBatch(r.PathValue("job")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// batchStream 批量任务进度 SSE 推送，替代前端轮询。
+func (h *RocketMQHandler) batchStream(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	serveBatchStream(w, r, h.mgr.WatchBatch, r.PathValue("job"))
 }

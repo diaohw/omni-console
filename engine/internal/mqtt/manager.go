@@ -14,17 +14,19 @@ import (
 	"strconv"
 	"time"
 
+	"omni-console/engine/internal/batchjob"
 	"omni-console/engine/internal/conn"
 )
 
 // Manager EMQX 管理器。
 type Manager struct {
 	tunnel func(cfg *conn.ConnConfig, target string) (string, error)
+	jobs   *batchjob.Manager
 }
 
 // NewManager 构造 MQTT 管理器。tunnel 为可选 SSH 隧道函数（可为 nil）。
 func NewManager(tunnel func(cfg *conn.ConnConfig, target string) (string, error)) *Manager {
-	return &Manager{tunnel: tunnel}
+	return &Manager{tunnel: tunnel, jobs: batchjob.NewManager()}
 }
 
 // 管理接口独立超时，避免节点无响应时把整条 HTTP 请求拖住。
@@ -188,4 +190,38 @@ func (m *Manager) Publish(ctx context.Context, cfg *conn.ConnConfig, topic, payl
 		"retain":  retain,
 	})
 	return err
+}
+
+// BatchRequest 批量投递请求。
+type BatchRequest struct {
+	Topic   string `json:"topic"`
+	Payload string `json:"payload"`
+	QoS     int    `json:"qos"`
+	Retain  bool   `json:"retain"`
+	Count   int    `json:"count"`
+	Rate    int    `json:"rate"`
+}
+
+// StartBatch 启动一个后台批量投递任务，立即返回任务快照。
+func (m *Manager) StartBatch(cfg *conn.ConnConfig, req BatchRequest) (*batchjob.Job, error) {
+	return m.jobs.Start(cfg, "mqtt", batchjob.StartRequest{
+		Targets: []string{req.Topic},
+		Count:   req.Count,
+		Rate:    req.Rate,
+		Pub: func(ctx context.Context, seq int64, target string) error {
+			body := batchjob.Expand(req.Payload, seq, target)
+			return m.Publish(ctx, cfg, req.Topic, body, req.QoS, req.Retain)
+		},
+	})
+}
+
+// BatchOf 取批量任务快照。
+func (m *Manager) BatchOf(jobID string) (*batchjob.Job, error) { return m.jobs.Of(jobID) }
+
+// CancelBatch 取消批量任务。
+func (m *Manager) CancelBatch(jobID string) error { return m.jobs.Cancel(jobID) }
+
+// WatchBatch 订阅批量任务进度快照。
+func (m *Manager) WatchBatch(jobID string) (*batchjob.Job, <-chan *batchjob.Job, func()) {
+	return m.jobs.Watch(jobID)
 }

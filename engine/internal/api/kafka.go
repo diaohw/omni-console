@@ -64,6 +64,7 @@ func (h *KafkaHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/kafka/{id}/acls", h.deleteACL)
 	mux.HandleFunc("POST /api/kafka/{id}/produce/sim", h.startSim)
 	mux.HandleFunc("GET /api/kafka/{id}/produce/sim/{job}", h.simStatus)
+	mux.HandleFunc("GET /api/kafka/{id}/produce/sim/{job}/stream", h.simStream)
 	mux.HandleFunc("POST /api/kafka/{id}/produce/sim/{job}/cancel", h.cancelSim)
 	mux.HandleFunc("GET /api/kafka/{id}/subjects", h.subjects)
 	mux.HandleFunc("GET /api/kafka/{id}/subject", h.subject)
@@ -922,6 +923,85 @@ func (h *KafkaHandler) cancelSim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// simTerminal 判断模拟发送任务是否已到终态。
+func simTerminal(status string) bool {
+	switch status {
+	case "done", "cancelled", "error":
+		return true
+	}
+	return false
+}
+
+// simStream 模拟发送任务进度 SSE 推送，替代前端每秒轮询。
+//
+// 事件：snapshot 任务快照（SimJob 结构，与快照接口同构）；终态后服务端主动关闭流。
+// 客户端断开（关标签、切页）时 r.Context() 取消，订阅随之退出，后端不留空转。
+func (h *KafkaHandler) simStream(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	snap, ch, unsub := h.mgr.WatchSim(r.PathValue("job"))
+	if snap == nil {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("kafka: 找不到模拟发送任务 %s", r.PathValue("job")))
+		return
+	}
+	defer unsub()
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("当前服务不支持流式响应"))
+		return
+	}
+	hdr := w.Header()
+	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
+	hdr.Set("Cache-Control", "no-cache")
+	hdr.Set("Connection", "keep-alive")
+	// 反向代理默认会缓冲响应，实时流必须显式关掉
+	hdr.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	writeSnap := func(job *kafkax.SimJob) {
+		data, _ := json.Marshal(job)
+		_, _ = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", data)
+		flusher.Flush()
+	}
+	// 先推一次当前快照，避免等下一次进度 tick 才有画面
+	writeSnap(snap)
+	if simTerminal(snap.Status) {
+		return
+	}
+
+	const heartbeat = 15 * time.Second
+	lastBeat := time.Now()
+	tick := time.NewTicker(1 * time.Second)
+	defer tick.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job, ok := <-ch:
+			if !ok {
+				return
+			}
+			writeSnap(job)
+			lastBeat = time.Now()
+			if simTerminal(job.Status) {
+				return
+			}
+		case <-tick.C:
+			// 空闲连接会被中间设备掐断，定期发注释行保活
+			if time.Since(lastBeat) >= heartbeat {
+				_, _ = fmt.Fprint(w, ": keepalive\n\n")
+				flusher.Flush()
+				lastBeat = time.Now()
+			}
+		}
+	}
 }
 
 // writeKafkaErr 把 Kafka 侧错误映射成合适的 HTTP 状态码：// broker 不可达（超时 / 连接被拒 / DNS 失败 / SASL 被拒）返回 502/504，

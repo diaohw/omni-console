@@ -72,7 +72,8 @@ import {
   getSubjects,
   getSubjectSchema,
   startSim,
-  getSim,
+  openSimStream,
+  awaitSimTerminal,
   cancelSim,
 } from "../../api/kafka";
 import type {
@@ -529,12 +530,8 @@ export default function KafkaPage() {
         continue;
       }
       setSimJob(cur);
-      while (cur.status === "running") {
-        await new Promise((r) => setTimeout(r, 1000));
-        if (token.stop) await cancelSim(connId, cur.id).catch(() => undefined);
-        cur = await getSim(connId, cur.id).catch(() => cur);
-        setSimJob(cur);
-      }
+      cur = await awaitSimTerminal(connId, cur.id, setSimJob);
+      if (token.stop) await cancelSim(connId, cur.id).catch(() => undefined);
 
       rounds += 1;
       sent += cur.sent;
@@ -583,15 +580,11 @@ export default function KafkaPage() {
     };
   }, []);
 
-  // 运行中每秒拉一次进度；结束后停止轮询
+  // 运行中经 SSE 推送进度；终态后流自动关闭
   useEffect(() => {
     if (!connId || !simJob || simJob.status !== "running") return;
-    const timer = window.setInterval(() => {
-      getSim(connId, simJob.id)
-        .then(setSimJob)
-        .catch(() => undefined);
-    }, 1000);
-    return () => window.clearInterval(timer);
+    const close = openSimStream(connId, simJob.id, setSimJob);
+    return close;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId, simJob?.id, simJob?.status]);
 
@@ -1869,7 +1862,7 @@ export default function KafkaPage() {
                     条（过滤只作用于已加载的批次）
                   </div>
                 )}
-                <div className="mt-1 flex min-h-0 flex-1 gap-3">
+                <div className="relative mt-1 flex min-h-0 flex-1 gap-3">
                   <div className="flex min-w-0 flex-1 flex-col">
                     <div className="min-h-0 flex-1 overflow-auto">
                     <table className="w-full border-collapse text-xs">
@@ -2007,7 +2000,7 @@ export default function KafkaPage() {
                   </div>
 
                   {detailMsg && (
-                    <aside className="sticky top-0 h-full w-[360px] shrink-0 self-start overflow-auto border-l border-line pl-3">
+                    <aside className="absolute right-0 top-0 h-full w-[360px] overflow-auto border-l border-line bg-surface-panel pl-3 shadow-[-10px_0_16px_-10px_rgba(0,0,0,0.35)]">
                       <div className="space-y-3 text-xs">
                         <div className="flex items-center">
                           <span className="text-sm text-content-secondary">

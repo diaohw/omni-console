@@ -25,6 +25,10 @@ func (h *MQTTHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/mqtt/{id}/subscriptions", h.subscriptions)
 	mux.HandleFunc("GET /api/mqtt/{id}/topics", h.topics)
 	mux.HandleFunc("POST /api/mqtt/{id}/publish", h.publish)
+	mux.HandleFunc("POST /api/mqtt/{id}/publish/batch", h.startBatch)
+	mux.HandleFunc("GET /api/mqtt/{id}/publish/batch/{job}", h.batchStatus)
+	mux.HandleFunc("GET /api/mqtt/{id}/publish/batch/{job}/stream", h.batchStream)
+	mux.HandleFunc("POST /api/mqtt/{id}/publish/batch/{job}/cancel", h.cancelBatch)
 }
 
 func (h *MQTTHandler) clients(w http.ResponseWriter, r *http.Request) {
@@ -92,4 +96,58 @@ func (h *MQTTHandler) publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// 批量投递：投递任务后立刻返回 jobId，进度靠 GET 轮询，避免长时间占用单次请求。
+func (h *MQTTHandler) startBatch(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req mqttx.BatchRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	job, err := h.mgr.StartBatch(cfg, req)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *MQTTHandler) batchStatus(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	job, err := h.mgr.BatchOf(r.PathValue("job"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *MQTTHandler) cancelBatch(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err := h.mgr.CancelBatch(r.PathValue("job")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// batchStream 批量任务进度 SSE 推送，替代前端轮询。
+func (h *MQTTHandler) batchStream(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	serveBatchStream(w, r, h.mgr.WatchBatch, r.PathValue("job"))
 }

@@ -1,4 +1,5 @@
 import { http } from "./client";
+import type { BatchJob } from "./batch";
 
 type Row = Record<string, unknown>;
 
@@ -48,7 +49,7 @@ export interface RmqMessage {
   offset: number;
 }
 
-/** 按主题拉取一批消息 */
+/** 按主题拉取一批消息（旧浏览接口，只读不提交位点） */
 export async function rmqMessages(
   id: string,
   group: string,
@@ -56,6 +57,83 @@ export async function rmqMessages(
   count = 10
 ): Promise<RmqMessage[]> {
   const { data } = await http.post<RmqMessage[]>(`/rocketmq/${id}/messages`, { group, topic, count });
+  return data;
+}
+
+/** 只读查询的消息记录 */
+export interface RmqQueryMessage {
+  messageId: string;
+  offsetMsgId: string;
+  topic: string;
+  tag: string;
+  keys: string[];
+  properties: Record<string, string>;
+  body: string;
+  bornTimestamp: string;
+  storeTimestamp: string;
+  queueId: number;
+  queueOffset: number;
+  commitLogOffset: number;
+  brokerName: string;
+  reconsumeTimes: number;
+  bornHost: string;
+  storeHost: string;
+  size: number;
+  delayTimeLevel: string;
+  producerGroup: string;
+}
+
+export interface RmqTraceStage {
+  stage: string;
+  group?: string;
+  clientId?: string;
+  clientAddr?: string;
+  event: string;
+  detail?: string;
+  timestamp?: string;
+}
+
+export interface RmqQueryRequest {
+  group?: string;
+  topic?: string;
+  key?: string;
+  msgId?: string;
+  tag?: string;
+  beginMs?: number;
+  endMs?: number;
+  queueId?: number;
+  offset?: number;
+  limit?: number;
+  order?: "asc" | "desc";
+}
+
+/** 只读查询 Broker 存储中的消息 */
+export async function rmqQueryMessages(
+  id: string,
+  req: RmqQueryRequest
+): Promise<RmqQueryMessage[]> {
+  const { data } = await http.post<RmqQueryMessage[]>(`/rocketmq/${id}/messages/query`, req);
+  return data;
+}
+
+/** 查询消费组死信主题消息 */
+export async function rmqDLQMessages(
+  id: string,
+  group: string,
+  limit = 50
+): Promise<RmqQueryMessage[]> {
+  const { data } = await http.post<RmqQueryMessage[]>(`/rocketmq/${id}/messages/dlq`, { group, limit });
+  return data;
+}
+
+/** 查询消息轨迹快照 */
+export async function rmqMessageTrace(
+  id: string,
+  group: string,
+  topic: string,
+  msgId: string
+): Promise<RmqTraceStage[]> {
+  const { data } = await http.post<RmqTraceStage[]>(`/rocketmq/${id}/messages/trace`, { group, topic, msgId });
   return data;
 }
 
@@ -121,4 +199,29 @@ export async function rmqPublish(
     count,
   });
   return data;
+}
+
+export interface RmqBatchReq {
+  topic: string;
+  tag: string;
+  payload: string;
+  count: number;
+  rate?: number;
+}
+
+/** 启动后台批量投递任务，立即返回任务快照。 */
+export async function rmqStartBatch(id: string, req: RmqBatchReq): Promise<BatchJob> {
+  const { data } = await http.post<BatchJob>(`/rocketmq/${id}/publish/batch`, req);
+  return data;
+}
+
+/** 取批量任务快照。 */
+export async function rmqGetBatch(id: string, job: string): Promise<BatchJob> {
+  const { data } = await http.get<BatchJob>(`/rocketmq/${id}/publish/batch/${job}`);
+  return data;
+}
+
+/** 取消批量任务。 */
+export async function rmqCancelBatch(id: string, job: string): Promise<void> {
+  await http.post(`/rocketmq/${id}/publish/batch/${job}/cancel`);
 }

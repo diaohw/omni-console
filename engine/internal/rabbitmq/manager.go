@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"omni-console/engine/internal/batchjob"
 	"omni-console/engine/internal/conn"
 	"omni-console/engine/internal/tlsutil"
 )
@@ -22,11 +23,12 @@ import (
 // 只走 Management HTTP API，无长连接需要缓存；tunnel 为可选 SSH 隧道函数。
 type Manager struct {
 	tunnel func(cfg *conn.ConnConfig, target string) (string, error)
+	jobs   *batchjob.Manager
 }
 
 // NewManager 构造 RabbitMQ 管理器。tunnel 为可选 SSH 隧道函数（可为 nil）。
 func NewManager(tunnel func(cfg *conn.ConnConfig, target string) (string, error)) *Manager {
-	return &Manager{tunnel: tunnel}
+	return &Manager{tunnel: tunnel, jobs: batchjob.NewManager()}
 }
 
 // mgmtClient 明文管理接口共用的 HTTP 客户端。
@@ -252,6 +254,51 @@ func (m *Manager) Publish(ctx context.Context, cfg *conn.ConnConfig, vhost, exch
 		"payload_encoding": "string",
 	})
 	return err
+}
+
+// BatchRequest 批量投递请求。
+type BatchRequest struct {
+	Vhost      string         `json:"vhost"`
+	Exchange   string         `json:"exchange"`
+	RoutingKey string         `json:"routingKey"`
+	Payload    string         `json:"payload"`
+	Properties map[string]any `json:"properties"`
+	Count      int            `json:"count"`
+	Rate       int            `json:"rate"`
+}
+
+// StartBatch 启动一个后台批量投递任务，立即返回任务快照。
+func (m *Manager) StartBatch(cfg *conn.ConnConfig, req BatchRequest) (*batchjob.Job, error) {
+	target := req.Exchange + "/" + req.RoutingKey
+	props := req.Properties
+	return m.jobs.Start(cfg, "rabbitmq", batchjob.StartRequest{
+		Targets: []string{target},
+		Count:   req.Count,
+		Rate:    req.Rate,
+		Pub: func(ctx context.Context, seq int64, targetName string) error {
+			payload := batchjob.Expand(req.Payload, seq, targetName)
+			expanded := map[string]any{}
+			for k, v := range props {
+				if s, ok := v.(string); ok {
+					expanded[k] = batchjob.Expand(s, seq, targetName)
+				} else {
+					expanded[k] = v
+				}
+			}
+			return m.Publish(ctx, cfg, req.Vhost, req.Exchange, req.RoutingKey, payload, expanded)
+		},
+	})
+}
+
+// BatchOf 取批量任务快照。
+func (m *Manager) BatchOf(jobID string) (*batchjob.Job, error) { return m.jobs.Of(jobID) }
+
+// CancelBatch 取消批量任务。
+func (m *Manager) CancelBatch(jobID string) error { return m.jobs.Cancel(jobID) }
+
+// WatchBatch 订阅批量任务进度快照。
+func (m *Manager) WatchBatch(jobID string) (*batchjob.Job, <-chan *batchjob.Job, func()) {
+	return m.jobs.Watch(jobID)
 }
 
 // CreateExchange 在 vhost 下声明交换机。

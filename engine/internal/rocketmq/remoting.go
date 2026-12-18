@@ -15,16 +15,27 @@ import (
 
 // RocketMQ remoting 命令码（与 v4 internal/request.go 保持一致）。
 const (
-	cmdQueryConsumerOffset  int16 = 14
-	cmdUpdateConsumerOffset int16 = 15
-	cmdGetMaxOffset          int16 = 30
-	cmdGetConsumerList       int16 = 38
+	cmdPullMessage             int16 = 11
+	cmdQueryMessage            int16 = 12
+	cmdQueryConsumerOffset     int16 = 14
+	cmdUpdateConsumerOffset    int16 = 15
+	cmdSearchOffsetByTimestamp int16 = 29
+	cmdGetMaxOffset            int16 = 30
+	cmdGetMinOffset            int16 = 31
+	cmdViewMessageByID         int16 = 33
+	cmdHeartBeat               int16 = 34
+	cmdGetConsumerList         int16 = 38
 )
 
 // 响应码。
 const (
 	respSuccess       int16 = 0
-	respQueryNotFound int16 = 22
+	respError         int16 = 1
+	respNoPermission  int16 = 16
+	respTopicNotExist   int16 = 17
+	respPullNotFound    int16 = 19
+	respPullOffsetMoved int16 = 21
+	respQueryNotFound   int16 = 22
 )
 
 const (
@@ -48,7 +59,7 @@ type remotingCommand struct {
 
 // remotingInvoke 直连 broker/namesrv 的 remoting 端口，同步发送命令并等待响应。
 // 仅支持 JSON 头（与 v4 客户端默认 codecType=0 一致）。
-func remotingInvoke(ctx context.Context, addr string, code int16, ext map[string]string) (*remotingCommand, error) {
+func remotingInvoke(ctx context.Context, addr string, code int16, ext map[string]string, body []byte) (*remotingCommand, error) {
 	req := &remotingCommand{
 		Code:      code,
 		Language:  langGo,
@@ -56,13 +67,14 @@ func remotingInvoke(ctx context.Context, addr string, code int16, ext map[string
 		Opaque:    atomic.AddInt32(&opaqueCounter, 1),
 		Flag:      0,
 		ExtFields: ext,
+		Body:      body,
 	}
 	headerJSON, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
 
-	body := req.Body
+	body = req.Body
 	frameSize := int32(4 + len(headerJSON) + len(body))
 
 	d := net.Dialer{Timeout: 6 * time.Second}
@@ -82,8 +94,11 @@ func remotingInvoke(ctx context.Context, addr string, code int16, ext map[string
 	if err != nil {
 		return nil, err
 	}
-	// code 1 在 GetConsumerListByGroup 下表示“该组暂无在线消费者”，属正常空结果，不按错误抛出。
-	if resp.Code != respSuccess && resp.Code != respQueryNotFound && resp.Code != 1 {
+	// code 1：消费组暂无在线消费者；17：主题不存在；19：队列无新消息；22：查询无结果。
+	// 这些都按正常空结果返回，不向上抛 500。
+	if resp.Code != respSuccess && resp.Code != respError &&
+		resp.Code != respTopicNotExist && resp.Code != respPullNotFound &&
+		resp.Code != respPullOffsetMoved && resp.Code != respQueryNotFound {
 		if resp.Remark != "" {
 			return resp, fmt.Errorf("broker 响应错误码 %d: %s", resp.Code, resp.Remark)
 		}

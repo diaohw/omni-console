@@ -1,4 +1,5 @@
 import { http } from "./client";
+import type { BatchJob } from "./batch";
 
 type Row = Record<string, unknown>;
 
@@ -29,4 +30,27 @@ export async function mqttPublish(
   retain = false
 ): Promise<void> {
   await http.post(`/mqtt/${id}/publish`, { topic, payload, qos, retain });
+}
+
+export interface MqttBatchReq {
+  topic: string;
+  payload: string;
+  qos: number;
+  retain: boolean;
+  count: number;
+  rate?: number;
+}
+
+export async function mqttStartBatch(id: string, req: MqttBatchReq): Promise<BatchJob> {
+  const { data } = await http.post<BatchJob>(`/mqtt/${id}/publish/batch`, req);
+  return data;
+}
+
+export async function mqttGetBatch(id: string, job: string): Promise<BatchJob> {
+  const { data } = await http.get<BatchJob>(`/mqtt/${id}/publish/batch/${job}`);
+  return data;
+}
+
+export async function mqttCancelBatch(id: string, job: string): Promise<void> {
+  await http.post(`/mqtt/${id}/publish/batch/${job}/cancel`);
 }
