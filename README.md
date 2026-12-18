@@ -107,6 +107,16 @@ Go 核心引擎（同一份二进制，两种运行模式）
 
 ## 快速开始
 
+### 一键启动（源码直跑，不用手动 go build）
+
+| 入口 | 用法 | 说明 |
+| --- | --- | --- |
+| `startup.bat` | 双击，或 `startup.bat restart` | 引擎用 `go run` 从源码起（不产出 bin 文件）+ vite dev，日志在 `logs\` |
+| `scripts\dev.ps1` | `.\scripts\dev.ps1 start\|restart\|stop\|status` | `startup.bat` 的实现，可加 `-EnginePort` / `-WebPort` / `-Build` |
+| `omni`（全局命令） | `omni restart` / `omni stop` / `omni status` | 先跑一次 `scripts\install-global-command.ps1`，之后任意目录可用 |
+
+改完 Go 代码跑 `omni restart`（或 `startup.bat restart`）就是最新源码；前端由 vite HMR 自动热更新，不用重启。`go run` 同样需要 `engine\internal\web\dist` 存在（`scripts\build.ps1` 会构建前端并复制过去）。
+
 ### 从源码跑起来（Web 开发模式）
 
 
