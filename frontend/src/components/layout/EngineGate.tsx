@@ -87,7 +87,7 @@ export default function EngineGate({ children }: { children: ReactNode }) {
             <h1 className="text-base font-semibold text-content">引擎服务未响应</h1>
             <p className="mt-1 text-[13px] leading-5 text-content-muted">
               {isDesktop
-                ? "桌面端的 sidecar 进程可能已退出。重启应用即可恢复；若反复出现，请查看日志。"
+                ? "桌面端内嵌的引擎进程可能已退出。重启应用即可恢复；若反复出现，请查看日志。"
                 : "后端的 omni-engine-server 可能已停止，或开发代理转发不到它。"}
             </p>
           </div>

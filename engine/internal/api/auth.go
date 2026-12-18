@@ -12,8 +12,8 @@ import (
 // AuthHandler 鉴权与用户管理 HTTP API。
 type AuthHandler struct {
 	auth *auth.Service
-	// authRequired=true（cluster 模式）时所有用户管理接口都要求管理员 token；
-	// false（standalone / sidecar）时没有登录态，按本机管理员放行，保持单机可用。
+	// authRequired=true（cluster 集群模式）时所有用户管理接口都要求管理员 token；
+	// false（standalone 单机模式，含桌面端）时没有登录态，按本机管理员放行，保持单机可用。
 	authRequired bool
 }
 

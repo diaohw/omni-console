@@ -1,5 +1,5 @@
 // Package store 定义连接配置的持久化抽象。
-// 本地（桌面 sidecar / 单机自托管）用 SQLite，服务端集中部署可替换为 PostgreSQL。
+// 单机模式（桌面端 / Web 自托管）用 SQLite，集群集中部署可替换为 PostgreSQL。
 package store
 
 import (

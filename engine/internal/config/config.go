@@ -64,9 +64,35 @@ type RuntimeConfig struct {
 	IdleTimeoutMinutes int
 }
 
+// 支持的两种部署模式。模式只决定「要不要登录」，不决定前后端是否分离：
+// 桌面端（Tauri 内嵌引擎）与 Web 单机自托管都是 standalone，同一份引擎入口。
+const (
+	// ModeStandalone 单机模式：本机或单人使用，不启用登录鉴权。
+	ModeStandalone = "standalone"
+	// ModeCluster 集群模式：集中部署、多用户，强制登录并记审计日志。
+	ModeCluster = "cluster"
+)
+
+// NormalizeMode 把 mode 收敛到两种取值。
+// 历史写法 sidecar（桌面内嵌）已并入 standalone，空值等同 standalone；
+// 其余未知取值原样返回（小写），由调用方报错，避免拼写错误被静默降级成免登录。
+func NormalizeMode(mode string) string {
+	switch m := strings.ToLower(strings.TrimSpace(mode)); m {
+	case "", "standalone", "sidecar":
+		return ModeStandalone
+	default:
+		return m
+	}
+}
+
+// ValidMode 判断归一后的 mode 是否为受支持的部署模式。
+func ValidMode(mode string) bool {
+	return mode == ModeStandalone || mode == ModeCluster
+}
+
 // Config 引擎配置。
 type Config struct {
-	Mode  string // standalone | sidecar | cluster
+	Mode  string // standalone（单机，免登录） | cluster（集群，需登录）
 	Addr  string // HTTP 监听地址
 	// WorkerID 雪花 ID 的机器号（0–1023）。单机部署用 0 或 1；
 	// 多实例部署时必须各不相同，否则可能生成重复 ID。
@@ -78,7 +104,7 @@ type Config struct {
 // Default 返回内置默认配置。
 func Default() *Config {
 	return &Config{
-		Mode: "standalone",
+		Mode: ModeStandalone,
 		Addr: ":18000",
 		Store: StoreConfig{
 			Driver:  "sqlite",
@@ -250,9 +276,8 @@ func Parse(text string) *Config {
 	}
 
 	// 补齐缺省值
-	if cfg.Mode == "" {
-		cfg.Mode = "standalone"
-	}
+	// 模式只有 standalone / cluster 两种：历史配置里的 sidecar 视为单机
+	cfg.Mode = NormalizeMode(cfg.Mode)
 	if cfg.Addr == "" {
 		cfg.Addr = ":18000"
 	}
@@ -271,7 +296,7 @@ func Render(cfg *Config) string {
 	b.WriteString("# Omni Console 引擎配置\n")
 	b.WriteString("# 优先级：命令行参数 > 本文件 > 内置默认值\n\n")
 
-	b.WriteString("# 运行模式: standalone / sidecar / cluster\n")
+	b.WriteString("# 运行模式（只有两种）：standalone 单机·免登录 / cluster 集群·需登录\n")
 	b.WriteString("mode = " + cfg.Mode + "\n\n")
 
 	b.WriteString("# HTTP 监听地址\n")

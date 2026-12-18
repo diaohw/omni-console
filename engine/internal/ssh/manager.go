@@ -505,7 +505,7 @@ type DownloadResult struct {
 	Resumed int64  // 从已有 .part 续上的字节数，0 表示全新下载
 }
 
-// DownloadTo 把远端文件落到本机磁盘（桌面端 sidecar 专用：引擎就在本机，能写任意路径）。
+// DownloadTo 把远端文件落到本机磁盘（桌面端专用：引擎就在本机，能写任意路径）。
 // 先写 <dst>.part，字节全部到齐再换名，中途失败保留 .part 供下次续传。
 // 续传判定靠旁边的 .part.meta：远端路径与远端大小都对得上才接着写，避免不同文件同名拼错。
 func (m *Manager) DownloadTo(cfg *conn.ConnConfig, remotePath, dstPath string) (DownloadResult, error) {

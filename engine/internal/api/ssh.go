@@ -397,7 +397,7 @@ type sshDownloadToReq struct {
 	Resume  *bool  `json:"resume"`  // 默认 true；false 表示丢弃残片重下
 }
 
-// downloadTo 由引擎把远端文件直接写到本机磁盘，供桌面端（sidecar）使用。
+// downloadTo 由引擎把远端文件直接写到本机磁盘，供桌面端（单机模式）使用。
 // 只接受本机回环地址调用：集群模式下不该让远端用户往服务器磁盘写文件。
 func (h *SSHHandler) downloadTo(w http.ResponseWriter, r *http.Request) {
 	if !isLoopback(r.RemoteAddr) {

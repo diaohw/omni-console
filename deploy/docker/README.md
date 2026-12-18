@@ -2,7 +2,7 @@
 
 镜像里跑的是 `engine` 的 **server 模式**：前端构建产物已经被 `//go:embed` 打进 Go 二进制，所以容器里只有一个进程、一个端口，没有 nginx，也没有前后端分域问题。
 
-默认 **cluster 模式**：打开页面先登录，账号在「设置 → 账号与安全」里维护。
+默认 **cluster 模式（集群·需登录）**：打开页面先登录，账号在「设置 → 账号与安全」里维护。部署模式只有两种：`cluster` 与 `standalone`（单机·免登录）。
 
 | 项 | 值 |
 | --- | --- |
@@ -81,7 +81,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 两者都只在**用户表为空**时被读取。一旦账号建好，改环境变量不会重置密码 —— 改密码请走界面（`设置 → 账号与安全 → 修改我的密码`，管理员还能重置他人）。这避免了「重启容器把线上密码改回去」这类事故。
 
-**4. 默认就是 cluster（要登录）。** 服务器部署不该裸奔，所以镜像默认 `-mode cluster`：所有 `/api/*` 走 Bearer Token，未登录直接回登录页。本机单人试跑想免登录，覆盖成 `-mode standalone` 即可：
+**4. 默认就是 cluster（要登录）。** 服务器部署不该裸奔，所以镜像默认 `-mode cluster`：所有 `/api/*` 走 Bearer Token，未登录直接回登录页。模式只有 `cluster`（集群·需登录）与 `standalone`（单机·免登录）两种，本机单人试跑覆盖成 `-mode standalone` 即可：
 
 ```bash
 docker run -d --name omni-console -p 18000:18000 \

@@ -11,10 +11,10 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
             // 存储与部署参数交给引擎自己的 config.ini（%APPDATA%\omni-console\config.ini），
-            // 桌面端只覆盖 mode/addr：sidecar 模式不鉴权，端口固定 18000 供前端直连。
+            // 桌面端只覆盖 mode/addr：单机模式（standalone）不鉴权，端口固定 18000 供前端直连。
             let sidecar = app.shell().sidecar("omni-engine").expect("引擎 sidecar 未找到");
             let (mut rx, child) = sidecar
-                .args(["--mode", "sidecar", "--addr", "127.0.0.1:18000"])
+                .args(["--mode", "standalone", "--addr", "127.0.0.1:18000"])
                 .spawn()
                 .expect("引擎 sidecar 启动失败");
 

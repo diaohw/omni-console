@@ -86,7 +86,7 @@ Omni Console 想解决的就是这件事：
    ├── 桌面：Tauri 壳 → 启动 Go sidecar → 直连 127.0.0.1:18000
    └── Web：浏览器 → HTTP / WebSocket
                      ↓
-Go 核心引擎（同一份二进制，三种运行模式）
+Go 核心引擎（同一份二进制，两种运行模式）
    ├── 通信层：HTTP + WebSocket（CORS 可配）
    ├── 连接管理：分组 / 标签 / AES-GCM 加密 / 连接测试 / TLS / SSH 隧道
    ├── 能力域注册层
@@ -96,15 +96,14 @@ Go 核心引擎（同一份二进制，三种运行模式）
    └── 存储：SQLite（桌面/单机）/ PostgreSQL（集群）
 ```
 
-三种运行形态，共用一份引擎与一份前端：
+两种运行形态，共用一份引擎与一份前端：
 
+| 模式           | 入口            | 场景                 | 登录鉴权        |
+| ------------ | ------------- | ------------------ | ----------- |
+| `standalone` | `cmd/server` / `cmd/sidecar` | 单机：Web 自托管或桌面端（Tauri 内嵌） | 不需要（本机单人） |
+| `cluster`    | `cmd/server`  | 集群：集中部署、多用户        | 需要（含审计日志） |
 
-
-| 模式           | 入口            | 场景             | 登录鉴权      |
-| ------------ | ------------- | -------------- | --------- |
-| `sidecar`    | `cmd/sidecar` | 桌面端，Tauri 壳内嵌  | 不需要（本机直连） |
-| `standalone` | `cmd/server`  | Web 单机自托管，个人使用 | 不需要       |
-| `cluster`    | `cmd/server`  | Web 集群集中部署，多用户 | 需要（含审计日志） |
+桌面端与 Web 单机是同一个模式（`standalone`），区别只在入口：`cmd/sidecar` 额外把默认端口固定为 `127.0.0.1:18000` 并用本机 SQLite，供 Tauri 壳内嵌。
 
 ## 快速开始
 
@@ -157,7 +156,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
 
 ```
-# 1. 编译 sidecar（Windows 需带 target triple 后缀）
+# 1. 编译桌面端引擎入口（Windows 需带 target triple 后缀）
 cd engine && go build -o ../desktop/src-tauri/binaries/omni-engine-x86_64-pc-windows-msvc.exe ./cmd/sidecar
 
 # 2. 启桌面壳
@@ -219,7 +218,7 @@ omni-console/
 
 * 所有能力域支持 TLS（可跳过证书校验、可指定 CA）与 SSH 隧道，凭据不落地到日志。
 
-* 鉴权口径：`cluster` 模式启用多用户登录与审计日志；`standalone` / `sidecar` 面向单人本机使用，不做登录拦截，请勿直接暴露到公网。
+* 鉴权口径：`cluster` 模式启用多用户登录与审计日志；`standalone`（含桌面端）面向单人本机使用，不做登录拦截，请勿直接暴露到公网。
 
 ## 项目状态
 

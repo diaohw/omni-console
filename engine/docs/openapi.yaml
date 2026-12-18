@@ -4,9 +4,9 @@ info:
   version: 0.3.0
   description: |
     统一数据库与中间件运维控制台的 Go 核心引擎接口契约。
-    桌面端（Tauri sidecar）、Web 单机（standalone）、Web 集群（cluster）共用同一套路由，
-    形态差异只在「是否有鉴权」：cluster 模式所有 /api 路由需要 Bearer Token，
-    sidecar / standalone 模式不鉴权（本机或单用户信任）。
+    部署模式只有两种：单机（standalone，桌面端与 Web 自托管都在此列）与集群（cluster），
+    两者共用同一套路由，形态差异只在「是否需要登录」：cluster 模式所有 /api 路由需要
+    Bearer Token，standalone 模式不鉴权（本机或单用户信任）。
 
     ## 结果集协议
     SQL 查询有两种取数方式：
@@ -21,7 +21,7 @@ info:
     name: Omni Console
 servers:
   - url: http://127.0.0.1:18000
-    description: 桌面端 sidecar / 本地 standalone
+    description: 单机模式（桌面端 / 本地 standalone）
   - url: https://omni.example.com
     description: Web 集群部署
 security:
@@ -56,7 +56,7 @@ paths:
       tags: [鉴权]
       summary: 部署鉴权模式（公开接口）
       description: |
-        cluster 模式返回 `{"authRequired": true}`，standalone / sidecar 为 false。
+        cluster 模式返回 `{"authRequired": true}`，standalone（含桌面端）为 false。
         前端据此决定首屏是否直接跳到登录页。
       security: []
       responses:

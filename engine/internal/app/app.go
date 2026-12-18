@@ -1,4 +1,5 @@
-// Package app 统一引擎初始化与启动逻辑，sidecar 与 server 两种模式共用。
+// Package app 统一引擎初始化与启动逻辑，桌面端（cmd/sidecar）与 Web 端（cmd/server）
+// 共用同一套模式语义：standalone 单机免登录、cluster 集群需登录。
 package app
 
 import (
@@ -37,8 +38,15 @@ import (
 )
 
 // Run 按配置初始化引擎（存储、能力域、连接服务、HTTP API）并阻塞启动。
+// mode 只有两种：standalone（单机，免登录）与 cluster（集群，需登录）。
 func Run(cfg *config.Config) error {
-	mode, addr, workerID := cfg.Mode, cfg.Addr, cfg.WorkerID
+	mode := config.NormalizeMode(cfg.Mode)
+	if !config.ValidMode(mode) {
+		return fmt.Errorf("不支持的部署模式 %q：只支持 standalone（单机）或 cluster（集群）", cfg.Mode)
+	}
+	// 是否需要登录只有这一个口径，鉴权与用户偏好的归属都跟着它走
+	authRequired := mode == config.ModeCluster
+	addr, workerID := cfg.Addr, cfg.WorkerID
 	storeDriver, storeDSN := cfg.Store.Driver, cfg.Store.ConnectionString()
 
 	// 缓存连接的空闲回收：阈值来自 config.ini [runtime]，设置页保存后热更新
@@ -129,11 +137,11 @@ func Run(cfg *config.Config) error {
 
 	mux := http.NewServeMux()
 	api.NewHandler(connSvc).Register(mux)
-	// 仅 cluster 模式启用登录鉴权；用户管理接口的权限校验跟着这个开关走
-	api.NewAuthHandler(authSvc, mode == "cluster").Register(mux)
+	// 登录鉴权只在集群模式启用；用户管理接口的权限校验跟着这个开关走
+	api.NewAuthHandler(authSvc, authRequired).Register(mux)
 	api.NewSettingsHandler(config.DefaultPath(), storeDriver, storeDSN, st).Register(mux)
-	// 用户偏好：cluster 按账号落库，单机 / 桌面落到固定主体 local
-	api.NewPreferencesHandler(st, authSvc, mode == "cluster").Register(mux)
+	// 用户偏好：集群按账号落库，单机落到固定主体 local
+	api.NewPreferencesHandler(st, authSvc, authRequired).Register(mux)
 	api.NewDatabaseHandler(exec, connSvc, st).Register(mux)
 	api.NewRedisHandler(redisMgr, connSvc).Register(mux)
 	api.NewMongoHandler(mongoMgr, connSvc).Register(mux)
@@ -157,10 +165,10 @@ func Run(cfg *config.Config) error {
 	}
 	writeRuntime(actualAddr)
 	log.Printf("[omni-engine] 引擎启动 mode=%s addr=%s store=%s", mode, actualAddr, storeDriver)
-	// 鉴权规则：仅集群集中部署（cluster，多用户）启用登录鉴权；
-	// standalone（单机自托管）与 sidecar（桌面端）为个人/本地使用，不鉴权。
+	// 鉴权规则：只有集群模式（多用户集中部署）启用登录鉴权；
+	// 单机模式（桌面端、Web 自托管）为个人/本地使用，不拦截登录。
 	var handler http.Handler = withCORS(mux)
-	if mode == "cluster" {
+	if authRequired {
 		handler = withAuth(authSvc, handler)
 	}
 

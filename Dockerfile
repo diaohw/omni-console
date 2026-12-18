@@ -22,7 +22,7 @@
 #   - 运行时数据（SQLite 元数据库、config.ini、runtime.json）全部落在 /data，挂卷即可持久化；
 #   - OMNI_MASTER_KEY 是连接密码 AES-GCM 加密的主密钥，必须在首次启动前定好并长期不变，
 #     否则库里已保存的连接密码全部解不开（表现为「连接测试失败、密码像被清空」）；
-#   - sidecar/桌面端模式不在镜像范围内，镜像只跑 engine 的 server 模式。
+#   - 桌面端（cmd/sidecar）不在镜像范围内，镜像只跑 engine 的 server 入口；
 
 ARG NODE_IMAGE=node:22-alpine
 ARG GO_IMAGE=golang:1.26-alpine
@@ -141,8 +141,8 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD wget -q -T 2 -O /dev/null http://127.0.0.1:18000/healthz || exit 1
 
 ENTRYPOINT ["omni-engine"]
-# 默认 cluster：服务器部署一律要登录（admin 权限 + 用户管理 + 审计日志）。
-# 本机单人试跑可以改成 -mode standalone（不鉴权、免登录）。
+# 模式只有两种：cluster（集群·需登录，服务器部署默认）与 standalone（单机·免登录）。
+# 服务器部署一律要登录（admin 权限 + 用户管理 + 审计日志）；本机单人试跑可改成 -mode standalone。
 # 首次启动会按 ADMIN_USER / ADMIN_PASSWORD 初始化管理员，之后不再覆盖；
 # 登录后在「设置 → 账号与安全」里维护账号、改密码。
 CMD ["-mode", "cluster", "-addr", ":18000"]

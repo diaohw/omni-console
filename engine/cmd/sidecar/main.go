@@ -29,7 +29,8 @@ func main() {
 	}
 
 	log.Printf("[sidecar] 存储驱动: %s", cfg.Store.Driver)
-	cfg.Mode = "sidecar"
+	// 桌面端就是单机模式（本机单人使用、免登录），入口不同但模式只有两种
+	cfg.Mode = config.ModeStandalone
 	if err := app.Run(cfg); err != nil {
 		log.Fatalf("[sidecar] 启动失败: %v", err)
 	}
