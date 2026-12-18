@@ -704,7 +704,7 @@ export default function EsDocWorkbench({
                   {c}
                 </th>
               ))}
-              <th className="sticky right-0 w-24 border-b border-l border-line bg-surface-panel px-2 py-1.5 text-right font-normal">
+              <th className="sticky right-0 w-[76px] whitespace-nowrap border-b border-l border-line bg-surface-panel px-2 py-1.5 text-center font-normal">
                 操作
               </th>
             </tr>
@@ -753,10 +753,10 @@ export default function EsDocWorkbench({
                     </td>
                   ))}
                   <td
-                    className="sticky right-0 border-l border-line-subtle bg-surface-panel px-2 py-1 text-right shadow-[-10px_0_10px_-10px_rgba(0,0,0,0.5)] group-hover:bg-surface-raised"
+                    className="sticky right-0 w-[76px] border-l border-line-subtle bg-surface-panel px-2 py-1 text-center shadow-[-10px_0_10px_-10px_rgba(0,0,0,0.5)] group-hover:bg-surface-raised"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <span className="inline-flex items-center gap-1">
+                    <span className="inline-flex items-center justify-center gap-1">
                       <Tooltip title="编辑文档">
                         <button
                           type="button"

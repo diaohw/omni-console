@@ -1,5 +1,5 @@
 import { toastError } from "../../lib/toast";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Plus, RefreshCw, Send, Trash2, X } from "lucide-react";
 import {
@@ -16,6 +16,7 @@ import {
 } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import ConnBar from "../../components/ui/ConnBar";
+import Pager from "../../components/domain/Pager";
 import {
   rmqTopics,
   rmqGroups,
@@ -54,6 +55,25 @@ function fmtTime(iso: string): string {
   return new Date(ms).toLocaleString("zh-CN", { hour12: false });
 }
 
+// 十六进制视图：按字节分组，方便排查二进制/压缩载荷
+function hexDump(v: string): string {
+  const bytes = new TextEncoder().encode(v);
+  if (bytes.length === 0) return "(空)";
+  const lines: string[] = [];
+  for (let i = 0; i < bytes.length; i += 16) {
+    const chunk = bytes.slice(i, i + 16);
+    const hex = Array.from(chunk)
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join(" ")
+      .padEnd(47, " ");
+    const ascii = Array.from(chunk)
+      .map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : "."))
+      .join("");
+    lines.push(`${i.toString(16).padStart(8, "0")}  ${hex}  |${ascii}|`);
+  }
+  return lines.join("\n");
+}
+
 export default function RocketMQPage() {
   const { message } = App.useApp();
   const { connId } = useParams<{ connId: string }>();
@@ -75,7 +95,13 @@ export default function RocketMQPage() {
   const [group, setGroup] = useState("");
   const [browseTopic, setBrowseTopic] = useState("");
   const [msgList, setMsgList] = useState<RmqMessage[]>([]);
+  const [msgOrder, setMsgOrder] = useState<"asc" | "desc">("asc");
   const [detailMsg, setDetailMsg] = useState<RmqMessage | null>(null);
+  // 本批客户端分页：SDK 不支持位点回翻，分页只作用于已拉取的这批消息
+  const [msgPage, setMsgPage] = useState(1);
+  const [msgPageSize, setMsgPageSize] = useState(10);
+  const [msgFilter, setMsgFilter] = useState("");
+  const [msgHex, setMsgHex] = useState(false);
 
   const [pubTopic, setPubTopic] = useState("");
   const [pubTag, setPubTag] = useState("");
@@ -118,12 +144,48 @@ export default function RocketMQPage() {
       message.warning("请选择主题");
       return;
     }
-    rmqMessages(connId, group.trim(), browseTopic.trim(), 10)
+    rmqMessages(connId, group.trim(), browseTopic.trim(), 50)
       .then((list) => {
         setMsgList(list);
+        setMsgPage(1);
         setDetailMsg(null);
       })
       .catch((e) => toastError("获取消息失败", e));
+  };
+
+  const filteredList = useMemo(() => {
+    const q = msgFilter.trim().toLowerCase();
+    if (!q) return msgList;
+    return msgList.filter((m) =>
+      [m.topic, m.tag, (m.keys ?? []).join(","), m.body]
+        .join("\n")
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [msgList, msgFilter]);
+
+  // 仅对当前已拉取的这批消息按时间/位点排序；SDK 不支持从最新位点往回翻页。
+  const sortedList = useMemo(() => {
+    const arr = [...filteredList];
+    arr.sort((a, b) => {
+      const ta = new Date(a.bornTimestamp).getTime();
+      const tb = new Date(b.bornTimestamp).getTime();
+      const c = (ta - tb) || (a.offset - b.offset);
+      return msgOrder === "asc" ? c : -c;
+    });
+    return arr;
+  }, [filteredList, msgOrder]);
+
+  const msgPageCount = Math.max(1, Math.ceil(sortedList.length / msgPageSize));
+  const safeMsgPage = Math.min(msgPage, msgPageCount);
+  const pagedList = useMemo(
+    () => sortedList.slice((safeMsgPage - 1) * msgPageSize, safeMsgPage * msgPageSize),
+    [sortedList, safeMsgPage, msgPageSize]
+  );
+
+  const switchMsgOrder = (o: "asc" | "desc") => {
+    setMsgOrder(o);
+    setMsgPage(1);
   };
 
   const publish = () => {
@@ -238,11 +300,11 @@ export default function RocketMQPage() {
   return (
     <div className="flex h-full flex-col">
       <ConnBar conn={conn} />
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="flex min-h-0 flex-1 flex-col p-4">
         <Tabs
           activeKey={active}
           onChange={setActive}
-          className="omni-tabs-pills"
+          className="omni-tabs-pills omni-tabs-fill"
           items={[
             {
               key: "topics",
@@ -421,8 +483,8 @@ export default function RocketMQPage() {
               key: "messages",
               label: "消息浏览",
               children: (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2 flex-wrap">
+                <div className="flex min-h-0 flex-1 flex-col gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Input
                       value={group}
                       onChange={(e) => setGroup(e.target.value)}
@@ -438,104 +500,133 @@ export default function RocketMQPage() {
                       options={topicOptions.map((t) => ({ label: t, value: t }))}
                       onChange={(v) => setBrowseTopic(v ?? "")}
                     />
-                    <Button onClick={browse}>获取消息</Button>
-                  </div>
-                  <div className="flex min-h-[420px] gap-3">
-                    <div className="min-w-0 flex-1 overflow-auto">
-                      <Table
+                    <Button type="primary" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={browse}>
+                      获取消息
+                    </Button>
+                    <div className="flex items-center gap-1">
+                      <Button
                         size="small"
-                        rowKey="messageId"
-                        dataSource={msgList}
-                        pagination={false}
-                        scroll={{ x: "max-content" }}
-                        rowClassName={(m) =>
-                          detailMsg && m.messageId === detailMsg.messageId
-                            ? "rmq-msg-row-selected"
-                            : ""
-                        }
-                        onRow={(m) => ({ onClick: () => setDetailMsg(m) })}
-                        locale={{ emptyText: "选择主题后获取消息" }}
-                        columns={[
-                          {
-                            title: "Offset",
-                            dataIndex: "offset",
-                            width: 85,
-                            align: "right",
-                            render: (v: number) => (
-                              <span className="font-mono">{v}</span>
-                            ),
-                          },
-                          {
-                            title: "时间",
-                            dataIndex: "bornTimestamp",
-                            width: 150,
-                            render: (v: string) => (
-                              <span className="font-mono">{fmtTime(v)}</span>
-                            ),
-                          },
-                          {
-                            title: "Tag",
-                            dataIndex: "tag",
-                            width: 120,
-                            render: (v: string) => v || "—",
-                          },
-                          {
-                            title: "Keys",
-                            dataIndex: "keys",
-                            width: 160,
-                            render: (v: string[]) => (
-                              <span
-                                className="block truncate font-mono text-primary-light"
-                                title={(v ?? []).join(", ")}
+                        variant={msgOrder === "asc" ? "solid" : "outlined"}
+                        onClick={() => switchMsgOrder("asc")}
+                      >
+                        正序
+                      </Button>
+                      <Button
+                        size="small"
+                        variant={msgOrder === "desc" ? "solid" : "outlined"}
+                        onClick={() => switchMsgOrder("desc")}
+                      >
+                        倒序
+                      </Button>
+                    </div>
+                    <Button variant={msgHex ? "solid" : "outlined"} onClick={() => setMsgHex(!msgHex)}>
+                      Hex
+                    </Button>
+                    <Input
+                      value={msgFilter}
+                      onChange={(e) => {
+                        setMsgFilter(e.target.value);
+                        setMsgPage(1);
+                      }}
+                      placeholder="本批过滤"
+                      allowClear
+                      style={{ width: 160 }}
+                    />
+                  </div>
+                  <div className="flex min-h-0 flex-1 gap-3">
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <div className="min-h-0 flex-1 overflow-auto">
+                      <table className="w-full border-collapse text-xs">
+                        <thead className="sticky top-0 z-10 bg-surface-panel">
+                          <tr className="text-content-faint">
+                            <th className="border-b border-line px-2 py-1.5 text-right font-normal">Offset</th>
+                            <th className="border-b border-line px-2 py-1.5 text-left font-normal">时间</th>
+                            <th className="border-b border-line px-2 py-1.5 text-left font-normal">Tag</th>
+                            <th className="border-b border-line px-2 py-1.5 text-left font-normal">Keys</th>
+                            <th className="border-b border-line px-2 py-1.5 text-left font-normal">Body</th>
+                            <th className="border-b border-line px-2 py-1.5 text-right font-normal">大小</th>
+                            <th className="sticky right-0 w-[76px] whitespace-nowrap border-b border-l border-line bg-surface-panel px-2 py-1.5 text-center font-normal">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {pagedList.map((m) => {
+                            const sel = detailMsg && m.messageId === detailMsg.messageId;
+                            const body = m.body ?? "";
+                            const prettyBody = pretty(body).replace(/\s+/g, " ");
+                            const keys = (m.keys ?? []).join(", ");
+                            return (
+                              <tr
+                                key={m.messageId}
+                                onClick={() => setDetailMsg(m)}
+                                className={`group cursor-pointer border-b border-line-subtle text-content hover:bg-surface-raised ${
+                                  sel ? "rmq-msg-row-selected" : ""
+                                }`}
                               >
-                                {(v ?? []).join(", ") || "—"}
-                              </span>
-                            ),
-                          },
-                          {
-                            title: "Body",
-                            dataIndex: "body",
-                            width: 220,
-                            render: (v: string) => (
-                              <span
-                                className="block truncate font-mono text-content"
-                                title={pretty(v)}
-                              >
-                                {pretty(v).replace(/\s+/g, " ")}
-                              </span>
-                            ),
-                          },
-                          {
-                            title: "大小",
-                            dataIndex: "body",
-                            width: 70,
-                            align: "right",
-                            render: (v: string) => (
-                              <span className="font-mono text-content-faint">
-                                {new TextEncoder().encode(v).length} B
-                              </span>
-                            ),
-                          },
-                          {
-                            title: "操作",
-                            width: 110,
-                            render: (_: unknown, m: RmqMessage) => (
-                              <div
-                                className="flex gap-1"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => copyText(m.body, "Body")}
-                                  className="cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
+                                <td className="px-2 py-1 text-right font-mono">{m.offset}</td>
+                                <td className="px-2 py-1 font-mono">{fmtTime(m.bornTimestamp)}</td>
+                                <td className="max-w-[120px] truncate px-2 py-1" title={m.tag || "—"}>
+                                  {m.tag || "—"}
+                                </td>
+                                <td className="max-w-[160px] truncate px-2 py-1 font-mono text-primary-light" title={keys}>
+                                  {keys || "—"}
+                                </td>
+                                <td className="max-w-[220px] truncate px-2 py-1 font-mono text-content" title={pretty(body)}>
+                                  {prettyBody}
+                                </td>
+                                <td className="px-2 py-1 text-right font-mono text-content-faint">
+                                  {new TextEncoder().encode(body).length} B
+                                </td>
+                                <td
+                                  className="sticky right-0 w-[76px] border-l border-line-subtle bg-surface-panel px-2 py-1 text-center shadow-[-10px_0_10px_-10px_rgba(0,0,0,0.5)] group-hover:bg-surface-raised"
+                                  onClick={(e) => e.stopPropagation()}
                                 >
-                                  复制
-                                </button>
-                              </div>
-                            ),
-                          },
-                        ]}
-                      />
+                                  <span className="inline-flex items-center justify-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => copyText(body, "Body")}
+                                      className="cursor-pointer whitespace-nowrap rounded border border-line px-1 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
+                                    >
+                                      复制
+                                    </button>
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          {msgList.length === 0 && (
+                            <tr>
+                              <td colSpan={7} className="px-3 py-8 text-center text-content-faint">
+                                选择主题后获取消息
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                      </div>
+                      {msgList.length > 0 && sortedList.length === 0 && (
+                        <div className="py-6 text-center text-xs text-content-faint">没有命中过滤条件的消息</div>
+                      )}
+                      {sortedList.length > 0 && (
+                        <div className="mt-2 flex shrink-0 flex-wrap items-center gap-2 border-t border-line bg-surface-panel px-3 py-1.5 text-xs text-content-muted">
+                          <span className="shrink-0 whitespace-nowrap tabular-nums">
+                            共 {sortedList.length} 条 · 第 {safeMsgPage} / {msgPageCount} 页
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1">
+                            <span className="text-content-faint">每页</span>
+                            <Select
+                              size="small"
+                              value={msgPageSize}
+                              onChange={(v: number) => {
+                                setMsgPageSize(v);
+                                setMsgPage(1);
+                              }}
+                              style={{ width: 84 }}
+                              options={[10, 20, 50].map((n) => ({ value: n, label: `${n} 条` }))}
+                            />
+                          </span>
+                          <Pager className="ml-auto" page={safeMsgPage} pages={msgPageCount} onChange={setMsgPage} />
+                        </div>
+                      )}
                     </div>
                     {detailMsg && (
                       <aside className="sticky top-0 h-full w-[360px] shrink-0 self-start overflow-auto border-l border-line pl-3">
@@ -613,7 +704,7 @@ export default function RocketMQPage() {
                               </button>
                             </div>
                             <pre className="max-h-[320px] overflow-auto whitespace-pre-wrap break-all rounded border border-line-subtle bg-surface-panel p-2 font-mono text-content">
-                              {pretty(detailMsg.body)}
+                              {msgHex ? hexDump(detailMsg.body) : pretty(detailMsg.body)}
                             </pre>
                           </div>
                         </div>

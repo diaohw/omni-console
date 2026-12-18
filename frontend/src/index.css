@@ -441,9 +441,16 @@ pre {
   .omni-tabs-pills > .ant-tabs-nav::before {
     border-bottom-color: rgb(var(--color-line));
   }
+  .omni-tabs-pills .ant-tabs-nav {
+    flex-wrap: wrap;
+  }
+  .omni-tabs-pills .ant-tabs-nav-list {
+    flex-wrap: wrap;
+    flex: none;
+  }
   .omni-tabs-pills .ant-tabs-tab {
     margin: 2px 2px 2px 0;
-    padding: 4px 10px;
+    padding: 4px 8px;
     border-radius: 7px;
     transition:
       background-color 120ms ease,
@@ -464,4 +471,48 @@ pre {
   .omni-tabs-pills .ant-tabs-ink-bar {
     display: none;
   }
+  /* 单叶子分组：一级分组名已是页面名，隐藏重复的二级胶囊导航 */
+  .omni-tabs-pills-single > .ant-tabs-nav {
+    display: none;
+  }
+
+  /* 内容区填满剩余高度：面板内表格自己滚动，分页条固定在面板底部，不平铺撑高。
+     antd v6 Tabs 结构：.ant-tabs-body-holder > .ant-tabs-body > .ant-tabs-content(active) */
+  .omni-tabs-fill {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+  }
+  .omni-tabs-fill > .ant-tabs-body-holder {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+  }
+  .omni-tabs-fill > .ant-tabs-body-holder > .ant-tabs-body {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+  }
+  .omni-tabs-fill .ant-tabs-content {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+  }
+  .omni-tabs-fill .ant-tabs-content-hidden {
+    display: none;
+  }
+}
+
+/* Kafka 消息表格：当前选中行高亮（详情面板联动） */
+.kafka-msg-row-selected > td {
+  background: rgb(var(--color-primary-subtle)) !important;
+}
+
+/* RocketMQ 消息表格：当前选中行高亮（详情面板联动） */
+.rmq-msg-row-selected > td {
+  background: rgb(var(--color-primary-subtle)) !important;
 }

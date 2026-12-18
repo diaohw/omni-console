@@ -304,6 +304,22 @@ export default function KafkaPage() {
 
   const load = () => {
     if (!connId) return;
+    // 切换连接时先清空上一连接残留：只展示当前连接在册的活跃组/主题，
+    // 不保留历史位点对应的 Dead 组或旧连接数据。
+    setTopics([]);
+    setGroups([]);
+    setMembers([]);
+    setCluster(null);
+    setStats([]);
+    setAcls([]);
+    setHealth(null);
+    setBrokerCfg([]);
+    setLogDirs([]);
+    setSubjects([]);
+    setSelected("");
+    setSelectedGroup("");
+    setMessages([]);
+    setDetailMsg(null);
     setLoadingMeta(true);
     setMetaError("");
     Promise.allSettled([
@@ -1486,6 +1502,53 @@ export default function KafkaPage() {
             </div>
           ))}
 
+          {/* 连接级视图入口：点击后右侧主区以列表/表格展示 */}
+          <div className="mt-4 space-y-1 border-t border-line px-3 py-2">
+            <button
+              type="button"
+              onClick={() => {
+                setToolsOpen(false);
+                setTab("cluster");
+              }}
+              className={`flex w-full items-center gap-1.5 rounded px-1 py-1 text-xs transition-colors ${
+                tab === "cluster"
+                  ? "bg-primary/15 text-primary"
+                  : "text-content-muted hover:bg-surface-raised hover:text-content"
+              }`}
+            >
+              <Server className="h-3.5 w-3.5" /> 集群概览
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setToolsOpen(false);
+                setTab("clients");
+              }}
+              className={`flex w-full items-center gap-1.5 rounded px-1 py-1 text-xs transition-colors ${
+                tab === "clients"
+                  ? "bg-primary/15 text-primary"
+                  : "text-content-muted hover:bg-surface-raised hover:text-content"
+              }`}
+            >
+              <MonitorSmartphone className="h-3.5 w-3.5" /> 客户端
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setToolsOpen(false);
+                setTab("schema");
+                loadSchema();
+              }}
+              className={`flex w-full items-center gap-1.5 rounded px-1 py-1 text-xs transition-colors ${
+                tab === "schema"
+                  ? "bg-primary/15 text-primary"
+                  : "text-content-muted hover:bg-surface-raised hover:text-content"
+              }`}
+            >
+              <ListTree className="h-3.5 w-3.5" /> Schema Registry
+            </button>
+          </div>
+
           <div className="mt-4 border-t border-line px-3 py-2">
             <button
               type="button"
@@ -1567,36 +1630,33 @@ export default function KafkaPage() {
         </ResizableAside>
 
         <div className="flex min-w-0 flex-1 flex-col">
-          {/* Tab 栏 */}
-          <div className="flex items-center gap-1 border-b border-line px-3 py-1.5">
-            {(
-              [
-                "messages",
-                "partitions",
-                "configs",
-                "cluster",
-                "clients",
-                "schema",
-              ] as Tab[]
-            ).map((t) => (
-              <button
-                key={t}
-                type="button"
-                onClick={() => {
-                  setTab(t);
-                  if (t === "configs" && selected) loadConfigs(selected);
-                  if (t === "schema") loadSchema();
-                }}
-                className={`cursor-pointer rounded px-2 py-0.5 text-xs transition-colors ${
-                  tab === t
-                    ? "bg-primary/15 text-primary"
-                    : "text-content-muted hover:bg-surface-raised"
-                }`}
-              >
-                {TAB_LABEL[t]}
-              </button>
-            ))}
-          </div>
+          {/* Tab 栏：仅在选中主题且处于主题级视图时展示 */}
+          {selected &&
+            (tab === "messages" ||
+              tab === "partitions" ||
+              tab === "configs") && (
+            <div className="flex items-center gap-1 border-b border-line px-3 py-1.5">
+              {(
+                ["messages", "partitions", "configs"] as Tab[]
+              ).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => {
+                    setTab(t);
+                    if (t === "configs" && selected) loadConfigs(selected);
+                  }}
+                  className={`cursor-pointer rounded px-2 py-0.5 text-xs transition-colors ${
+                    tab === t
+                      ? "bg-primary/15 text-primary"
+                      : "text-content-muted hover:bg-surface-raised"
+                  }`}
+                >
+                  {TAB_LABEL[t]}
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="min-h-0 flex-1 overflow-auto p-3">
             {!selected &&
@@ -1611,7 +1671,7 @@ export default function KafkaPage() {
 
             {selected && !toolsOpen && tab === "messages" && (
               <div className="flex h-full flex-col">
-                {/* 第一行：定位 / 顺序 / 分区 */}
+                {/* 第一行：定位 / 顺序 / 分区 / 时间跳转 / tail / Hex */}
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-content-muted">
                   <span className="font-mono text-content">{selected}</span>
                   <span>起始 offset</span>
@@ -1629,7 +1689,6 @@ export default function KafkaPage() {
                   >
                     定位
                   </Button>
-                  <span>顺序</span>
                   <div className="flex items-center gap-1">
                     <Button
                       size="small"
@@ -1672,10 +1731,6 @@ export default function KafkaPage() {
                       ),
                     ]}
                   />
-                </div>
-
-                {/* 第二行：时间跳转 / 实时 tail / Hex */}
-                <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-content-muted">
                   <Input
                     type="datetime-local"
                     size="small"
@@ -1722,7 +1777,7 @@ export default function KafkaPage() {
                   </Button>
                 </div>
 
-                {/* 第三行：服务端搜索 / 本批过滤 / 导出 */}
+                {/* 第二行：服务端搜索 / 本批过滤 / 导出 */}
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-content-muted">
                   <Select
                     size="small"
@@ -1781,47 +1836,6 @@ export default function KafkaPage() {
                     >
                       删除消息
                     </Button>
-                    {msgOrder === "desc" ? (
-                      <>
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          disabled={messages.length < 50 || !!scanRes}
-                          title="取比本页更早的 50 条"
-                          onClick={olderPage}
-                        >
-                          更早
-                        </Button>
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          disabled={descBefore === 0 || !!scanRes}
-                          title="回到最新的一页"
-                          onClick={newestPage}
-                        >
-                          最新
-                        </Button>
-                      </>
-                    ) : (
-                      <>
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          disabled={offset === 0 || tailOn || !!scanRes}
-                          onClick={prevPage}
-                        >
-                          上一页
-                        </Button>
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          disabled={tailOn || !!scanRes}
-                          onClick={nextPage}
-                        >
-                          下一页
-                        </Button>
-                      </>
-                    )}
                   </div>
                 </div>
 
@@ -1856,134 +1870,138 @@ export default function KafkaPage() {
                   </div>
                 )}
                 <div className="mt-1 flex min-h-0 flex-1 gap-3">
-                  <div className="min-w-0 flex-1 overflow-auto">
-                    <Table
-                      size="small"
-                      rowKey={(m) => `${m.partition}-${m.offset}`}
-                      dataSource={visibleMessages}
-                      pagination={false}
-                      scroll={{ x: "max-content" }}
-                      rowClassName={(m) =>
-                        detailMsg &&
-                        `${m.partition}-${m.offset}` ===
-                          `${detailMsg.partition}-${detailMsg.offset}`
-                          ? "kafka-msg-row-selected"
-                          : ""
-                      }
-                      onRow={(m) => ({ onClick: () => setDetailMsg(m) })}
-                      // 实时 tail 时列表本来就从空开始，空态要说清楚是在等新消息，
-                      // 否则看起来像"没有数据"
-                      locale={
-                        tailOn && !filter
-                          ? {
-                              emptyText: (
-                                <span className="text-xs text-content-faint">
-                                  实时接收中：等待新消息写入（SSE 推送）
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <div className="min-h-0 flex-1 overflow-auto">
+                    <table className="w-full border-collapse text-xs">
+                      <thead className="sticky top-0 z-10 bg-surface-panel">
+                        <tr className="text-content-faint">
+                          <th className="border-b border-line px-2 py-1.5 text-right font-normal">分区</th>
+                          <th className="border-b border-line px-2 py-1.5 text-right font-normal">Offset</th>
+                          <th className="border-b border-line px-2 py-1.5 text-left font-normal">时间</th>
+                          <th className="border-b border-line px-2 py-1.5 text-left font-normal">Key</th>
+                          <th className="border-b border-line px-2 py-1.5 text-left font-normal">Value</th>
+                          <th className="border-b border-line px-2 py-1.5 text-right font-normal">大小</th>
+                          <th className="sticky right-0 w-[76px] whitespace-nowrap border-b border-l border-line bg-surface-panel px-2 py-1.5 text-center font-normal">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {visibleMessages.map((m) => {
+                          const sel =
+                            detailMsg &&
+                            `${m.partition}-${m.offset}` === `${detailMsg.partition}-${detailMsg.offset}`;
+                          const value = m.value ?? "";
+                          const prettyValue = pretty(value).replace(/\s+/g, " ");
+                          return (
+                            <tr
+                              key={`${m.partition}-${m.offset}`}
+                              onClick={() => setDetailMsg(m)}
+                              className={`group cursor-pointer border-b border-line-subtle text-content hover:bg-surface-raised ${
+                                sel ? "kafka-msg-row-selected" : ""
+                              }`}
+                            >
+                              <td className="px-2 py-1 text-right font-mono">{m.partition}</td>
+                              <td className="px-2 py-1 text-right font-mono">{m.offset}</td>
+                              <td className="px-2 py-1 font-mono">{fmtTime(m.timestamp)}</td>
+                              <td className="max-w-[160px] truncate px-2 py-1 font-mono text-primary-light" title={m.key || "—"}>
+                                {m.key || "—"}
+                              </td>
+                              <td className="max-w-[220px] truncate px-2 py-1 font-mono text-content" title={pretty(value)}>
+                                {prettyValue}
+                              </td>
+                              <td className="px-2 py-1 text-right font-mono text-content-faint">
+                                {new TextEncoder().encode(value).length} B
+                              </td>
+                              <td
+                                className="sticky right-0 w-[76px] border-l border-line-subtle bg-surface-panel px-2 py-1 text-center shadow-[-10px_0_10px_-10px_rgba(0,0,0,0.5)] group-hover:bg-surface-raised"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <span className="inline-flex items-center justify-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => copyText(value, "Value")}
+                                    className="cursor-pointer whitespace-nowrap rounded border border-line px-1 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
+                                  >
+                                    复制
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openForward(m)}
+                                    className="cursor-pointer whitespace-nowrap rounded border border-line px-1 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
+                                  >
+                                    转发
+                                  </button>
                                 </span>
-                              ),
-                            }
-                          : undefined
-                      }
-                      columns={[
-                        {
-                          title: "分区",
-                          dataIndex: "partition",
-                          width: 70,
-                          align: "right",
-                          render: (v: number) => (
-                            <span className="font-mono">{v}</span>
-                          ),
-                        },
-                        {
-                          title: "Offset",
-                          dataIndex: "offset",
-                          width: 85,
-                          align: "right",
-                          render: (v: number) => (
-                            <span className="font-mono">{v}</span>
-                          ),
-                        },
-                        {
-                          title: "时间",
-                          dataIndex: "timestamp",
-                          width: 150,
-                          render: (v: number) => (
-                            <span className="font-mono">{fmtTime(v)}</span>
-                          ),
-                        },
-                        {
-                          title: "Key",
-                          dataIndex: "key",
-                          width: 160,
-                          render: (v: string) => (
-                            <span
-                              className="block truncate font-mono text-primary-light"
-                              title={v || "—"}
-                            >
-                              {v || "—"}
-                            </span>
-                          ),
-                        },
-                        {
-                          title: "Value",
-                          dataIndex: "value",
-                          width: 220,
-                          render: (v: string) => (
-                            <span
-                              className="block truncate font-mono text-content"
-                              title={pretty(v)}
-                            >
-                              {pretty(v).replace(/\s+/g, " ")}
-                            </span>
-                          ),
-                        },
-                        {
-                          title: "大小",
-                          dataIndex: "value",
-                          width: 70,
-                          align: "right",
-                          render: (v: string) => (
-                            <span className="font-mono text-content-faint">
-                              {new TextEncoder().encode(v).length} B
-                            </span>
-                          ),
-                        },
-                        {
-                          title: "操作",
-                          width: 110,
-                          render: (_: unknown, m: KafkaMessage) => (
-                            <div
-                              className="flex gap-1"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => copyText(m.value, "Value")}
-                                className="cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
-                              >
-                                复制
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openForward(m)}
-                                className="cursor-pointer rounded border border-line px-1.5 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
-                              >
-                                转发
-                              </button>
-                            </div>
-                          ),
-                        },
-                      ]}
-                    />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                     {messages.length > 0 && visibleMessages.length === 0 && (
                       <div className="py-6 text-center text-xs text-content-faint">
                         没有命中过滤条件的消息
+                      </div>
+                    )}
+                    {tailOn && !filter && visibleMessages.length === 0 && (
+                      <div className="py-6 text-center text-xs text-content-faint">
+                        实时接收中：等待新消息写入（SSE 推送）
                       </div>
                     )}
                     {messages.length === 0 && !tailOn && !scanRes && (
                       <div className="py-6 text-center text-xs text-content-faint">
                         该起点之后没有可读消息（可用「跳到时间点」或「实时
                         tail」继续观察）
+                      </div>
+                    )}
+                    </div>
+                    {messages.length > 0 && (
+                      <div className="mt-2 flex shrink-0 flex-wrap items-center gap-2 border-t border-line bg-surface-panel px-3 py-1.5 text-xs text-content-muted">
+                        <span className="shrink-0 whitespace-nowrap tabular-nums">
+                          共 {messages.length} 条
+                        </span>
+                        <div className="ml-auto flex gap-1">
+                          {msgOrder === "desc" ? (
+                            <>
+                              <Button
+                                size="small"
+                                variant="outlined"
+                                disabled={messages.length < 50 || !!scanRes}
+                                title="取比本页更早的 50 条"
+                                onClick={olderPage}
+                              >
+                                更早
+                              </Button>
+                              <Button
+                                size="small"
+                                variant="outlined"
+                                disabled={descBefore === 0 || !!scanRes}
+                                title="回到最新的一页"
+                                onClick={newestPage}
+                              >
+                                最新
+                              </Button>
+                            </>
+                          ) : (
+                            <>
+                              <Button
+                                size="small"
+                                variant="outlined"
+                                disabled={offset === 0 || tailOn || !!scanRes}
+                                onClick={prevPage}
+                              >
+                                上一页
+                              </Button>
+                              <Button
+                                size="small"
+                                variant="outlined"
+                                disabled={tailOn || !!scanRes}
+                                onClick={nextPage}
+                              >
+                                下一页
+                              </Button>
+                            </>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2029,23 +2047,47 @@ export default function KafkaPage() {
                           </span>
                         </div>
 
-                        {detailMsg.headers && detailMsg.headers.length > 0 && (
-                          <div>
-                            <div className="mb-1 text-content-faint">
-                              Headers
-                            </div>
-                            <div className="flex flex-wrap gap-1">
-                              {detailMsg.headers.map((h, hi) => (
-                                <span
-                                  key={hi}
-                                  className="rounded bg-surface-raised px-1.5 py-0.5 font-mono text-[11px] text-content-secondary"
-                                >
-                                  {h.key}: {h.value || "—"}
-                                </span>
-                              ))}
-                            </div>
+                        <div>
+                          <div className="mb-1 text-content-faint">
+                            Headers
+                            {detailMsg.headers &&
+                              detailMsg.headers.length > 0 && (
+                                <span>（{detailMsg.headers.length}）</span>
+                              )}
                           </div>
-                        )}
+                          {detailMsg.headers &&
+                          detailMsg.headers.length > 0 ? (
+                            <table className="w-full text-[11px]">
+                              <thead>
+                                <tr className="text-content-faint">
+                                  <th className="w-[40%] text-left font-normal">
+                                    Key
+                                  </th>
+                                  <th className="text-left font-normal">Value</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {detailMsg.headers.map((h, hi) => (
+                                  <tr
+                                    key={hi}
+                                    className="border-t border-line-subtle"
+                                  >
+                                    <td className="break-all py-1 pr-2 font-mono text-primary-light">
+                                      {h.key}
+                                    </td>
+                                    <td className="break-all py-1 font-mono text-content">
+                                      {h.value || "—"}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          ) : (
+                            <div className="text-[11px] text-content-faint">
+                              （无 Header）
+                            </div>
+                          )}
+                        </div>
 
                         <div>
                           <div className="mb-1 flex items-center">
