@@ -36,11 +36,17 @@ type FileInfo struct {
 type Manager struct {
 	mu      sync.RWMutex
 	clients map[string]*ssh.Client
+	// 运行状态采样的上一次快照：CPU 与网卡速率都要靠两次采样求差
+	statsMu sync.Mutex
+	stats   map[string]*rawSnapshot
 }
 
 // NewManager 构造 SSH 管理器。
 func NewManager() *Manager {
-	return &Manager{clients: map[string]*ssh.Client{}}
+	return &Manager{
+		clients: map[string]*ssh.Client{},
+		stats:   map[string]*rawSnapshot{},
+	}
 }
 
 const (
@@ -191,6 +197,31 @@ func (m *Manager) NewSession(cfg *conn.ConnConfig) (*ssh.Session, error) {
 		return nil, derr
 	}
 	return client.NewSession()
+}
+
+// ExecOutput 执行一条只读命令并返回标准输出（运行状态采样、进程列表用）。
+// 与 NewSession 共用同一份死连接重试策略。
+func (m *Manager) ExecOutput(cfg *conn.ConnConfig, cmd string) (string, error) {
+	client, err := m.getClient(cfg)
+	if err != nil {
+		return "", err
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		if !isConnBroken(err) {
+			return "", err
+		}
+		m.drop(cfg.ID, client)
+		if client, err = m.getClient(cfg); err != nil {
+			return "", err
+		}
+		if session, err = client.NewSession(); err != nil {
+			return "", err
+		}
+	}
+	defer session.Close()
+	out, err := session.Output(cmd)
+	return string(out), err
 }
 
 // ListFiles 列出目录内容。

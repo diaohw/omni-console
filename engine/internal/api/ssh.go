@@ -43,6 +43,54 @@ func (h *SSHHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/ssh/{id}/upload/finish", h.uploadFinish)
 	mux.HandleFunc("GET /api/ssh/{id}/download", h.download)
 	mux.HandleFunc("POST /api/ssh/{id}/download/to", h.downloadTo)
+	mux.HandleFunc("GET /api/ssh/{id}/stats", h.stats)
+	mux.HandleFunc("GET /api/ssh/{id}/procs", h.procs)
+	mux.HandleFunc("GET /api/ssh/{id}/sysinfo", h.sysinfo)
+}
+
+// stats 运行状态：CPU / 内存 / 交换 / 网卡速率 / 磁盘挂载点。
+func (h *SSHHandler) stats(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	st, err := h.mgr.CollectStats(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// procs 进程列表（按 CPU 倒序，最多 15 条）。
+func (h *SSHHandler) procs(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	list, err := h.mgr.ListProcs(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+// sysinfo 系统信息：操作系统 / 内核 / CPU 型号 / 内存交换明细 / 网卡累计流量 / 文件系统。
+func (h *SSHHandler) sysinfo(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	info, err := h.mgr.GetSysInfo(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (h *SSHHandler) files(w http.ResponseWriter, r *http.Request) {

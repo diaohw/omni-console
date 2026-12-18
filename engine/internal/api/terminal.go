@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/ssh"
@@ -97,6 +98,12 @@ func (h *TerminalHandler) terminal(w http.ResponseWriter, r *http.Request) {
 		_ = writeWSError(ws, err)
 		return
 	}
+	// 拨号 + pty + shell 全部就绪：告诉前端「这条会话真的连上了」。
+	// 前端据此才去拉 SFTP 目录和运行状态，否则拨号阶段并发的 REST 请求必然失败，
+	// 左侧列表和右侧面板会先闪一遍错误再恢复。
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"ready"}`)); err != nil {
+		return
+	}
 
 	// 转发远程输出（stdout + stderr）→ websocket
 	go pipeToWS(ws, stdout)
@@ -117,14 +124,33 @@ func (h *TerminalHandler) terminal(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeWSError 把建连/会话失败原因以错误帧下发后关闭连接。
+// writeWSError 把建连/会话失败原因以错误帧下发后正常关闭连接。
+//
+// 这里不能发完帧就直接 Close：前端 onopen 会先发一条 resize，后端此时正阻塞在
+// NewSession（最长等于拨号超时），接收缓冲里留着未读帧；直接关 TCP 会让内核回
+// RST，RST 会连带丢弃刚写出的错误帧，前端只能看到 error/1006 而拿不到原因。
+// 所以先把残留帧读空，再发 Close 控制帧，最后交给 defer ws.Close()。
 func writeWSError(ws *websocket.Conn, err error) error {
 	frame, _ := json.Marshal(errorFrame{
 		Type:    "error",
 		Fatal:   isFatalSSH(err),
 		Message: err.Error(),
 	})
-	return ws.WriteMessage(websocket.TextMessage, frame)
+	if werr := ws.WriteMessage(websocket.TextMessage, frame); werr != nil {
+		return werr
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	for {
+		if _, _, rerr := ws.ReadMessage(); rerr != nil {
+			break
+		}
+	}
+	_ = ws.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+		time.Now().Add(time.Second),
+	)
+	return nil
 }
 
 // isFatalSSH 判定是否为确定性失败：认证被拒、协议/密钥交换握手失败不会靠重试恢复；
