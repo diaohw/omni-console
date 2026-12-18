@@ -1,7 +1,7 @@
 import { toastError } from "../../lib/toast";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
-import { ChevronDown, Plus, RefreshCw, RotateCcw, Send, Trash2, X } from "lucide-react";
+import { Plus, RefreshCw, Send, Trash2, X } from "lucide-react";
 import {
   App,
   AutoComplete,
@@ -22,8 +22,6 @@ import {
   rmqGroups,
   rmqQueues,
   rmqPublish,
-  rmqStartBatch,
-  rmqCancelBatch,
   rmqCreateTopic,
   rmqDeleteTopic,
   rmqGroupStats,
@@ -37,7 +35,6 @@ import {
   type RmqQueryMessage,
   type RmqTraceStage,
 } from "../../api/rocketmq";
-import { type BatchJob, openBatchStream, awaitBatchTerminal } from "../../api/batch";
 
 type Row = Record<string, unknown>;
 
@@ -127,27 +124,6 @@ export default function RocketMQPage() {
   const [pubTag, setPubTag] = useState("");
   const [pubPayload, setPubPayload] = useState("");
   const [pubCount, setPubCount] = useState(1);
-  const [pubAdvOpen, setPubAdvOpen] = useState(false);
-  const [pubRate, setPubRate] = useState(0);
-
-  // 循环发送：定时器在前端，关页即停；开关只决定主按钮走不走循环
-  const [loopMode, setLoopMode] = useState(false);
-  const [loopCfg, setLoopCfg] = useState({
-    intervalSec: 5,
-    totalLimit: 1000,
-    maxRounds: 0,
-    failLimit: 5,
-  });
-  const [loopStat, setLoopStat] = useState({
-    running: false,
-    rounds: 0,
-    sent: 0,
-    failed: 0,
-    reason: "",
-  });
-  const [batchJob, setBatchJob] = useState<BatchJob | null>(null);
-  const [batchStarting, setBatchStarting] = useState(false);
-  const loopToken = useRef<{ stop: boolean } | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newTopic, setNewTopic] = useState("");
@@ -164,22 +140,6 @@ export default function RocketMQPage() {
     reloadTopics();
     rmqGroups(connId).then(setGroups).catch((e) => toastError(e));
   }, [connId, reloadTopics]);
-
-  // 页面卸载时停掉前端循环定时器（后端正在跑的那一轮仍会自然结束）
-  useEffect(() => {
-    return () => {
-      if (loopToken.current) loopToken.current.stop = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // 批量任务运行中经 SSE 推送进度；终态后流自动关闭
-  useEffect(() => {
-    if (!connId || !batchJob || batchJob.status !== "running") return;
-    const close = openBatchStream("rocketmq", connId, batchJob.id, setBatchJob);
-    return close;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId, batchJob?.id, batchJob?.status]);
 
   if (!connId || !conn) {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
@@ -265,121 +225,17 @@ export default function RocketMQPage() {
     setQueryPage(1);
   };
 
-  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-  const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-
-  const buildBatchReq = (count: number) => ({
-    topic: pubTopic.trim(),
-    tag: pubTag.trim(),
-    payload: pubPayload,
-    count,
-    rate: pubRate,
-  });
-
   const publish = () => {
     if (!pubTopic.trim() || !pubPayload.trim()) {
       message.warning("请输入主题与消息内容");
       return;
     }
-    rmqPublish(connId, pubTopic.trim(), pubTag.trim(), pubPayload, 1)
+    rmqPublish(connId, pubTopic.trim(), pubTag.trim(), pubPayload, pubCount)
       .then((r) => {
         message.success(`已发布 ${r.sent} 条`);
         setPubPayload("");
       })
       .catch((e) => toastError("发布失败", e));
-  };
-
-  // 启动一个后台批量投递任务，返回任务快照；失败返回 null。
-  const runBatch = async (): Promise<BatchJob | null> => {
-    if (!pubTopic.trim() || !pubPayload.trim()) {
-      message.warning("请输入主题与消息内容");
-      return null;
-    }
-    setBatchStarting(true);
-    try {
-      const job = await rmqStartBatch(connId, buildBatchReq(pubCount));
-      setBatchJob(job);
-      return job;
-    } catch (e) {
-      toastError("启动批量投递失败", e);
-      return null;
-    } finally {
-      setBatchStarting(false);
-    }
-  };
-
-  const stopLoop = () => {
-    if (loopToken.current) loopToken.current.stop = true;
-  };
-
-  // 循环发送：每轮投一个后台任务、SSE 等到结束、按终止条件决定是否进入下一轮。
-  // 定时器完全在前端，页面卸载/刷新即中止。
-  const runLoop = async () => {
-    if (!pubTopic.trim() || !pubPayload.trim()) {
-      message.warning("请输入主题与消息内容");
-      return;
-    }
-    const cfg = { ...loopCfg };
-    const token = { stop: false };
-    loopToken.current = token;
-    let rounds = 0;
-    let sent = 0;
-    let failed = 0;
-    let failStreak = 0;
-    setLoopStat({ running: true, rounds: 0, sent: 0, failed: 0, reason: "" });
-
-    while (!token.stop) {
-      const countThisRound = Math.max(
-        1,
-        Math.min(pubCount, Math.ceil((cfg.totalLimit - sent) / 1))
-      );
-      let cur: BatchJob;
-      try {
-        cur = await rmqStartBatch(connId, buildBatchReq(countThisRound));
-      } catch (e) {
-        failStreak += 1;
-        const msg = errText(e);
-        if (failStreak >= cfg.failLimit) {
-          setLoopStat({ running: false, rounds, sent, failed, reason: `连续 ${failStreak} 轮启动失败：${msg}` });
-          loopToken.current = null;
-          return;
-        }
-        setLoopStat({ running: true, rounds, sent, failed, reason: `本轮启动失败（${msg}），${cfg.intervalSec}s 后重试` });
-        await sleep(cfg.intervalSec * 1000);
-        continue;
-      }
-      setBatchJob(cur);
-      cur = await awaitBatchTerminal("rocketmq", connId, cur.id, setBatchJob);
-      if (token.stop) await rmqCancelBatch(connId, cur.id).catch((e: unknown) => toastError("取消失败", e));
-      rounds += 1;
-      sent += cur.sent;
-      failed += cur.failed;
-      failStreak =
-        cur.status === "error" || (cur.total > 0 && cur.failed >= cur.total)
-          ? failStreak + 1
-          : 0;
-
-      let reason = "";
-      if (token.stop) reason = "手动停止";
-      else if (sent >= cfg.totalLimit) reason = `达到总量上限 ${cfg.totalLimit} 条`;
-      else if (cfg.maxRounds > 0 && rounds >= cfg.maxRounds) reason = `达到轮次上限 ${cfg.maxRounds} 轮`;
-      else if (failStreak >= cfg.failLimit) reason = "连续轮次投递失败";
-
-      if (reason) {
-        setLoopStat({ running: false, rounds, sent, failed, reason });
-        loopToken.current = null;
-        message.info(`循环发送结束：${reason}`);
-        return;
-      }
-      setLoopStat({ running: true, rounds, sent, failed, reason: `下一轮将在 ${cfg.intervalSec}s 后开始` });
-
-      const until = Date.now() + cfg.intervalSec * 1000;
-      while (Date.now() < until && !token.stop) {
-        await sleep(200);
-      }
-    }
-    setLoopStat((s) => ({ ...s, running: false, reason: "手动停止" }));
-    loopToken.current = null;
   };
 
   const openCreate = () => {
@@ -964,277 +820,35 @@ export default function RocketMQPage() {
               key: "publish",
               label: "发布消息",
               children: (
-                <div className="max-w-3xl space-y-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium text-content">发布消息</span>
-                    <span className="text-[11px] text-content-faint">向 RocketMQ 主题投递消息，Tag 可选</span>
+                <div className="max-w-xl space-y-3">
+                  <AutoComplete
+                    style={{ width: "100%" }}
+                    placeholder="选择或输入主题名"
+                    value={pubTopic}
+                    options={topicOptions.map((t) => ({ value: t }))}
+                    onChange={setPubTopic}
+                    filterOption={(input, opt) =>
+                      String(opt?.value ?? "").toLowerCase().includes(input.toLowerCase())
+                    }
+                  />
+                  <Input
+                    value={pubTag}
+                    onChange={(e) => setPubTag(e.target.value)}
+                    placeholder="Tag（可选）"
+                  />
+                  <Input.TextArea
+                    value={pubPayload}
+                    onChange={(e) => setPubPayload(e.target.value)}
+                    placeholder="消息内容"
+                    autoSize={{ minRows: 4, maxRows: 12 }}
+                  />
+                  <div className="flex items-center gap-3">
+                    <span className="text-sm text-content-muted">发送条数</span>
+                    <InputNumber min={1} max={1000} value={pubCount} onChange={(v) => setPubCount(v ?? 1)} />
                   </div>
-
-                  <div className="max-w-3xl space-y-2.5 rounded-lg border border-line-subtle bg-surface-panel p-3">
-                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-[minmax(0,1fr)_240px]">
-                      <div>
-                        <div className="mb-1 flex items-center gap-2 text-xs text-content-muted">
-                          主题 <span className="text-danger">*</span>
-                        </div>
-                        <AutoComplete
-                          style={{ width: "100%" }}
-                          placeholder="选择或输入主题名"
-                          value={pubTopic}
-                          options={topicOptions.map((t) => ({ value: t }))}
-                          onChange={setPubTopic}
-                          filterOption={(input, opt) =>
-                            String(opt?.value ?? "").toLowerCase().includes(input.toLowerCase())
-                          }
-                        />
-                      </div>
-                      <div>
-                        <div className="mb-1 text-xs text-content-muted">Tag（可选）</div>
-                        <Input
-                          value={pubTag}
-                          onChange={(e) => setPubTag(e.target.value)}
-                          placeholder="Tag"
-                        />
-                      </div>
-                    </div>
-
-                    <div
-                      onKeyDown={(e) => {
-                        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                          e.preventDefault();
-                          if (pubAdvOpen) {
-                            if (batchJob?.status === "running") return;
-                            runBatch();
-                          } else {
-                            publish();
-                          }
-                        }
-                      }}
-                    >
-                      <div className="mb-1 flex items-center gap-2 text-xs text-content-muted">
-                        消息内容 <span className="text-danger">*</span>
-                        <span className="ml-auto text-[10px] text-content-faint">
-                          {pubPayload.length} 字符 · Ctrl+Enter {pubAdvOpen ? "投递" : "发布"}
-                        </span>
-                      </div>
-                      <Input.TextArea
-                        value={pubPayload}
-                        onChange={(e) => setPubPayload(e.target.value)}
-                        onKeyDown={(e) => {
-                          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                            e.preventDefault();
-                            if (pubAdvOpen) {
-                              if (batchJob?.status === "running") return;
-                              runBatch();
-                            } else {
-                              publish();
-                            }
-                          }
-                        }}
-                        placeholder="消息内容"
-                        autoSize={{ minRows: 8, maxRows: 18 }}
-                        className="font-mono"
-                      />
-                      {pubAdvOpen && (
-                        <div className="mt-1 text-[10px] text-content-faint">
-                          批量投递时这条内容作为模板，可用{" "}
-                          {"{{seq}} {{uuid}} {{ts}} {{target}}"} 占位符；留空将投递空内容
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="relative flex items-center justify-center py-1">
-                      <div className="absolute inset-x-0 top-1/2 h-px bg-line-subtle" />
-                      <button
-                        type="button"
-                        title="高级设置"
-                        onClick={() => setPubAdvOpen((o) => !o)}
-                        className={`relative z-10 flex cursor-pointer items-center gap-1 rounded-full border bg-surface-panel px-2.5 py-[3px] text-[11px] shadow-sm transition-colors ${
-                          pubAdvOpen
-                            ? "border-primary/40 text-primary"
-                            : "border-line text-content-muted hover:border-primary/40 hover:text-primary"
-                        }`}
-                      >
-                        高级设置
-                        <ChevronDown className={`h-3 w-3 transition-transform ${pubAdvOpen ? "rotate-180" : ""}`} />
-                      </button>
-                    </div>
-
-                    {pubAdvOpen && (
-                      <div className="space-y-2.5 rounded border border-line-subtle bg-surface-raised p-2">
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <div className="mb-1 text-xs text-content-muted">投递条数</div>
-                            <InputNumber
-                              min={1}
-                              max={5000}
-                              value={pubCount}
-                              onChange={(v) => setPubCount(v ?? 1)}
-                              style={{ width: "100%" }}
-                            />
-                          </div>
-                          <div>
-                            <div className="mb-1 text-xs text-content-muted">速率（条/秒，0 不限）</div>
-                            <InputNumber
-                              min={0}
-                              max={5000}
-                              value={pubRate}
-                              onChange={(v) => setPubRate(v ?? 0)}
-                              style={{ width: "100%" }}
-                            />
-                          </div>
-                        </div>
-
-                        {/* 循环发送：定时器在前端，关页面即停；开关只决定下方主按钮走不走循环 */}
-                        <div className="rounded border border-line-subtle">
-                          <div className="flex items-center gap-1.5 px-2 pb-0.5 pt-1.5 text-[11px] text-content-muted">
-                            <label className="flex cursor-pointer items-center gap-1.5">
-                              <input
-                                type="checkbox"
-                                checked={loopMode}
-                                disabled={loopStat.running}
-                                onChange={(e) => setLoopMode(e.target.checked)}
-                              />
-                              循环发送
-                            </label>
-                            <span className="text-[10px] text-content-faint">
-                              定时器在前端，关闭或刷新本页即停
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2 px-2 pt-1">
-                            <div>
-                              <div className="mb-1 text-[10px] text-content-faint">间隔（秒）</div>
-                              <InputNumber
-                                min={1}
-                                max={3600}
-                                value={loopCfg.intervalSec}
-                                disabled={loopStat.running}
-                                onChange={(v) => setLoopCfg({ ...loopCfg, intervalSec: v ?? 5 })}
-                                style={{ width: "100%" }}
-                              />
-                            </div>
-                            <div>
-                              <div className="mb-1 text-[10px] text-content-faint">总量上限（条）</div>
-                              <InputNumber
-                                min={1}
-                                max={2000000}
-                                value={loopCfg.totalLimit}
-                                disabled={loopStat.running}
-                                onChange={(v) => setLoopCfg({ ...loopCfg, totalLimit: v ?? 1000 })}
-                                style={{ width: "100%" }}
-                              />
-                            </div>
-                            <div>
-                              <div className="mb-1 text-[10px] text-content-faint">最大轮次（0 不限）</div>
-                              <InputNumber
-                                min={0}
-                                max={100000}
-                                value={loopCfg.maxRounds}
-                                disabled={loopStat.running}
-                                onChange={(v) => setLoopCfg({ ...loopCfg, maxRounds: v ?? 0 })}
-                                style={{ width: "100%" }}
-                              />
-                            </div>
-                            <div>
-                              <div className="mb-1 text-[10px] text-content-faint">连续失败即止</div>
-                              <InputNumber
-                                min={1}
-                                max={100}
-                                value={loopCfg.failLimit}
-                                disabled={loopStat.running}
-                                onChange={(v) => setLoopCfg({ ...loopCfg, failLimit: v ?? 5 })}
-                                style={{ width: "100%" }}
-                              />
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2 px-2 pb-2 pt-1.5">
-                            {loopStat.rounds > 0 || loopStat.running || loopStat.reason ? (
-                              <span className="text-[10px] text-content-muted">
-                                第 {loopStat.rounds} 轮 ｜ 已发 {loopStat.sent} 条
-                                {loopStat.failed > 0 && (
-                                  <span className="text-danger">（失败 {loopStat.failed}）</span>
-                                )}
-                                {loopStat.reason && (
-                                  <span className="text-content-faint"> ｜ {loopStat.reason}</span>
-                                )}
-                              </span>
-                            ) : (
-                              <span className="text-[10px] text-content-faint">
-                                每轮按上方参数发一次，达到任一条件即停止
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                      {pubAdvOpen ? (
-                        <>
-                          {loopStat.running ? (
-                            <Button variant="outlined" danger onClick={stopLoop}>
-                              停止循环
-                            </Button>
-                          ) : batchJob?.status === "running" ? (
-                            <Button
-                              variant="outlined"
-                              danger
-                              onClick={() =>
-                                rmqCancelBatch(connId, batchJob.id).catch((e) =>
-                                  toastError("取消失败", e)
-                                )
-                              }
-                            >
-                              取消
-                            </Button>
-                          ) : (
-                            <Button
-                              type="primary"
-                              icon={loopMode ? <RotateCcw className="h-4 w-4" /> : <Send className="h-4 w-4" />}
-                              loading={batchStarting}
-                              disabled={!pubTopic.trim() || !pubPayload.trim()}
-                              onClick={loopMode ? runLoop : runBatch}
-                            >
-                              {loopMode ? "开始循环投递" : "批量投递"}
-                            </Button>
-                          )}
-                        </>
-                      ) : (
-                        <Button
-                          type="primary"
-                          icon={<Send className="h-4 w-4" />}
-                          onClick={publish}
-                          disabled={!pubTopic.trim() || !pubPayload.trim()}
-                        >
-                          发布
-                        </Button>
-                      )}
-                      <Button
-                        variant="outlined"
-                        disabled={!pubTopic && !pubPayload}
-                        onClick={() => {
-                          setPubTopic("");
-                          setPubTag("");
-                          setPubPayload("");
-                          setPubCount(1);
-                          setPubRate(0);
-                          setLoopMode(false);
-                        }}
-                      >
-                        清空
-                      </Button>
-                      <span className="ml-auto text-[11px] text-content-faint">
-                        {!pubTopic.trim() || !pubPayload.trim()
-                          ? "先填写主题与消息内容"
-                          : batchJob?.status === "running"
-                            ? `投递中：已发 ${batchJob.sent} / ${batchJob.total} 条`
-                            : pubAdvOpen
-                              ? loopMode
-                                ? `每轮 ${pubCount} 条，间隔 ${loopCfg.intervalSec}s，上限 ${loopCfg.totalLimit} 条${loopCfg.maxRounds > 0 ? ` / ${loopCfg.maxRounds} 轮` : ""}`
-                                : `将投递 ${pubCount} 条（单次上限 5000 条）`
-                              : "将发布 1 条消息"}
-                      </span>
-                    </div>
-                  </div>
+                  <Button type="primary" icon={<Send className="h-4 w-4" />} onClick={publish}>
+                    发布
+                  </Button>
                 </div>
               ),
             },

@@ -1,5 +1,4 @@
 import { http } from "./client";
-import type { BatchJob } from "./batch";
 
 type Row = Record<string, unknown>;
 
@@ -199,29 +198,4 @@ export async function rmqPublish(
     count,
   });
   return data;
-}
-
-export interface RmqBatchReq {
-  topic: string;
-  tag: string;
-  payload: string;
-  count: number;
-  rate?: number;
-}
-
-/** 启动后台批量投递任务，立即返回任务快照。 */
-export async function rmqStartBatch(id: string, req: RmqBatchReq): Promise<BatchJob> {
-  const { data } = await http.post<BatchJob>(`/rocketmq/${id}/publish/batch`, req);
-  return data;
-}
-
-/** 取批量任务快照。 */
-export async function rmqGetBatch(id: string, job: string): Promise<BatchJob> {
-  const { data } = await http.get<BatchJob>(`/rocketmq/${id}/publish/batch/${job}`);
-  return data;
-}
-
-/** 取消批量任务。 */
-export async function rmqCancelBatch(id: string, job: string): Promise<void> {
-  await http.post(`/rocketmq/${id}/publish/batch/${job}/cancel`);
 }

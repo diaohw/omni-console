@@ -17,7 +17,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"omni-console/engine/internal/batchjob"
 	"omni-console/engine/internal/conn"
 )
 
@@ -27,12 +26,11 @@ func init() { rmq.EnableSsl = false }
 // Manager RocketMQ 管理器。
 type Manager struct {
 	tunnel func(cfg *conn.ConnConfig, target string) (string, error)
-	jobs   *batchjob.Manager
 }
 
 // NewManager 构造 RocketMQ 管理器。tunnel 为可选 SSH 隧道函数（当前 SDK 暂未透传）。
 func NewManager(tunnel func(cfg *conn.ConnConfig, target string) (string, error)) *Manager {
-	return &Manager{tunnel: tunnel, jobs: batchjob.NewManager()}
+	return &Manager{tunnel: tunnel}
 }
 
 // configOf 按连接配置组装 SDK Config：Endpoint 为 5.x 代理（proxy）gRPC 接入点，
@@ -234,72 +232,32 @@ func (m *Manager) Queues(ctx context.Context, cfg *conn.ConnConfig, topic string
 	return out, nil
 }
 
-// publishOne 临时起一个 Producer 向主题发一条消息，tag 可选。
-// 批量任务逐条投递时复用该路径；单条快发也走这里。
-func (m *Manager) publishOne(ctx context.Context, cfg *conn.ConnConfig, topic, tag, payload string) error {
-	p, err := rmq.NewProducer(configOf(cfg), rmq.WithTopics(topic))
-	if err != nil {
-		return err
-	}
-	if err := p.Start(); err != nil {
-		return err
-	}
-	defer p.GracefulStop()
-
-	msg := &rmq.Message{Topic: topic, Body: []byte(payload)}
-	if tag != "" {
-		msg.SetTag(tag)
-	}
-	_, err = p.Send(ctx, msg)
-	return err
-}
-
 // Publish 向指定主题发布 count 条消息，tag 可选；count<=0 时按 1 条处理。
 func (m *Manager) Publish(ctx context.Context, cfg *conn.ConnConfig, topic, tag, payload string, count int) (int, error) {
 	if count <= 0 {
 		count = 1
 	}
+	p, err := rmq.NewProducer(configOf(cfg), rmq.WithTopics(topic))
+	if err != nil {
+		return 0, err
+	}
+	if err := p.Start(); err != nil {
+		return 0, err
+	}
+	defer p.GracefulStop()
+
 	sent := 0
 	for i := 0; i < count; i++ {
-		if err := m.publishOne(ctx, cfg, topic, tag, payload); err != nil {
+		msg := &rmq.Message{Topic: topic, Body: []byte(payload)}
+		if tag != "" {
+			msg.SetTag(tag)
+		}
+		if _, err := p.Send(ctx, msg); err != nil {
 			return sent, err
 		}
 		sent++
 	}
 	return sent, nil
-}
-
-// BatchRequest 批量投递请求。
-type BatchRequest struct {
-	Topic   string `json:"topic"`
-	Tag     string `json:"tag"`
-	Payload string `json:"payload"`
-	Count   int    `json:"count"`
-	Rate    int    `json:"rate"`
-}
-
-// StartBatch 启动一个后台批量投递任务，立即返回任务快照。
-func (m *Manager) StartBatch(cfg *conn.ConnConfig, req BatchRequest) (*batchjob.Job, error) {
-	return m.jobs.Start(cfg, "rocketmq", batchjob.StartRequest{
-		Targets: []string{req.Topic},
-		Count:   req.Count,
-		Rate:    req.Rate,
-		Pub: func(ctx context.Context, seq int64, target string) error {
-			body := batchjob.Expand(req.Payload, seq, target)
-			return m.publishOne(ctx, cfg, req.Topic, req.Tag, body)
-		},
-	})
-}
-
-// BatchOf 取批量任务快照。
-func (m *Manager) BatchOf(jobID string) (*batchjob.Job, error) { return m.jobs.Of(jobID) }
-
-// CancelBatch 取消批量任务。
-func (m *Manager) CancelBatch(jobID string) error { return m.jobs.Cancel(jobID) }
-
-// WatchBatch 订阅批量任务进度快照。
-func (m *Manager) WatchBatch(jobID string) (*batchjob.Job, <-chan *batchjob.Job, func()) {
-	return m.jobs.Watch(jobID)
 }
 
 // Browse 用简易消费者订阅指定主题并拉取一批新消息。只读浏览不 Ack，避免提交真实消费位点。
