@@ -129,7 +129,7 @@ func (m *Manager) Of(jobID string) (*Job, error) {
 	job, ok := m.jobs[jobID]
 	m.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("%s: 找不到批量投递任务 %s", job.Kind, jobID)
+		return nil, fmt.Errorf("找不到批量投递任务 %s", jobID)
 	}
 	return job.Snapshot(), nil
 }
