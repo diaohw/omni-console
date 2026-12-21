@@ -1,5 +1,5 @@
-// Package app 统一引擎初始化与启动逻辑，桌面端（cmd/sidecar）与 Web 端（cmd/server）
-// 共用同一套模式语义：standalone 单机免登录、cluster 集群需登录。
+// Package app 统一引擎初始化与启动逻辑，桌面端（cmd/sidecar）、Web 端（cmd/server）
+// 与仅后端入口（cmd/backend）共用同一套模式语义：standalone 单机免登录、cluster 集群需登录。
 package app
 
 import (
@@ -37,9 +37,21 @@ import (
 	zkx "omni-console/engine/internal/zookeeper"
 )
 
+// Options 入口级启动选项（只影响对外形态，不影响业务逻辑）。
+type Options struct {
+	// DisableWeb 不托管内嵌前端（internal/web/dist），只暴露 /api、/ws 与 /healthz。
+	// cmd/backend 用它启动纯后端进程（前后端分离调试，或只调 API）。
+	DisableWeb bool
+}
+
 // Run 按配置初始化引擎（存储、能力域、连接服务、HTTP API）并阻塞启动。
 // mode 只有两种：standalone（单机，免登录）与 cluster（集群，需登录）。
 func Run(cfg *config.Config) error {
+	return RunWithOptions(cfg, Options{})
+}
+
+// RunWithOptions 同 Run，额外接受入口级选项（例如仅后端模式不托管前端）。
+func RunWithOptions(cfg *config.Config, opts Options) error {
 	mode := config.NormalizeMode(cfg.Mode)
 	if !config.ValidMode(mode) {
 		return fmt.Errorf("不支持的部署模式 %q：只支持 standalone（单机）或 cluster（集群）", cfg.Mode)
@@ -172,8 +184,11 @@ func Run(cfg *config.Config) error {
 		handler = withAuth(authSvc, handler)
 	}
 
-	// 同域托管前端（已 embed dist 时）：/api/* 走后端，其余交给 SPA
-	if web.Enabled() {
+	// 同域托管前端（已 embed dist 时）：/api/* 走后端，其余交给 SPA。
+	// cmd/backend 传 DisableWeb 时跳过，只保留 API 路由（其余路径由 mux 返回 404）。
+	if opts.DisableWeb {
+		log.Printf("[omni-engine] 仅后端模式：不托管前端静态资源，只提供 /api、/ws、/healthz")
+	} else if web.Enabled() {
 		if spa, spaErr := web.Handler(); spaErr == nil {
 			apiHandler := handler
 			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

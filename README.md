@@ -105,6 +105,14 @@ Go 核心引擎（同一份二进制，两种运行模式）
 
 桌面端与 Web 单机是同一个模式（`standalone`），区别只在入口：`cmd/sidecar` 额外把默认端口固定为 `127.0.0.1:18000` 并用本机 SQLite，供 Tauri 壳内嵌。
 
+另有 `cmd/backend`：仅启动后端（只提供 `/api`、`/ws`、`/healthz`，不托管内嵌前端），用于前后端分离调试或只调接口的场景：
+
+```
+cd engine
+go run ./cmd/backend -mode standalone -addr 127.0.0.1:18000
+# 想连内嵌 dist 也不打进二进制：go run -tags nodist ./cmd/backend
+```
+
 ## 快速开始
 
 ### 一键启动（源码直跑，不用手动 go build）
