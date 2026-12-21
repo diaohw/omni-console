@@ -1,6 +1,6 @@
 ﻿# Omni Console 源码直跑：引擎走 go run（不产出 bin 文件），前端走 vite dev。
 #
-# 用法（任意目录；仓库根 startup.bat 与全局命令 omni 都转发到这里）：
+# 用法（任意目录；scripts\startup.bat 与全局命令 omni 都转发到这里）：
 #   .\scripts\dev.ps1             # 启动（默认 start）
 #   .\scripts\dev.ps1 restart     # 重启：改完 Go 代码用它，无需手动 go build
 #   .\scripts\dev.ps1 stop        # 停止引擎 + 前端

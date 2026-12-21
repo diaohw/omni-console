@@ -18,7 +18,7 @@ services:
   omni-console:
     build:
       context: ../..
-      dockerfile: Dockerfile
+      dockerfile: deploy/docker/Dockerfile
       args:
         # 网络受限时换成镜像站：https://registry.npmmirror.com / https://goproxy.cn,direct
         NPM_REGISTRY: https://registry.npmjs.org

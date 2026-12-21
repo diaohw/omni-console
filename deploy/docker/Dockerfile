@@ -5,8 +5,8 @@
 #   前端构建产物通过 //go:embed 打进 Go 二进制，运行时只有「一个进程 + 一个端口」，
 #   不需要 nginx，也不存在前后端分域/跨域的配置问题。
 #
-# 构建（在仓库根执行）：
-#   docker build -t omni-console:0.7.0 .
+# 构建（在仓库根执行；本文件位于 deploy/docker/，构建上下文仍是仓库根）：
+#   docker build -f deploy/docker/Dockerfile -t omni-console:0.7.0 .
 #
 # 运行：
 #   docker run -d --name omni-console -p 18000:18000 \

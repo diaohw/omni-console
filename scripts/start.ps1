@@ -4,10 +4,10 @@
 # 库没起好时引擎会启动失败，下面会打印 engine.err 的尾部，前端照常起来。
 #
 # 用法：
-#   .\start.cmd                       双击（等价于下面第一条）
+#   .\scripts\start.cmd               双击（等价于下面第一条）
 #   powershell -ExecutionPolicy Bypass -File scripts\start.ps1
 #   .\scripts\start.ps1 -Restart      先结束占用端口的旧进程再启动
-#   .\stop.cmd                        停止（等价于 scripts\stop.ps1）
+#   .\scripts\stop.cmd                停止（等价于 scripts\stop.ps1）
 #   .\scripts\start.ps1 -NoBrowser    启动后不自动打开浏览器
 #
 # 日志：logs\engine.out / engine.err / vite.out / vite.err
@@ -74,7 +74,7 @@ function Show-Tail([string]$Path, [string]$Label) {
 }
 
 # ---------- 停止 ----------
-# 停止逻辑单独放在 stop.ps1（双击入口 stop.cmd），这里只做转发，
+# 停止逻辑单独放在 stop.ps1（双击入口 scripts\stop.cmd），这里只做转发，
 # 免得两处各维护一份收尾流程。
 if ($Stop) {
     & (Join-Path $PSScriptRoot "stop.ps1") -EnginePort $EnginePort -WebPort $WebPort
@@ -174,7 +174,7 @@ if ($engineOk) {
     Write-Host "    引擎   未就绪 — 看 logs\engine.err" -ForegroundColor Red
 }
 Write-Host "    日志   $LogDir"
-Write-Host "    停止   .\stop.cmd"
+Write-Host "    停止   .\scripts\stop.cmd"
 
 if (-not $NoBrowser) { Start-Process "http://localhost:$WebPort/" }
 if (-not $engineOk) { exit 1 }

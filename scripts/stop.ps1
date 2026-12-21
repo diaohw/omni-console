@@ -3,7 +3,7 @@
 # 只管这两个进程。WSL、WSL 里的数据库一概不碰（要停库自己 wsl --shutdown）。
 #
 # 用法：
-#   .\stop.cmd                                          双击（等价于下面第一条）
+#   .\scripts\stop.cmd                                  双击（等价于下面第一条）
 #   powershell -ExecutionPolicy Bypass -File scripts\stop.ps1
 #   .\scripts\stop.ps1 -EnginePort 18001 -WebPort 5175  端口不是默认值时指定
 #   .\scripts\stop.ps1 -DryRun                          只列出会被结束的进程，不动手

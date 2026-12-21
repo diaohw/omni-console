@@ -16,13 +16,13 @@
 ## 快速开始
 
 ```bash
-# 1. 构建（仓库根目录）
-docker build -t omni-console:0.7.2 \
+# 1. 构建（仓库根目录；Dockerfile 在 deploy/docker/ 下）
+docker build -f deploy/docker/Dockerfile -t omni-console:0.7.2 \
   --build-arg ADMIN_USER=admin \
   --build-arg ADMIN_PASSWORD='ChangeMe#2026' .
 
 # 国内网络建议加镜像站，否则 npm / go 拉依赖会很慢
-docker build -t omni-console:0.7.2 \
+docker build -f deploy/docker/Dockerfile -t omni-console:0.7.2 \
   --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
   --build-arg GOPROXY=https://goproxy.cn,direct \
   --build-arg ADMIN_PASSWORD='ChangeMe#2026' .
@@ -53,7 +53,7 @@ docker compose up -d --build
 
 ```bash
 docker buildx create --use --name omni-builder   # 一次性；Docker Desktop 自带，可跳过
-docker buildx build --platform linux/amd64,linux/arm64 \
+docker buildx build -f deploy/docker/Dockerfile --platform linux/amd64,linux/arm64 \
   --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
   --build-arg GOPROXY=https://goproxy.cn,direct \
   --build-arg ADMIN_PASSWORD='ChangeMe#2026' \
@@ -61,7 +61,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 ```
 
 - 两个构建阶段固定在 `--platform=$BUILDPLATFORM`，运行时层同样在构建平台上装配好再 `COPY` 过去（证书、时区、账户都是数据），Go 用 `TARGETARCH` 交叉编译，所以**整个多架构构建不需要 QEMU**：普通 amd64 机器就能直接产出 arm64 镜像（已实测 `arch=arm64` 产物）。
-- 只在本机用就直接 `docker build -t omni-console:0.7.2 .`，默认 amd64。
+- 只在本机用就直接 `docker build -f deploy/docker/Dockerfile -t omni-console:0.7.2 .`，默认 amd64。
 - 多架构产物必须 `--push` 到 registry（或 `--output type=oci`）；`--load` 只能装单个架构进本地镜像库。
 - 在 amd64 机器上 `--platform linux/arm64 --load` 能构建出 arm64 镜像，但**跑不起来**（exec format error）：运行需要 ARM 机器或 qemu binfmt，这和“能不能构建”是两件事。
 - 不需要 `windows/amd64` 容器镜像：Windows 上跑的就是 Docker Desktop 的 Linux 容器，同一个镜像直接可用。
