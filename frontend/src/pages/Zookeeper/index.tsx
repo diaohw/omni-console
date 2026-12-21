@@ -1,5 +1,7 @@
 import { toastError } from "../../lib/toast";
-import { useState } from "react";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
+import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { FolderTree, FileText, ChevronRight, ChevronDown, Plus, Trash2, Save } from "lucide-react";
 import { App, Button, Input, Modal, Tag } from "antd";
@@ -19,9 +21,33 @@ export default function ZookeeperPage() {
   const [editData, setEditData] = useState("");
   const [createVisible, setCreateVisible] = useState(false);
   const [createName, setCreateName] = useState("");
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
+
+  const reloadAll = () => {
+    if (!connId) return;
+    listChildren(connId, "/").catch((e) => {
+      if (isOfflineError(e)) setOffline(true);
+    });
+  };
+
+  useEffect(() => {
+    setOffline(false);
+    reloadAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connId]);
 
   if (!connId || !conn) {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={reloadAll} />
+      </div>
+    );
   }
 
   const select = (path: string) => {

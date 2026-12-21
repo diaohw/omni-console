@@ -1,4 +1,6 @@
 import { errText, toastError } from "../../lib/toast";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import Editor from "@monaco-editor/react";
@@ -173,6 +175,20 @@ export default function SqlWorkbenchPage() {
   );
   // 当前模式（PG schema）：只影响补全与树过滤，不改连接 search_path
   const [currentSchema, setCurrentSchema] = useState("");
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
+
+  const probe = useCallback(() => {
+    if (!connId) return;
+    listDatabases(connId).catch((e) => {
+      if (isOfflineError(e)) setOffline(true);
+    });
+  }, [connId]);
+
+  useEffect(() => {
+    setOffline(false);
+    probe();
+  }, [connId, probe]);
 
   // ---- 对象 tab（浏览数据 / 设计表），与查询 tab 并列 ----
   interface ObjTab {
@@ -293,6 +309,14 @@ export default function SqlWorkbenchPage() {
     return (
       <div className="p-8 text-sm text-content-muted">
         连接不存在或未配置，请先在「连接管理」中创建连接
+      </div>
+    );
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnOffline onRetry={probe} />
       </div>
     );
   }

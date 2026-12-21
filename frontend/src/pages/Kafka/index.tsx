@@ -1,4 +1,6 @@
 import { toastError, errText } from "../../lib/toast";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import {
@@ -184,6 +186,8 @@ export default function KafkaPage() {
   // 否则 broker 不可达时左栏只会一直空白，看起来像「卡住」。
   const [loadingMeta, setLoadingMeta] = useState(false);
   const [metaError, setMetaError] = useState("");
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
 
   // 新建主题
   const [createOpen, setCreateOpen] = useState(false);
@@ -323,6 +327,7 @@ export default function KafkaPage() {
     setDetailMsg(null);
     setLoadingMeta(true);
     setMetaError("");
+    setOffline(false);
     Promise.allSettled([
       listTopics(connId),
       listGroups(connId),
@@ -351,11 +356,15 @@ export default function KafkaPage() {
         // 客户端列表依赖 DescribeGroups 权限，部分集群会拒绝，不占主要错误位
         setMembers([]);
       }
+      const rejected = [t, g, c].filter(
+        (x) => x.status === "rejected"
+      ) as PromiseRejectedResult[];
+      const offlineHit = rejected.some((x) => isOfflineError(x.reason));
+      if (offlineHit) setOffline(true);
       setMetaError(errors.join("\n"));
       setLoadingMeta(false);
-      if (errors.length) {
-        const first = [t, g, c].find((x) => x.status === "rejected") as
-          PromiseRejectedResult | undefined;
+      if (errors.length && !offlineHit) {
+        const first = rejected[0];
         toastError("读取 Kafka 元数据失败", first?.reason);
       }
     });
@@ -680,6 +689,15 @@ export default function KafkaPage() {
   if (!connId || !conn) {
     return (
       <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>
+    );
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={load} />
+      </div>
     );
   }
 

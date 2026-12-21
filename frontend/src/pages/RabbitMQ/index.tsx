@@ -34,6 +34,8 @@ import ConnBar from "../../components/ui/ConnBar";
 import StatTile from "../../components/ui/StatTile";
 import Pager from "../../components/domain/Pager";
 import { toastError } from "../../lib/toast";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
 import { cn } from "../../lib/cn";
 import { rmq, type RmqRow } from "../../api/rabbitmq";
 import { type BatchJob, openBatchStream, awaitBatchTerminal } from "../../api/batch";
@@ -192,6 +194,8 @@ export default function RabbitMQPage() {
   const [vhostFilter, setVhostFilter] = useState("");
   const [tab, setTab] = useState("overview");
   const [loading, setLoading] = useState(false);
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
 
   // 由当前叶子页签反推所属分组；程序化跳转（如队列→发布）时分组自动跟随
   const activeGroup = TAB_GROUPS.find((g) => g.tabs.includes(tab)) ?? TAB_GROUPS[0];
@@ -284,6 +288,7 @@ export default function RabbitMQPage() {
 
   const loadAll = useCallback(async () => {
     if (!connId) return;
+    setOffline(false);
     setLoading(true);
     try {
       const [ov, conns, chans, vhs, exs, qs, bds, usrs, perms, pols, prms, gprms, tps, ops, uls, vls] = await Promise.all([
@@ -321,7 +326,8 @@ export default function RabbitMQPage() {
       setUserLimits(uls);
       setVhostLimits(vls);
     } catch (e) {
-      toastError("加载 RabbitMQ 数据失败", e);
+      if (isOfflineError(e)) setOffline(true);
+      else toastError("加载 RabbitMQ 数据失败", e);
     } finally {
       setLoading(false);
     }
@@ -372,6 +378,15 @@ export default function RabbitMQPage() {
 
   if (!connId || !conn) {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={loadAll} />
+      </div>
+    );
   }
 
   // ---------- 概览统计 ----------

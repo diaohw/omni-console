@@ -1,4 +1,6 @@
 import { toastError } from "../../lib/toast";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import Editor from "@monaco-editor/react";
@@ -8,6 +10,7 @@ import { useConnectionStore } from "../../stores/connectionStore";
 import { useThemeStore } from "../../stores/themeStore";
 import { onPrefChange, prefGet, PREF_KEYS, setPref } from "../../stores/prefsStore";
 import DomainLayout from "../../components/domain/DomainLayout";
+import ConnBar from "../../components/ui/ConnBar";
 import JsonDocWorkbench, { docColumns } from "../../components/domain/JsonDocWorkbench";
 import ColumnPicker, { useColumnChoice } from "../../components/domain/ColumnPicker";
 import Pager from "../../components/domain/Pager";
@@ -78,6 +81,8 @@ export default function MongoPage() {
   const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
   const [databases, setDatabases] = useState<string[]>([]);
   const [collections, setCollections] = useState<string[]>([]);
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
   const [selectedDb, setSelectedDb] = useState("");
   const [selectedColl, setSelectedColl] = useState("");
   /** JSON 模式下手写的 filter */
@@ -112,13 +117,20 @@ export default function MongoPage() {
     setPref(PREF_KEYS.mongoCondCollapsed, v ? "1" : "0");
   };
 
-  useEffect(() => {
-    if (connId) {
-      listMongoDatabases(connId)
-        .then(setDatabases)
-        .catch((e) => toastError("加载数据库失败", e));
-    }
+  const loadDbs = useCallback(() => {
+    if (!connId) return;
+    listMongoDatabases(connId)
+      .then(setDatabases)
+      .catch((e) => {
+        if (isOfflineError(e)) setOffline(true);
+        else toastError("加载数据库失败", e);
+      });
   }, [connId]);
+
+  useEffect(() => {
+    setOffline(false);
+    loadDbs();
+  }, [connId, loadDbs]);
 
   const condFilter = useMemo(() => buildMongoFilter(rows, logic), [rows, logic]);
   const condFilterText = useMemo(() => JSON.stringify(condFilter), [condFilter]);
@@ -199,6 +211,15 @@ export default function MongoPage() {
 
   if (!connId || !conn) {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={loadDbs} />
+      </div>
+    );
   }
 
   const ready = Boolean(selectedDb && selectedColl);

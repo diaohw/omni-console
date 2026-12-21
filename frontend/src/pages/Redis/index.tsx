@@ -1,4 +1,6 @@
 import { toastError } from "../../lib/toast";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import {
@@ -135,6 +137,8 @@ export default function RedisPage() {
   const { message, modal } = App.useApp();
   const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
   const [dbs, setDbs] = useState<RedisDB[]>([]);
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
   const [keysByDb, setKeysByDb] = useState<Record<string, string[]>>({});
   const [expandedDbs, setExpandedDbs] = useState<Set<string>>(new Set());
   const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set());
@@ -174,7 +178,10 @@ export default function RedisPage() {
     if (!connId) return;
     listDatabases(connId)
       .then(setDbs)
-      .catch((e) => toastError("加载库列表失败", e));
+      .catch((e) => {
+        if (isOfflineError(e)) setOffline(true);
+        else toastError("加载库列表失败", e);
+      });
   };
 
   const loadKeysOf = (db: string) => {
@@ -236,6 +243,7 @@ export default function RedisPage() {
     setSelected(null);
     setKv(null);
     setSelectedKeys(new Set());
+    setOffline(false);
     loadDbs();
   }, [connId, conn?.database]);
 
@@ -247,6 +255,15 @@ export default function RedisPage() {
 
   if (!connId || !conn) {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={loadDbs} />
+      </div>
+    );
   }
 
   const selectKey = (k: string, db: string = activeDb) => {

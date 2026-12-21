@@ -1,4 +1,7 @@
 import { toastError } from "../../lib/toast";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
+import ConnBar from "../../components/ui/ConnBar";
 import { useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
 import { Database, Plus, RefreshCw, Search, Server } from "lucide-react";
@@ -66,6 +69,8 @@ export default function ElasticsearchPage() {
     () => (connId && sessionStorage.getItem(`omni.es.sel.${connId}`)) || ""
   );
   const [health, setHealth] = useState<Record<string, unknown> | null>(null);
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
   // 新建索引表单
   const [createVisible, setCreateVisible] = useState(false);
   const [newName, setNewName] = useState("");
@@ -76,29 +81,45 @@ export default function ElasticsearchPage() {
   const loadMeta = (announce = false) => {
     if (!connId) return;
     setRefreshing(true);
+    const noteOffline = (e: unknown) => {
+      if (isOfflineError(e)) setOffline(true);
+    };
     Promise.all([
       esIndexStats(connId)
         .then(setStats)
         .catch((e) => {
+          noteOffline(e);
           // 老版本引擎没有 index-stats，退回只要索引名
-          toastError("加载索引体量失败", e);
+          if (!isOfflineError(e)) toastError("加载索引体量失败", e);
           return esIndices(connId).then((list) =>
             setStats(list.map((n) => ({ name: n, pri: 0, rep: 0, docsCount: 0, storeSize: 0 })))
           );
         }),
       esOverview(connId)
         .then(setSummary)
-        .catch((e) => toastError("加载集群详情失败", e)),
+        .catch((e) => {
+          noteOffline(e);
+          if (!isOfflineError(e)) toastError("加载集群详情失败", e);
+        }),
       esHealth(connId)
         .then(setHealth)
-        .catch((e) => toastError("加载健康信息失败", e)),
+        .catch((e) => {
+          noteOffline(e);
+          if (!isOfflineError(e)) toastError("加载健康信息失败", e);
+        }),
     ]).finally(() => {
       setRefreshing(false);
       if (announce) message.success("已刷新");
     });
   };
 
+  const retry = () => {
+    setOffline(false);
+    loadMeta();
+  };
+
   useEffect(() => {
+    setOffline(false);
     loadMeta();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId]);
@@ -137,6 +158,15 @@ export default function ElasticsearchPage() {
 
   if (!connId || !conn) {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={retry} />
+      </div>
+    );
   }
 
   const biggest = stats.reduce<EsIndexStat | null>(

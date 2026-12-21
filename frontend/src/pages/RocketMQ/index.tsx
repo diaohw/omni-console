@@ -1,7 +1,21 @@
 import { toastError } from "../../lib/toast";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { ChevronDown, Plus, RefreshCw, RotateCcw, Send, Trash2, X } from "lucide-react";
+import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
+  ChevronDown,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   App,
   AutoComplete,
@@ -61,6 +75,16 @@ function fmtTime(iso: string): string {
   return new Date(ms).toLocaleString("zh-CN", { hour12: false });
 }
 
+// 列表用的紧凑时间：去掉年份并补零，保证定宽不折行
+function fmtTimeShort(iso: string): string {
+  if (!iso) return "—";
+  const ms = new Date(iso).getTime();
+  if (Number.isNaN(ms)) return iso;
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 // 十六进制视图：按字节分组，方便排查二进制/压缩载荷
 function hexDump(v: string): string {
   const bytes = new TextEncoder().encode(v);
@@ -102,6 +126,8 @@ export default function RocketMQPage() {
   const [browseTopic, setBrowseTopic] = useState("");
   const [msgOrder, setMsgOrder] = useState<"asc" | "desc">("asc");
   const [msgHex, setMsgHex] = useState(false);
+  /** 高级筛选面板默认收起，避免首屏被 9 个控件挤满 */
+  const [advOpen, setAdvOpen] = useState(false);
 
   // 只读消息查询（Remoting 路径）
   const [queryRows, setQueryRows] = useState<RmqQueryMessage[]>([]);
@@ -154,16 +180,39 @@ export default function RocketMQPage() {
   const [newRead, setNewRead] = useState(4);
   const [newWrite, setNewWrite] = useState(4);
 
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
+
   const reloadTopics = useCallback(() => {
     if (!connId) return;
-    rmqTopics(connId).then(setTopics).catch((e) => toastError(e));
+    rmqTopics(connId)
+      .then(setTopics)
+      .catch((e) => {
+        if (isOfflineError(e)) setOffline(true);
+        else toastError(e);
+      });
   }, [connId]);
+
+  const reloadGroups = useCallback(() => {
+    if (!connId) return;
+    rmqGroups(connId)
+      .then(setGroups)
+      .catch((e) => {
+        if (isOfflineError(e)) setOffline(true);
+        else toastError(e);
+      });
+  }, [connId]);
+
+  const reloadAll = useCallback(() => {
+    setOffline(false);
+    reloadTopics();
+    reloadGroups();
+  }, [reloadTopics, reloadGroups]);
 
   useEffect(() => {
     if (!connId) return;
-    reloadTopics();
-    rmqGroups(connId).then(setGroups).catch((e) => toastError(e));
-  }, [connId, reloadTopics]);
+    reloadAll();
+  }, [connId, reloadAll]);
 
   // 页面卸载时停掉前端循环定时器（后端正在跑的那一轮仍会自然结束）
   useEffect(() => {
@@ -181,8 +230,34 @@ export default function RocketMQPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId, batchJob?.id, batchJob?.status]);
 
+  // 本批拉取结果的前端分页切片（后端已按时间/位点排序）。
+  // 必须写在下面的早退分支之前：hooks 顺序不能因连接缺失/离线而改变。
+  const queryPageCount = Math.max(1, Math.ceil(queryRows.length / queryPageSize));
+  const safeQueryPage = Math.min(queryPage, queryPageCount);
+  const queryPageRows = useMemo(
+    () => queryRows.slice((safeQueryPage - 1) * queryPageSize, safeQueryPage * queryPageSize),
+    [queryRows, safeQueryPage, queryPageSize]
+  );
+
+  // 首次拿到主题列表时选中第一个，供队列/消费组视图使用
+  useEffect(() => {
+    if (!statsTopic && topics.length > 0) {
+      setStatsTopic(String(topics[0].name ?? ""));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topics]);
+
   if (!connId || !conn) {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={reloadAll} />
+      </div>
+    );
   }
 
   const copyText = (txt: string, label: string) => {
@@ -202,7 +277,8 @@ export default function RocketMQPage() {
     return Number.isNaN(t) ? undefined : t;
   };
 
-  const runQuery = () => {
+  const runQuery = (orderOverride?: "asc" | "desc") => {
+    const order = orderOverride ?? msgOrder;
     if (!browseTopic.trim() && !qMsgId.trim()) {
       message.warning("请选择主题或填写 MessageId");
       return;
@@ -220,7 +296,7 @@ export default function RocketMQPage() {
       beginMs: toMs(qStart),
       endMs: toMs(qEnd),
       limit: qLimit,
-      order: msgOrder,
+      order,
     })
       .then(setQueryRows)
       .catch((e) => toastError("查询消息失败", e))
@@ -252,17 +328,24 @@ export default function RocketMQPage() {
       .finally(() => setDlqLoading(false));
   };
 
-  // 后端已按时间/位点排序，这里只对本批拉取结果做分页切片。
-  const queryPageCount = Math.max(1, Math.ceil(queryRows.length / queryPageSize));
-  const safeQueryPage = Math.min(queryPage, queryPageCount);
-  const queryPageRows = useMemo(
-    () => queryRows.slice((safeQueryPage - 1) * queryPageSize, safeQueryPage * queryPageSize),
-    [queryRows, safeQueryPage, queryPageSize]
-  );
-
+  // 排序是后端参数，切换后按新顺序重查，否则列表看起来没有反应
   const switchMsgOrder = (o: "asc" | "desc") => {
+    if (o === msgOrder) return;
     setMsgOrder(o);
     setQueryPage(1);
+    if (browseTopic.trim() || qMsgId.trim()) runQuery(o);
+  };
+
+  /** 除主题外的筛选条件计数，用于在收起时提示「有隐藏条件」 */
+  const advFilterCount = [qMsgId, group, qKey, qTag, qStart, qEnd].filter((v) => v.trim()).length;
+
+  const clearAdvFilters = () => {
+    setQMsgId("");
+    setQKey("");
+    setQTag("");
+    setQStart("");
+    setQEnd("");
+    setQLimit(50);
   };
 
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -465,12 +548,6 @@ export default function RocketMQPage() {
 
   const topicOptions = topics.map((t) => String(t.name ?? ""));
 
-  useEffect(() => {
-    if (!statsTopic && topicOptions.length > 0) {
-      setStatsTopic(topicOptions[0]);
-    }
-  }, [topicOptions, statsTopic]);
-
   const nameColumns = [{ title: "名称", dataIndex: "name", key: "name" }];
 
   const pickTopic = (name: string) => {
@@ -669,14 +746,9 @@ export default function RocketMQPage() {
               key: "messages",
               label: "消息浏览",
               children: (
-                <div className="flex min-h-0 flex-1 flex-col gap-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Input
-                      value={group}
-                      onChange={(e) => setGroup(e.target.value)}
-                      placeholder="消费组（可选，用于轨迹/堆积）"
-                      style={{ width: 220 }}
-                    />
+                <div className="flex min-h-0 flex-1 flex-col gap-2">
+                  {/* 主行：主题 → 查询 → 排序 → 筛选入口 */}
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <Select
                       showSearch
                       allowClear
@@ -686,81 +758,139 @@ export default function RocketMQPage() {
                       options={topicOptions.map((t) => ({ label: t, value: t }))}
                       onChange={(v) => setBrowseTopic(v ?? "")}
                     />
-                    <Input
-                      value={qMsgId}
-                      onChange={(e) => setQMsgId(e.target.value)}
-                      placeholder="MessageId（精确查询）"
-                      allowClear
-                      style={{ width: 220 }}
-                    />
-                    <Input
-                      value={qKey}
-                      onChange={(e) => setQKey(e.target.value)}
-                      placeholder="Key 过滤"
-                      allowClear
-                      style={{ width: 140 }}
-                    />
-                    <Input
-                      value={qTag}
-                      onChange={(e) => setQTag(e.target.value)}
-                      placeholder="Tag 过滤"
-                      allowClear
-                      style={{ width: 120 }}
-                    />
-                    <input
-                      type="datetime-local"
-                      value={qStart}
-                      onChange={(e) => setQStart(e.target.value)}
-                      className="h-8 rounded-lg border border-line bg-surface-sunken px-2 text-xs text-content"
-                    />
-                    <input
-                      type="datetime-local"
-                      value={qEnd}
-                      onChange={(e) => setQEnd(e.target.value)}
-                      className="h-8 rounded-lg border border-line bg-surface-sunken px-2 text-xs text-content"
-                    />
-                    <InputNumber
-                      min={1}
-                      max={200}
-                      value={qLimit}
-                      onChange={(v) => setQLimit(v ?? 50)}
-                      style={{ width: 90 }}
-                      placeholder="条数"
-                    />
-                    <div className="flex items-center gap-1">
-                      <Button
-                        size="small"
-                        variant={msgOrder === "asc" ? "solid" : "outlined"}
-                        onClick={() => switchMsgOrder("asc")}
-                      >
-                        正序
-                      </Button>
-                      <Button
-                        size="small"
-                        variant={msgOrder === "desc" ? "solid" : "outlined"}
-                        onClick={() => switchMsgOrder("desc")}
-                      >
-                        倒序
-                      </Button>
-                    </div>
-                    <Button type="primary" icon={<RefreshCw className="h-3.5 w-3.5" />} loading={queryLoading} onClick={runQuery}>
+                    <Button
+                      type="primary"
+                      icon={<Search className="h-3.5 w-3.5" />}
+                      loading={queryLoading}
+                      onClick={() => runQuery()}
+                    >
                       查询消息
                     </Button>
+                    <Button
+                      size="small"
+                      icon={<ArrowUpNarrowWide className="h-3.5 w-3.5" />}
+                      variant={msgOrder === "asc" ? "solid" : "outlined"}
+                      onClick={() => switchMsgOrder("asc")}
+                    >
+                      正序
+                    </Button>
+                    <Button
+                      size="small"
+                      icon={<ArrowDownWideNarrow className="h-3.5 w-3.5" />}
+                      variant={msgOrder === "desc" ? "solid" : "outlined"}
+                      onClick={() => switchMsgOrder("desc")}
+                    >
+                      倒序
+                    </Button>
+                    <Button
+                      size="small"
+                      variant={advOpen ? "solid" : "outlined"}
+                      icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
+                      onClick={() => setAdvOpen(!advOpen)}
+                    >
+                      筛选{advFilterCount > 0 ? `（${advFilterCount}）` : ""}
+                      <ChevronDown
+                        className={`h-3 w-3 transition-transform ${advOpen ? "rotate-180" : ""}`}
+                      />
+                    </Button>
+                    {queryRows.length > 0 && (
+                      <span className="ml-auto shrink-0 whitespace-nowrap text-[11px] tabular-nums text-content-faint">
+                        {queryRows.length} 条结果
+                      </span>
+                    )}
                   </div>
+
+                  {/* 高级筛选：默认收起，避免首屏拥挤 */}
+                  {advOpen && (
+                    <div className="shrink-0 rounded-lg border border-line bg-surface-panel p-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input
+                          value={qMsgId}
+                          onChange={(e) => setQMsgId(e.target.value)}
+                          placeholder="MessageId（精确查询）"
+                          allowClear
+                          style={{ width: 220 }}
+                        />
+                        <Input
+                          value={group}
+                          onChange={(e) => setGroup(e.target.value)}
+                          placeholder="消费组（轨迹用）"
+                          allowClear
+                          style={{ width: 180 }}
+                        />
+                        <Input
+                          value={qKey}
+                          onChange={(e) => setQKey(e.target.value)}
+                          placeholder="Key 过滤"
+                          allowClear
+                          style={{ width: 140 }}
+                        />
+                        <Input
+                          value={qTag}
+                          onChange={(e) => setQTag(e.target.value)}
+                          placeholder="Tag 过滤"
+                          allowClear
+                          style={{ width: 120 }}
+                        />
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="datetime-local"
+                            value={qStart}
+                            onChange={(e) => setQStart(e.target.value)}
+                            className="h-8 rounded-lg border border-line bg-surface-sunken px-2 text-xs text-content"
+                          />
+                          <span className="text-xs text-content-faint">~</span>
+                          <input
+                            type="datetime-local"
+                            value={qEnd}
+                            onChange={(e) => setQEnd(e.target.value)}
+                            className="h-8 rounded-lg border border-line bg-surface-sunken px-2 text-xs text-content"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <InputNumber
+                            min={1}
+                            max={200}
+                            value={qLimit}
+                            onChange={(v) => setQLimit(v ?? 50)}
+                            style={{ width: 84 }}
+                          />
+                          <span className="whitespace-nowrap text-[11px] text-content-faint">条</span>
+                        </div>
+                        <Button size="small" onClick={clearAdvFilters}>
+                          清空条件
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                   <div className="relative flex min-h-0 flex-1 gap-3">
                     <div className="flex min-w-0 flex-1 flex-col">
                       <div className="min-h-0 flex-1 overflow-auto">
                       <table className="w-full border-collapse text-xs">
                         <thead className="sticky top-0 z-10 bg-surface-panel">
-                          <tr className="text-content-faint">
-                            <th className="border-b border-line px-2 py-1.5 text-right font-normal">Offset</th>
-                            <th className="border-b border-line px-2 py-1.5 text-left font-normal">时间</th>
-                            <th className="border-b border-line px-2 py-1.5 text-left font-normal">队列</th>
-                            <th className="border-b border-line px-2 py-1.5 text-left font-normal">Tag</th>
-                            <th className="border-b border-line px-2 py-1.5 text-left font-normal">Keys</th>
+                          <tr className="text-[11px] font-normal text-content-faint">
+                            <th className="w-[64px] whitespace-nowrap border-b border-line px-2 py-1.5 text-right font-normal">
+                              Offset
+                            </th>
+                            <th className="w-[112px] whitespace-nowrap border-b border-line px-2 py-1.5 text-left font-normal">
+                              时间
+                            </th>
+                            <th className="w-[44px] whitespace-nowrap border-b border-line px-2 py-1.5 text-center font-normal">
+                              队列
+                            </th>
+                            <th className="w-[100px] whitespace-nowrap border-b border-line px-2 py-1.5 text-left font-normal">
+                              Tag
+                            </th>
+                            <th className="w-[140px] whitespace-nowrap border-b border-line px-2 py-1.5 text-left font-normal">
+                              Keys
+                            </th>
                             <th className="border-b border-line px-2 py-1.5 text-left font-normal">Body</th>
-                            <th className="border-b border-line px-2 py-1.5 text-right font-normal">大小</th>
-                            <th className="sticky right-0 w-[76px] whitespace-nowrap border-b border-l border-line bg-surface-panel px-2 py-1.5 text-center font-normal">操作</th>
+                            <th className="w-[64px] whitespace-nowrap border-b border-line px-2 py-1.5 text-right font-normal">
+                              大小
+                            </th>
+                            <th className="sticky right-0 w-[64px] whitespace-nowrap border-b border-l border-line bg-surface-panel px-2 py-1.5 text-center font-normal">
+                              操作
+                            </th>
                           </tr>
                         </thead>
                         <tbody>
@@ -777,30 +907,42 @@ export default function RocketMQPage() {
                                   sel ? "rmq-msg-row-selected" : ""
                                 }`}
                               >
-                                <td className="px-2 py-1 text-right font-mono">{m.queueOffset}</td>
-                                <td className="px-2 py-1 font-mono">{fmtTime(m.bornTimestamp)}</td>
-                                <td className="px-2 py-1 font-mono text-content-faint">{m.queueId}</td>
-                                <td className="max-w-[120px] truncate px-2 py-1" title={m.tag || "—"}>
-                                  {m.tag || "—"}
+                                <td className="whitespace-nowrap px-2 py-1 text-right font-mono tabular-nums text-content-secondary">
+                                  {m.queueOffset}
                                 </td>
-                                <td className="max-w-[160px] truncate px-2 py-1 font-mono text-primary-light" title={keys}>
-                                  {keys || "—"}
+                                <td
+                                  className="whitespace-nowrap px-2 py-1 font-mono tabular-nums text-content-muted"
+                                  title={fmtTime(m.bornTimestamp)}
+                                >
+                                  {fmtTimeShort(m.bornTimestamp)}
                                 </td>
-                                <td className="max-w-[220px] truncate px-2 py-1 font-mono text-content" title={pretty(body)}>
+                                <td className="whitespace-nowrap px-2 py-1 text-center font-mono text-content-faint">
+                                  {m.queueId}
+                                </td>
+                                <td className="max-w-[100px] truncate px-2 py-1" title={m.tag || "—"}>
+                                  {m.tag || <span className="text-content-faint">—</span>}
+                                </td>
+                                <td
+                                  className="max-w-[140px] truncate px-2 py-1 font-mono text-primary-light"
+                                  title={keys}
+                                >
+                                  {keys || <span className="text-content-faint">—</span>}
+                                </td>
+                                <td className="max-w-[280px] truncate px-2 py-1 font-mono text-content" title={pretty(body)}>
                                   {prettyBody}
                                 </td>
-                                <td className="px-2 py-1 text-right font-mono text-content-faint">
+                                <td className="whitespace-nowrap px-2 py-1 text-right font-mono tabular-nums text-content-faint">
                                   {m.size} B
                                 </td>
                                 <td
-                                  className="sticky right-0 w-[76px] border-l border-line-subtle bg-surface-panel px-2 py-1 text-center shadow-[-10px_0_10px_-10px_rgba(0,0,0,0.5)] group-hover:bg-surface-raised"
+                                  className="sticky right-0 w-[64px] whitespace-nowrap border-l border-line-subtle bg-surface-panel px-2 py-1 text-center shadow-[-10px_0_10px_-10px_rgba(0,0,0,0.5)] group-hover:bg-surface-raised"
                                   onClick={(e) => e.stopPropagation()}
                                 >
-                                  <span className="inline-flex items-center justify-center gap-1">
+                                  <span className="inline-flex items-center justify-center">
                                     <button
                                       type="button"
                                       onClick={() => copyText(body, "Body")}
-                                      className="cursor-pointer whitespace-nowrap rounded border border-line px-1 py-0.5 text-[11px] hover:border-primary/40 hover:text-primary"
+                                      className="cursor-pointer whitespace-nowrap rounded border border-line px-1.5 py-0.5 text-[11px] text-content-muted hover:border-primary/40 hover:text-primary"
                                     >
                                       复制
                                     </button>
@@ -811,8 +953,17 @@ export default function RocketMQPage() {
                           })}
                           {queryRows.length === 0 && (
                             <tr>
-                              <td colSpan={8} className="px-3 py-8 text-center text-content-faint">
-                                {queryLoading ? "查询中…" : "选择主题或填写 MessageId 后查询"}
+                              <td colSpan={8} className="px-3 py-10 text-center">
+                                {queryLoading ? (
+                                  <span className="text-content-faint">查询中…</span>
+                                ) : (
+                                  <div className="space-y-1">
+                                    <div className="text-content-muted">还没有查询结果</div>
+                                    <div className="text-[11px] text-content-faint">
+                                      选择主题后点「查询消息」，或展开「筛选」按 MessageId / Key / Tag / 时间范围精确查找
+                                    </div>
+                                  </div>
+                                )}
                               </td>
                             </tr>
                           )}
@@ -842,22 +993,22 @@ export default function RocketMQPage() {
                       </div>
                     </div>
                     {detailMsg && (
-                      <aside className="absolute right-0 top-0 h-full w-[380px] overflow-auto border-l border-line bg-surface-panel pl-3 shadow-[-10px_0_16px_-10px_rgba(0,0,0,0.35)]">
-                        <div className="space-y-3 text-xs">
-                          <div className="flex items-center">
-                            <span className="text-sm text-content-secondary">
-                              消息详情
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setDetailMsg(null)}
-                              className="ml-auto cursor-pointer rounded p-1 text-content-faint hover:bg-surface-raised hover:text-content"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-
-                          <div className="grid grid-cols-[100px_1fr] gap-y-1.5">
+                      <aside className="absolute right-0 top-0 flex h-full w-[380px] flex-col overflow-hidden rounded-l-lg border-l border-line bg-surface-panel shadow-[-10px_0_16px_-10px_rgba(0,0,0,0.35)]">
+                        <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
+                          <span className="text-sm text-content">消息详情</span>
+                          <span className="rounded bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-content-faint">
+                            #{detailMsg.queueOffset}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setDetailMsg(null)}
+                            className="ml-auto cursor-pointer rounded p-1 text-content-faint hover:bg-surface-raised hover:text-content"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="min-h-0 flex-1 space-y-3 overflow-auto p-3 text-xs">
+                          <div className="grid grid-cols-[88px_1fr] gap-y-1.5">
                             <span className="text-content-faint">Topic</span>
                             <span className="break-all font-mono">{detailMsg.topic}</span>
                             <span className="text-content-faint">Tag</span>

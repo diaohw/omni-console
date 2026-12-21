@@ -1,4 +1,6 @@
 import { toastError } from "../../lib/toast";
+import { isOfflineError } from "../../lib/offline";
+import ConnOffline from "../../components/ui/ConnOffline";
 import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { ChevronDown, RotateCcw, Send } from "lucide-react";
@@ -25,6 +27,8 @@ export default function MQTTPage() {
   const [topics, setTopics] = useState<Row[]>([]);
   const [clients, setClients] = useState<Row[]>([]);
   const [subs, setSubs] = useState<Row[]>([]);
+  /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
+  const [offline, setOffline] = useState(false);
   const [pubTopic, setPubTopic] = useState("");
   const [pubPayload, setPubPayload] = useState("");
   const [pubQos, setPubQos] = useState(0);
@@ -52,11 +56,21 @@ export default function MQTTPage() {
   const [batchStarting, setBatchStarting] = useState(false);
   const loopToken = useRef<{ stop: boolean } | null>(null);
 
-  useEffect(() => {
+  const reloadAll = () => {
     if (!connId) return;
-    mqttTopics(connId).then(setTopics).catch((e) => toastError(e));
-    mqttClients(connId).then(setClients).catch((e) => toastError(e));
-    mqttSubscriptions(connId).then(setSubs).catch((e) => toastError(e));
+    const note = (e: unknown) => {
+      if (isOfflineError(e)) setOffline(true);
+      else toastError(e);
+    };
+    mqttTopics(connId).then(setTopics).catch(note);
+    mqttClients(connId).then(setClients).catch(note);
+    mqttSubscriptions(connId).then(setSubs).catch(note);
+  };
+
+  useEffect(() => {
+    setOffline(false);
+    reloadAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId]);
 
   // 页面卸载时停掉前端循环定时器（后端正在跑的那一轮仍会自然结束）
@@ -77,6 +91,15 @@ export default function MQTTPage() {
 
   if (!connId || !conn) {
     return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={reloadAll} />
+      </div>
+    );
   }
 
   const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
