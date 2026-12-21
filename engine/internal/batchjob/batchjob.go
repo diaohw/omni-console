@@ -249,11 +249,27 @@ func (job *Job) notifyLocked() {
 
 // snapshotLocked 返回一份可安全序列化的副本。调用方须持有 job.mu。
 func (job *Job) snapshotLocked() *Job {
-	cp := *job
-	cp.ByTarget = append([]TargetResult{}, job.ByTarget...)
-	cp.cancel = nil
-	cp.watchers = nil
-	return &cp
+	// 字段级构造：直接 *job 会连带复制 mu（copylocks），cancel/watchers 也不该带出。
+	cp := &Job{
+		ID:        job.ID,
+		ConnID:    job.ConnID,
+		Kind:      job.Kind,
+		Status:    job.Status,
+		Targets:   append([]string{}, job.Targets...),
+		Count:     job.Count,
+		Total:     job.Total,
+		Rate:      job.Rate,
+		Sent:      job.Sent,
+		Failed:    job.Failed,
+		ByTarget:  append([]TargetResult{}, job.ByTarget...),
+		Err:       job.Err,
+		StartedAt: job.StartedAt,
+	}
+	if job.FinishedAt != nil {
+		t := *job.FinishedAt
+		cp.FinishedAt = &t
+	}
+	return cp
 }
 
 // Snapshot 返回一份可安全序列化的副本。

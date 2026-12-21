@@ -320,13 +320,29 @@ func (job *SimJob) setFinal(rows []SimGroupLag) {
 
 // snapshotLocked 返回一份可安全序列化的副本。调用方须持有 job.mu。
 func (job *SimJob) snapshotLocked() *SimJob {
-	cp := *job
-	cp.ByTopic = append([]SimTopicResult{}, job.ByTopic...)
-	cp.Baseline = append([]SimGroupLag{}, job.Baseline...)
-	cp.Final = append([]SimGroupLag{}, job.Final...)
-	cp.cancel = nil
-	cp.watchers = nil
-	return &cp
+	// 字段级构造：直接 *job 会连带复制 mu（copylocks），cancel/watchers 也不该带出。
+	cp := &SimJob{
+		ID:        job.ID,
+		ConnID:    job.ConnID,
+		Status:    job.Status,
+		Topics:    append([]string{}, job.Topics...),
+		Groups:    append([]string{}, job.Groups...),
+		Count:     job.Count,
+		Total:     job.Total,
+		Rate:      job.Rate,
+		Sent:      job.Sent,
+		Failed:    job.Failed,
+		ByTopic:   append([]SimTopicResult{}, job.ByTopic...),
+		Baseline:  append([]SimGroupLag{}, job.Baseline...),
+		Final:     append([]SimGroupLag{}, job.Final...),
+		Err:       job.Err,
+		StartedAt: job.StartedAt,
+	}
+	if job.FinishedAt != nil {
+		t := *job.FinishedAt
+		cp.FinishedAt = &t
+	}
+	return cp
 }
 
 // snapshot 返回一份可安全序列化的副本。
