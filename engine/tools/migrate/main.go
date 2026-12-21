@@ -1,6 +1,6 @@
 // migrate 把 SQLite 元数据迁移到 PostgreSQL。
 //
-//	go run ./cmd/migrate -from "C:\...\omni-console.db" -to "host=... dbname=omni_console sslmode=disable"
+//	go run ./tools/migrate -from "C:\...\omni-console.db" -to "host=... dbname=omni_console sslmode=disable"
 package main
 
 import (

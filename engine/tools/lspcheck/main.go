@@ -1,7 +1,7 @@
 // lspcheck 是 omni-sql-lsp 的联调小工具：用 WebSocket 走一遍
 // initialize / didOpen / completion 并打印候选，改完补全逻辑时用它回归：
 //
-//	go run ./cmd/lspcheck "ws://127.0.0.1:18000/ws/lsp/<connId>?db=<库>" "SELECT * FROM " "0,14"
+//	go run ./tools/lspcheck "ws://127.0.0.1:18000/ws/lsp/<connId>?db=<库>" "SELECT * FROM " "0,14"
 package main
 
 import (

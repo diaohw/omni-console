@@ -81,12 +81,12 @@ if [ "$SEED" = 1 ]; then
   SEED_SQL="$(cd "$(dirname "$0")" && pwd)/dm8-seed.sql"
   if command -v go >/dev/null 2>&1; then
     echo "用引擎同款驱动灌入 demo 数据…"
-    ( cd "$(dirname "$0")/../../engine" && go run ./cmd/dmsql -file "$SEED_SQL" )
+    ( cd "$(dirname "$0")/../../engine" && go run ./tools/dmsql -file "$SEED_SQL" )
   else
     cat <<EOF
 当前环境没有 Go，无法自动灌数据。两个办法任选：
   1) 在装有 Go 的主机上执行（仓库根目录下）：
-     cd engine && go run ./cmd/dmsql -file ../deploy/dev-services/dm8-seed.sql
+     cd engine && go run ./tools/dmsql -file ../deploy/dev-services/dm8-seed.sql
   2) 直接在 Omni Console 的 SQL IDE 里粘贴 dm8-seed.sql 执行（连 127.0.0.1:5236 / SYSDBA）
 EOF
   fi

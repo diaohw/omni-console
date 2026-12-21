@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """遍历所有业务库，逐表对比原生 DDL 与采集重建 DDL。"""
+import os
 import sys
 import urllib.request
 
-sys.path.insert(0, r"E:\Workspace\omni-console\scripts")
+# ddl_compare 与本文件同目录，直接按脚本位置加入 sys.path，避免写死仓库绝对路径
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ddl_compare import get, norm_lines  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")

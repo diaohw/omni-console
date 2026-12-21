@@ -8,8 +8,8 @@
 //
 // 用法：
 //
-//	go run ./cmd/dmcheck -host 127.0.0.1 -port 5236 -user SYSDBA -pass SYSDBA
-//	go run ./cmd/dmcheck -host 127.0.0.1 -schema SYSDBA -table T_USER -verbose
+//	go run ./tools/dmcheck -host 127.0.0.1 -port 5236 -user SYSDBA -pass SYSDBA
+//	go run ./tools/dmcheck -host 127.0.0.1 -schema SYSDBA -table T_USER -verbose
 package main
 
 import (

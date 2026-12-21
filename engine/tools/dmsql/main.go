@@ -5,8 +5,8 @@
 //
 // 用法：
 //
-//	go run ./cmd/dmsql -file ../../deploy/dev-services/dm8-seed.sql
-//	go run ./cmd/dmsql -e "select count(*) from OMNI.T_USER"
+//	go run ./tools/dmsql -file ../../deploy/dev-services/dm8-seed.sql
+//	go run ./tools/dmsql -e "select count(*) from OMNI.T_USER"
 package main
 
 import (
