@@ -33,6 +33,12 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
-    "externalBin": ["binaries/omni-engine"]
+    "externalBin": ["binaries/omni-engine"],
+    "windows": {
+      "wix": {
+        "fragmentPaths": ["wix/close-app.wxs"],
+        "componentRefs": ["CMP_CloseRunningApp"]
+      }
+    }
   }
 }

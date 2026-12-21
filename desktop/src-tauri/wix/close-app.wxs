@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 卸载/升级/覆盖安装前先结束正在运行的进程，避免 exe 被占用导致文件删不掉、安装目录残留。
+     Tauri 打包时不会加载 WixUtilExtension，所以这里不用 util:CloseApplication，
+     改用 taskkill 自定义动作，在 InstallValidate（文件使用检测）之前执行。
+     由 tauri.conf.json 的 bundle.windows.wix.fragmentPaths + componentRefs 引入。 -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="CMP_CloseRunningApp" Guid="6f1c2d43-8a7b-4e21-9c55-0d5b3f1e7a92">
+        <RegistryValue Root="HKCU" Key="Software\omni\Omni Console" Name="CloseRunningApp" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- /T 连同 sidecar 子进程一起结束；Return="ignore" 保证进程没在跑时不算失败。
+         Directory 只决定工作目录，taskkill 用 [System64Folder] 属性定位。 -->
+    <CustomAction Id="KillOmniConsole" Directory="INSTALLDIR"
+                  ExeCommand="[System64Folder]taskkill.exe /F /T /IM omni-console.exe"
+                  Execute="immediate" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="KillOmniEngine" Directory="INSTALLDIR"
+                  ExeCommand="[System64Folder]taskkill.exe /F /T /IM omni-engine.exe"
+                  Execute="immediate" Impersonate="yes" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="KillOmniConsole" Before="InstallValidate" />
+      <Custom Action="KillOmniEngine" Before="InstallValidate" />
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>
