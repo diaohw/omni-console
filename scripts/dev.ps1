@@ -47,15 +47,22 @@ function Get-PortOwner([int]$Port) {
 
 function Test-Health([int]$Port) {
     try {
-        return (Invoke-WebRequest "http://127.0.0.1:$Port/healthz" -UseBasicParsing -TimeoutSec 2).Content.Trim() -eq "ok"
+        return (Invoke-WebRequest "http://127.0.0.1:$Port/healthz" -UseBasicParsing -TimeoutSec 3).Content.Trim() -eq "ok"
     } catch { return $false }
 }
 
+# vite 的首屏是现场转换出来的，冷启动/依赖预构建时单次响应可能超过 2 秒（实测可达 2~5 秒），
+# 所以超时给足并重试一次，避免把"慢"误判成"端口被别的程序占了"。
 function Test-Web([int]$Port) {
-    try {
-        $r = Invoke-WebRequest "http://localhost:$Port/" -UseBasicParsing -TimeoutSec 2
-        return $r.StatusCode -ge 200 -and $r.StatusCode -lt 500
-    } catch { return $false }
+    for ($i = 0; $i -lt 2; $i++) {
+        try {
+            $r = Invoke-WebRequest "http://localhost:$Port/" -UseBasicParsing -TimeoutSec 6
+            return ($r.StatusCode -ge 200 -and $r.StatusCode -lt 500)
+        } catch {
+            if ($i -eq 0) { Start-Sleep -Milliseconds 700 }
+        }
+    }
+    return $false
 }
 
 function Wait-Until([scriptblock]$Check, [int]$TimeoutSec) {
@@ -161,7 +168,7 @@ function Start-Web {
             Say "前端已在 $WebPort 运行，跳过启动" "Yellow"
             return $true
         }
-        Say "端口 $WebPort 被占用且不是可用的前端（换端口 -WebPort 或先 dev.ps1 stop）" "Red"
+        Say "端口 $WebPort 有进程（$($owner.Name) $($owner.Id)）在监听，但 HTTP 未响应；可能还在编译首屏，稍等几秒再执行一次 start（或 -WebPort 换端口）" "Red"
         return $false
     }
 
@@ -210,7 +217,12 @@ switch ($Action) {
         Write-Host "    日志   $LogDir"
         Write-Host "    停止   omni stop / scripts\dev.ps1 stop"
         if (-not $NoBrowser) { Start-Process "http://localhost:$WebPort/" }
-        if (-not ($engineOk -and $webOk)) { exit 1 }
+        if (-not ($engineOk -and $webOk)) {
+            $e = if ($engineOk) { "OK" } else { "失败" }
+            $w = if ($webOk) { "OK" } else { "失败" }
+            Say "启动未完成：引擎=$e 前端=$w（原因见上方红字与 logs\ 下的日志）" "Red"
+            exit 1
+        }
     }
     "stop" {
         Stop-Engine
@@ -224,7 +236,12 @@ switch ($Action) {
         $engineOk = Start-Engine
         $webOk = Start-Web
         if (-not $NoBrowser) { Start-Process "http://localhost:$WebPort/" }
-        if (-not ($engineOk -and $webOk)) { exit 1 }
+        if (-not ($engineOk -and $webOk)) {
+            $e = if ($engineOk) { "OK" } else { "失败" }
+            $w = if ($webOk) { "OK" } else { "失败" }
+            Say "重启未完成：引擎=$e 前端=$w（原因见上方红字与 logs\ 下的日志）" "Red"
+            exit 1
+        }
         Say "重启完成（Go 代码已按最新源码编译）" "Green"
     }
     "status" {
