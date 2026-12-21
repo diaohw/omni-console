@@ -17,6 +17,27 @@ const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8
 };
 
 /**
+ * 版本号注入的 dev 兜底。
+ *
+ * vite 5 的 define 只在 build 生效：内置 vite:define 插件在 serve 模式下直接 return
+ * （见 node_modules/vite/dist，`if (!ssr && !isBuild) return`），dev 模式下源码里的
+ * __APP_VERSION__ 会原样留在产物里，侧栏一展开就抛 ReferenceError。
+ * 这里补一层 transform，dev / build 都替换，保证两端取值一致。
+ */
+function appVersionDefine(version: string): Plugin {
+  const literal = JSON.stringify(version);
+  return {
+    name: "app-version-define",
+    enforce: "post",
+    transform(code, id) {
+      if (id.includes("/node_modules/") || !code.includes("__APP_VERSION__")) return;
+      // 只替换独立标识符，避免误伤字符串里出现的同名文本
+      return { code: code.replace(/(?<![\w$.])__APP_VERSION__(?![\w$])/g, literal), map: null };
+    },
+  };
+}
+
+/**
  * 仅构建期生效：codingame 的包内部用无扩展名子路径互相引用
  * （如 '@codingame/monaco-vscode-api/vscode/vs/base/browser/cssValue'），
  * Rollup 不做 exports "*" 通配的后缀补全，会报 "failed to resolve import"。
@@ -128,11 +149,13 @@ function codeInspectorAbsolutePath(): Plugin {
 
 export default defineConfig({
   // 版本号单一事实来源：package.json。侧栏等处只读 __APP_VERSION__，避免手改遗漏。
+  // 注意：define 只在 build 生效，dev 由下面的 appVersionDefine 兜底。
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
   plugins: [
     react(),
+    appVersionDefine(pkg.version),
     // worker 由 monaco-languageclient 的默认工厂用 import.meta.url 创建，
     // 不再用 vite-plugin-monaco-editor 注入 MonacoEnvironment（会和 codingame 的 worker 工厂冲突）
     codeInspectorPlugin({
@@ -166,7 +189,7 @@ export default defineConfig({
   },
   server: {
     host: "0.0.0.0",
-    port: 5173,
+    port: 5174,
     allowedHosts: true,
     proxy: {
       "/api": {
