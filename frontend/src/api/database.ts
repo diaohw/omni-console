@@ -266,7 +266,7 @@ export async function pageTable(
   return data;
 }
 
-/** 精确统计单表行数（达梦等没有统计信息的库用）。 */
+/** 精确统计单表行数（按需调用；表列表只展示方言估算值，不自动触发）。 */
 export async function tableRowCount(
   id: string,
   schema: string,

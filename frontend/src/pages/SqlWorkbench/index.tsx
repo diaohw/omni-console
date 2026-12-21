@@ -42,7 +42,6 @@ import {
   listDatabases,
   listSchemas,
   getDatabaseStats,
-  tableRowCount,
 } from "../../api/database";
 import type { DatabaseStat, ServerInfo, StreamChunk } from "../../api/database";
 import type { ResultSet, ExecResult, TableMeta } from "../../api/database";
@@ -1406,41 +1405,20 @@ function DatabaseTablesPanel({
     ? tables.filter((t) => t.schema === effectiveSchema)
     : tables;
 
-  /**
-   * 行数：MySQL / PG 的元数据自带估算行数，直接用；
-   * 达梦的 DBA_TABLES.NUM_ROWS 不跑 DBMS_STATS 就是空，只能按表实时数，
-   * 这里并发 4 个逐个补，数到一个显示一个（失败的保持「—」，不放大压力）。
-   */
-  const [rowCounts, setRowCounts] = useState<Record<string, number>>({});
-  const missing = useMemo(
-    () => shownTables.filter((t) => (t.rows ?? -1) < 0),
-    [shownTables]
-  );
-
-  useEffect(() => {
-    if (missing.length === 0) return;
-    let cancelled = false;
-    const queue = missing
-      .map((t) => ({ key: `${t.schema || ""}.${t.name}`, schema: t.schema || "", table: t.name }))
-      .filter((x) => !(x.key in rowCounts));
-    const worker = async () => {
-      for (;;) {
-        const job = queue.shift();
-        if (!job || cancelled) return;
-        try {
-          const n = await tableRowCount(connId, job.schema, job.table);
-          if (!cancelled) setRowCounts((s) => ({ ...s, [job.key]: n }));
-        } catch {
-          /* 数不出来就保持「—」，不打断列表 */
-        }
-      }
-    };
-    void Promise.all([worker(), worker(), worker(), worker()]);
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [missing.map((t) => t.name).join(","), connId]);
+  // 行数：只展示方言元数据自带的估算值（MySQL table_rows / PG reltuples / 达梦 NUM_ROWS），
+  // 不发起 COUNT(*) 精确统计；没有估算值时后端返回 -1，这里原样显示。
+  const rowCountColumn = {
+    title: "行数",
+    dataIndex: "rows",
+    align: "right" as const,
+    width: 110,
+    sorter: (a: TableMeta, b: TableMeta) => (a.rows ?? -1) - (b.rows ?? -1),
+    render: (v: number | undefined) => (
+      <span className="font-mono text-xs text-content-secondary">
+        {v ?? -1}
+      </span>
+    ),
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -1545,30 +1523,7 @@ function DatabaseTablesPanel({
                 <span className="text-xs text-content-secondary">{v || "—"}</span>
               ),
             },
-            {
-              title: "行数",
-              dataIndex: "rows",
-              align: "right",
-              width: 110,
-              sorter: (a, b) => {
-                const n = (t: TableMeta) =>
-                  (t.rows ?? -1) >= 0
-                    ? (t.rows as number)
-                    : rowCounts[`${t.schema || ""}.${t.name}`] ?? -1;
-                return n(a) - n(b);
-              },
-              render: (v: number | undefined, t) => {
-                const n = (v ?? -1) >= 0 ? v : rowCounts[`${t.schema || ""}.${t.name}`];
-                if (n === undefined) {
-                  return <span className="font-mono text-xs text-content-faint">…</span>;
-                }
-                return (
-                  <span className="font-mono text-xs text-content-secondary">
-                    {n.toLocaleString("zh-CN")}
-                  </span>
-                );
-              },
-            },
+            rowCountColumn,
             {
               title: "操作",
               width: 80,

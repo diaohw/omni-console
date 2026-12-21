@@ -465,7 +465,7 @@ func (h *DatabaseHandler) tableData(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, data)
 }
 
-// tableCount 精确统计单表行数（表列表的「行数」列）。
+// tableCount 精确统计单表行数（按需调用；表列表的「行数」列只展示估算值，不自动走这里）。
 func (h *DatabaseHandler) tableCount(w http.ResponseWriter, r *http.Request) {
 	cfg, err := h.conns.Get(r.PathValue("id"))
 	if err != nil {

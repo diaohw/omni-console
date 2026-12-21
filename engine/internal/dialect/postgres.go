@@ -125,9 +125,14 @@ ORDER BY schema_name`)
 	return out, rows.Err()
 }
 
+// Tables 列出表（含注释与估算行数）。
+// 行数取 pg_class.reltuples：ANALYZE 过的表是估算值，从未分析的表为 -1。
+// 这里把负数原样映射成 -1（「未知」），前端原样展示；
+// 若直接留 0，界面会把它当成「真的 0 行」。
 func (PostgresDialect) Tables(ctx context.Context, db *sql.DB, schema string) ([]TableMeta, error) {
 	query := `SELECT t.table_schema, t.table_name, t.table_type,
-       COALESCE(obj_description(c.oid, 'pg_class'), '')
+       COALESCE(obj_description(c.oid, 'pg_class'), ''),
+       CASE WHEN c.reltuples < 0 THEN -1 ELSE c.reltuples::bigint END
 FROM information_schema.tables t
 JOIN pg_class c ON c.relname = t.table_name
 JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.table_schema
@@ -144,14 +149,15 @@ WHERE t.table_schema NOT IN ('pg_catalog','information_schema')`
 	var out []TableMeta
 	for rows.Next() {
 		var sch, name, typ, comment string
-		if err := rows.Scan(&sch, &name, &typ, &comment); err != nil {
+		var estRows int64
+		if err := rows.Scan(&sch, &name, &typ, &comment, &estRows); err != nil {
 			return nil, err
 		}
 		kind := "table"
 		if typ == "VIEW" {
 			kind = "view"
 		}
-		out = append(out, TableMeta{Schema: sch, Name: name, Type: kind, Comment: comment})
+		out = append(out, TableMeta{Schema: sch, Name: name, Type: kind, Comment: comment, Rows: estRows})
 	}
 	return out, rows.Err()
 }

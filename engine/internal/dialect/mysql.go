@@ -132,15 +132,21 @@ FROM information_schema.tables WHERE table_type = 'BASE TABLE'`
 	var out []TableMeta
 	for rows.Next() {
 		var name, comment, engine, collation, charset, rowFormat string
-		var tableRows, autoInc int64
+		// table_rows 是 InnoDB 的估算值，某些引擎/表（如回收站、统计信息缺失）会给 NULL；
+		// 扫描进 sql.NullInt64，NULL 归一成 -1（「未知」），前端原样展示。
+		var tableRows, autoInc sql.NullInt64
 		if err := rows.Scan(&name, &tableRows, &comment, &engine, &collation, &charset,
 			&rowFormat, &autoInc); err != nil {
 			return nil, err
 		}
+		estRows := int64(-1)
+		if tableRows.Valid {
+			estRows = tableRows.Int64
+		}
 		out = append(out, TableMeta{
-			Schema: schema, Name: name, Type: "table", Comment: comment, Rows: tableRows,
+			Schema: schema, Name: name, Type: "table", Comment: comment, Rows: estRows,
 			Engine: engine, Charset: charset, Collation: collation,
-			RowFormat: rowFormat, AutoIncrement: autoInc,
+			RowFormat: rowFormat, AutoIncrement: autoInc.Int64,
 		})
 	}
 	return out, rows.Err()

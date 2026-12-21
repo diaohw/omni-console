@@ -114,10 +114,10 @@ func (e *Executor) PageTable(ctx context.Context, cfg *conn.ConnConfig, schema, 
 	return out, rows.Err()
 }
 
-// CountRows 精确统计表行数。
+// CountRows 精确统计单表行数（SELECT COUNT(*)）。
 //
-// 达梦的 DBA_TABLES.NUM_ROWS 只有跑过 DBMS_STATS 才有值（实测业务库全是 NULL），
-// 所以表列表的「行数」得按表实时数；实测 count(*) 走段扫描，几百万行也就几秒。
+// 表列表的「行数」列只展示方言估算值，不再自动调用本方法（避免大表/多表时加压）；
+// 它保留给按需精确统计的接口 GET /api/database/{id}/table/count 使用。
 func (e *Executor) CountRows(ctx context.Context, cfg *conn.ConnConfig, schema, table string) (int64, error) {
 	if !safeIdent(schema) || !safeIdent(table) {
 		return 0, fmt.Errorf("非法的表标识符")

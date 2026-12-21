@@ -114,6 +114,8 @@ func (DMDialect) Schemas(ctx context.Context, db *sql.DB) ([]string, error) {
 }
 
 // Tables 列出表（含注释与估算行数）。
+// 行数取 DBA_TABLES.NUM_ROWS：只有跑过 DBMS_STATS / STAT 收集统计信息才有值，
+// 否则为 NULL，这里 COALESCE 成 -1（「未知」）。
 func (DMDialect) Tables(ctx context.Context, db *sql.DB, schema string) ([]TableMeta, error) {
 	schema = dmSchemaFilter(ctx, db, schema)
 	query := `SELECT T.OWNER, T.TABLE_NAME, COALESCE(C.COMMENTS, ''), COALESCE(T.NUM_ROWS, -1)
