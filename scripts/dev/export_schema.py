@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""把某个库的所有表结构（由采集数据重建的 DDL）导出到 schema.sql。"""
+"""把某个库的所有表结构（由采集数据重建的 DDL）导出到 schema-dump.sql。"""
 import json
 import sys
 import urllib.parse
@@ -18,7 +18,7 @@ def get(path):
 def main():
     db_type = sys.argv[1] if len(sys.argv) > 1 else "postgresql"
     only_db = sys.argv[2] if len(sys.argv) > 2 else ""
-    out = sys.argv[3] if len(sys.argv) > 3 else r"E:\Workspace\omni-console\schema.sql"
+    out = sys.argv[3] if len(sys.argv) > 3 else "schema-dump.sql"
 
     conns = get("/api/connections")
     conn = next(c for c in conns if c["type"] == db_type)

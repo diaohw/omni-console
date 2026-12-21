@@ -17,6 +17,8 @@ engine/bin/
 *.db-journal
 *.db-wal
 *.db-shm
+# 元数据库结构快照（engine/tools/schemadump 的输出，生成物不入库）
+data/schema/
 
 # 本地 IDE / 工具缓存
 .idea/

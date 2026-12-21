@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -14,7 +15,7 @@ import (
 
 func main() {
 	dsn := flag.String("dsn", "", "元数据库连接串（留空用默认本地配置）")
-	out := flag.String("out", "E:\\Workspace\\omni-console\\schema.sql", "输出文件")
+	out := flag.String("out", filepath.Join("data", "schema", "omni_console.sql"), "输出文件（相对当前目录；data/schema 已被 gitignore，属于生成物）")
 	flag.Parse()
 
 	if *dsn == "" {
@@ -56,6 +57,11 @@ func main() {
 		}
 	}
 
+	if dir := filepath.Dir(*out); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Fatal(err)
+		}
+	}
 	if err := os.WriteFile(*out, []byte(b.String()), 0o644); err != nil {
 		log.Fatal(err)
 	}

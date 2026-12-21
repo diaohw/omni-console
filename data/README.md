@@ -29,3 +29,15 @@ go generate ./internal/store/sql
 ```
 
 生成物 `engine/internal/store/sql/sql_data.go` 需要一起提交。忘记重新生成时，`go test ./internal/store/sql` 会失败（`TestSchemaFilesMatchData` 逐字比对源文件与生成物）。
+
+## schema/（生成物，不入库）
+
+`engine/tools/schemadump` 的输出目录：连上元数据库，反查 `information_schema`，把当前表结构还原成一份带注释的 DDL 快照。
+
+```powershell
+cd engine
+go run ./tools/schemadump                       # 默认写到 data/schema/omni_console.sql
+go run ./tools/schemadump -out data/schema/x.sql
+```
+
+这份快照只用于「给人看/发给 DBA」，不是建表的依据——建表依据是上面的 `data/sql/*.sql`。`data/schema/` 已在 `.gitignore` 里，不会入库。
