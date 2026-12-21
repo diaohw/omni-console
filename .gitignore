@@ -37,6 +37,8 @@ logs/
 
 # TypeScript 增量构建缓存（tsc -b 产物，随本机环境变化，不入库）
 *.tsbuildinfo
+# vite 依赖预构建缓存，随本机环境变化
+frontend/.vite/
 
 # 截图与演示图不入库：UI 截图只用于沟通，进历史会把仓库撑大且无从维护
 # 应用图标等构建资源（desktop/src-tauri/icons）不在此列，需要时用 git add -f 显式放行
