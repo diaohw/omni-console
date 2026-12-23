@@ -21,15 +21,16 @@ import (
 	"omni-console/engine/internal/capability"
 	"omni-console/engine/internal/config"
 	"omni-console/engine/internal/conn"
+	esx "omni-console/engine/internal/es"
 	"omni-console/engine/internal/idgen"
 	"omni-console/engine/internal/idle"
-	esx "omni-console/engine/internal/es"
+	influxx "omni-console/engine/internal/influxdb"
 	kafkax "omni-console/engine/internal/kafka"
 	mongox "omni-console/engine/internal/mongo"
 	mqttx "omni-console/engine/internal/mqtt"
 	mqx "omni-console/engine/internal/rabbitmq"
-	rmqx "omni-console/engine/internal/rocketmq"
 	redisx "omni-console/engine/internal/redis"
+	rmqx "omni-console/engine/internal/rocketmq"
 	"omni-console/engine/internal/sqlexec"
 	sshx "omni-console/engine/internal/ssh"
 	"omni-console/engine/internal/store"
@@ -58,6 +59,15 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	}
 	// 是否需要登录只有这一个口径，鉴权与用户偏好的归属都跟着它走
 	authRequired := mode == config.ModeCluster
+	// 主密钥在打开存储之前确定：集群缺少/使用过弱的 OMNI_MASTER_KEY 时立即报错退出，
+	// 不静默回退内置默认值；单机未设置时沿用旧默认值以兼容已有本地数据。
+	masterKeyValue, keyErr := resolveMasterKey(authRequired)
+	if keyErr != nil {
+		return keyErr
+	}
+	if !authRequired && os.Getenv("OMNI_MASTER_KEY") == "" {
+		log.Printf("[omni-security] 警告：单机模式未设置 OMNI_MASTER_KEY，沿用内置兼容密钥；请勿在集群/共享部署中使用此模式，集群模式会强制要求显式强密钥")
+	}
 	addr, workerID := cfg.Addr, cfg.WorkerID
 	storeDriver, storeDSN := cfg.Store.Driver, cfg.Store.ConnectionString()
 
@@ -88,6 +98,7 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	capability.RegisterRedis(reg)
 	capability.RegisterMongo(reg)
 	capability.RegisterES(reg)
+	capability.RegisterInfluxDB(reg)
 	capability.RegisterKafka(reg)
 	capability.RegisterRabbitMQ(reg)
 	capability.RegisterMQTT(reg)
@@ -95,7 +106,7 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	capability.RegisterZookeeper(reg)
 	capability.RegisterSSH(reg)
 
-	key := conn.DeriveMasterKey(masterKey())
+	key := conn.DeriveMasterKey(masterKeyValue)
 	connSvc := conn.NewService(st, reg.Test, key)
 
 	sshMgr := sshx.NewManager()
@@ -103,6 +114,7 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 
 	tunnel := func(cfg *conn.ConnConfig, target string) (string, error) {
 		sshCfg := &conn.ConnConfig{
+			ID:       cfg.ID,
 			Host:     cfg.SSHHost,
 			Port:     cfg.SSHPort,
 			User:     cfg.SSHUser,
@@ -116,7 +128,13 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 
 	// 连接测试与工作台共用同一套参数组装（TLS / SSH 隧道），
 	// 否则会出现「测试连接通过、进工作台读不到数据」的假绿灯。
-	capability.SetTunnel(tunnel)
+	// 测试表单可能携带已保存连接的 ID 和尚未保存的 SSH 修改，且可能使用不同密钥；
+	// 测试走匿名隧道，避免命中按 ID 缓存的旧客户端/旧隧道。
+	capability.SetTunnel(func(cfg *conn.ConnConfig, target string) (string, error) {
+		probe := *cfg
+		probe.ID = ""
+		return tunnel(&probe, target)
+	})
 
 	redisMgr := redisx.NewManager(tunnel)
 	defer redisMgr.Close()
@@ -126,6 +144,9 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 
 	esMgr := esx.NewManager(tunnel)
 	defer esMgr.Close()
+
+	influxMgr := influxx.NewManager(tunnel)
+	defer influxMgr.Close()
 
 	kafkaMgr := kafkax.NewManager(tunnel)
 	defer kafkaMgr.Close()
@@ -139,13 +160,29 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	// 连接被改动/删除后丢弃各能力域的缓存客户端：
 	// 改了地址/账号/证书还复用旧客户端，表现就是配置已经正确却一直连不上。
 	for _, invalidate := range []func(string){
-		redisMgr.Invalidate, mongoMgr.Invalidate, esMgr.Invalidate,
+		redisMgr.Invalidate, mongoMgr.Invalidate, esMgr.Invalidate, influxMgr.Invalidate,
 		kafkaMgr.Invalidate, zkMgr.Invalidate, sshMgr.Invalidate, exec.Invalidate,
 	} {
 		connSvc.OnChange(invalidate)
 	}
 
-	authSvc := auth.NewService(st)
+	var authSvc *auth.Service
+	if authRequired {
+		// 集群初始化：首个管理员口令必须强（OMNI_ADMIN_PASSWORD）或由系统安全随机生成；
+		// 已有用户数据时绝不改写。随机口令只在首次创建时打印到 stderr 一次，不写日志/审计。
+		svc, bootstrap, bootErr := auth.NewClusterService(st)
+		if bootErr != nil {
+			return fmt.Errorf("初始化集群管理员失败: %w", bootErr)
+		}
+		authSvc = svc
+		if bootstrap.GeneratedPassword != "" {
+			fmt.Fprintf(os.Stderr, "\n[omni-console] 已创建集群初始管理员 %q。以下随机初始口令仅显示这一次，请立即保存并在登录后修改：\n  %s\n\n", bootstrap.Username, bootstrap.GeneratedPassword)
+		} else if bootstrap.Created {
+			log.Printf("[omni-console] 已按 OMNI_ADMIN_PASSWORD 创建集群初始管理员 %q", bootstrap.Username)
+		}
+	} else {
+		authSvc = auth.NewService(st)
+	}
 
 	mux := http.NewServeMux()
 	api.NewHandler(connSvc).Register(mux)
@@ -158,6 +195,7 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	api.NewRedisHandler(redisMgr, connSvc).Register(mux)
 	api.NewMongoHandler(mongoMgr, connSvc).Register(mux)
 	api.NewESHandler(esMgr, connSvc).Register(mux)
+	api.NewInfluxDBHandler(influxMgr, connSvc).Register(mux)
 	api.NewKafkaHandler(kafkaMgr, connSvc).Register(mux)
 	api.NewRabbitMQHandler(mqMgr, connSvc).Register(mux)
 	api.NewMQTTHandler(mqttMgr, connSvc).Register(mux)
@@ -177,12 +215,14 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	}
 	writeRuntime(actualAddr)
 	log.Printf("[omni-engine] 引擎启动 mode=%s addr=%s store=%s", mode, actualAddr, storeDriver)
-	// 鉴权规则：只有集群模式（多用户集中部署）启用登录鉴权；
+	// 鉴权规则：只有集群模式（多用户集中部署）启用登录鉴权/RBAC；
 	// 单机模式（桌面端、Web 自托管）为个人/本地使用，不拦截登录。
-	var handler http.Handler = withCORS(mux)
+	// 顺序：CORS（最外层，先应答 OPTIONS 预检）→ withAuth（401/403 JSON + 集中 RBAC）→ mux。
+	var handler http.Handler = mux
 	if authRequired {
 		handler = withAuth(authSvc, handler)
 	}
+	handler = withCORS(handler, authRequired, parseAllowedOrigins(os.Getenv("OMNI_CORS_ORIGINS")))
 
 	// 同域托管前端（已 embed dist 时）：/api/* 走后端，其余交给 SPA。
 	// cmd/backend 传 DisableWeb 时跳过，只保留 API 路由（其余路径由 mux 返回 404）。
@@ -250,52 +290,4 @@ func writeRuntime(addr string) {
 	_ = os.WriteFile(filepath.Join(full, "runtime.json"), data, 0o644)
 }
 
-// withAuth 校验 Authorization: Bearer <token>；登录接口与健康检查放行。
-func withAuth(a *auth.Service, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" || r.URL.Path == "/api/auth/login" || r.URL.Path == "/api/auth/mode" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		authHeader := r.Header.Get("Authorization")
-		token := ""
-		if len(authHeader) > 7 && authHeader[:7] == "Bearer " {
-			token = authHeader[7:]
-		}
-		// 下载直链（<a href>）带不了请求头，只在这类场景用 ?token= 兜底。
-		if token == "" {
-			token = r.URL.Query().Get("token")
-		}
-		if token != "" {
-			if _, ok := a.Validate(token); ok {
-				next.ServeHTTP(w, r)
-				return
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":"未授权"}`))
-	})
-}
-
-// withCORS 允许桌面端 WebView 与 Web 端跨域访问引擎 API。
-func withCORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// masterKey 返回主密码派生的密钥来源，优先环境变量，否则默认值。
-func masterKey() string {
-	if k := os.Getenv("OMNI_MASTER_KEY"); k != "" {
-		return k
-	}
-	return "omni-console"
-}
+// 鉴权/RBAC、CORS 与主密钥解析的实现见 security.go（为可测试性集中在该文件）。

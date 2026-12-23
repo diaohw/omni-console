@@ -93,6 +93,7 @@ func (m *Manager) getConn(cfg *conn.ConnConfig) (*zk.Conn, error) {
 		m.mu.RUnlock()
 		if ok {
 			idle.Touch(idleKey(key))
+			m.touchTunnel(cfg)
 			return c, nil
 		}
 	}
@@ -109,6 +110,7 @@ func (m *Manager) getConn(cfg *conn.ConnConfig) (*zk.Conn, error) {
 	if existed, ok := m.conns[key]; ok {
 		c.Close()
 		idle.Touch(idleKey(key))
+		m.touchTunnel(cfg)
 		return existed, nil
 	}
 	m.conns[key] = c
@@ -117,6 +119,13 @@ func (m *Manager) getConn(cfg *conn.ConnConfig) (*zk.Conn, error) {
 		return nil
 	})
 	return c, nil
+}
+
+// touchTunnel 在连接缓存命中时刷新 SSH 隧道的空闲时间。
+func (m *Manager) touchTunnel(cfg *conn.ConnConfig) {
+	if cfg.SSHHost != "" && m.tunnel != nil {
+		_, _ = m.tunnel(cfg, cfg.Address())
+	}
 }
 
 // evict 关闭并移除单个缓存连接（空闲回收与配置变更共用）。

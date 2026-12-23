@@ -35,4 +35,6 @@ func init() {
 	Register(PostgresDialect{})
 	// 达梦（DM8）：语法接近 Oracle，元数据查询复用 PG 骨架
 	Register(DMDialect{})
+	// ClickHouse：独立协议（clickhouse-go/v2），元数据走 system.* 表
+	Register(ClickHouseDialect{})
 }

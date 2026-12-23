@@ -339,7 +339,6 @@ func (s *Server) Invalidate() {
 // ---------------- 候选构造 ----------------
 
 func (s *Server) columnItems(ctx context.Context, schema, table, label string) []CompletionItem {
-	schema = schema
 	cols := s.columnsOf(ctx, schema, table)
 	items := make([]CompletionItem, 0, len(cols))
 	for _, c := range cols {

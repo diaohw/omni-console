@@ -318,6 +318,7 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*kgo.Client, error) {
 		if c, ok := m.clients[cfg.ID]; ok && c.fp == fp {
 			m.mu.Unlock()
 			idle.Touch(idleKey(cfg.ID))
+			m.touchTunnel(cfg)
 			return c.client, nil
 		}
 		m.mu.Unlock()
@@ -340,6 +341,7 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*kgo.Client, error) {
 			// 并发首连已经建好，复用并关掉本次多余的
 			client.Close()
 			idle.Touch(idleKey(cfg.ID))
+			m.touchTunnel(cfg)
 			return existed.client, nil
 		}
 		// 配置已变更：旧客户端指向旧 broker，必须先关再换
@@ -353,6 +355,13 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*kgo.Client, error) {
 		return nil
 	})
 	return client, nil
+}
+
+// touchTunnel 在客户端缓存命中时逐个刷新引导节点的 SSH 隧道活跃时间。
+func (m *Manager) touchTunnel(cfg *conn.ConnConfig) {
+	if cfg.SSHHost != "" && m.tunnel != nil {
+		_ = tunnelBrokers(cfg, m.tunnel)
+	}
 }
 
 // idleKey 空闲登记表的键，跨域共用一张表，用域名做前缀。

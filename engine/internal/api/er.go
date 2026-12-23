@@ -117,5 +117,5 @@ func (h *DatabaseHandler) erDiagram(w http.ResponseWriter, r *http.Request) {
 
 // erSupported 判断连接类型是否支持 ER 图（仅关系型库）。
 func erSupported(typ conn.ConnType) bool {
-	return typ == conn.TypeMySQL || typ == conn.TypePostgres || typ == conn.TypeDM
+	return typ == conn.TypeMySQL || typ == conn.TypePostgres || typ == conn.TypeDM || typ == conn.TypeClickHouse
 }

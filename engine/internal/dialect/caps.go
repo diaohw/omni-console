@@ -66,6 +66,19 @@ var Capabilities = map[string]map[string]Capability{
 			Labels: map[string]string{"schema": "模式", "function": "函数"},
 			Quote:  "double",
 		},
+		"clickhouse": {
+			Type:     "clickhouse",
+			Label:    "ClickHouse",
+			Category: "database",
+			Supports: Supports{
+				// ClickHouse 一个实例多个库（database），库下没有模式层；无外键/触发器/检查约束/存储过程
+				Schema: false, View: true, Matview: true, Function: true,
+				Procedure: false, Trigger: false, Check: false, UserMgr: true,
+				DDL: true, Query: true,
+			},
+			Labels: map[string]string{"function": "函数", "matview": "物化视图"},
+			Quote:  "backtick",
+		},
 	},
 
 	"nosql": {

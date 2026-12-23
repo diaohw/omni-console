@@ -19,7 +19,7 @@ import (
 //
 //	GET /api/database/{id}/schema-doc?format=md|html|docx&schema=
 //
-// schema 为空表示整个库：PG / 达梦按模式分章节，MySQL 视为单模式。
+// schema 为空表示整个库：PG / 达梦按模式分章节，MySQL / ClickHouse 视为单模式（库即模式）。
 func (h *DatabaseHandler) schemaDoc(w http.ResponseWriter, r *http.Request) {
 	cfg, ok := h.resolveConn(w, r)
 	if !ok {
@@ -65,8 +65,8 @@ func (h *DatabaseHandler) schemaDoc(w http.ResponseWriter, r *http.Request) {
 	var schemas []string
 	if s := strings.TrimSpace(titleSchema); s != "" {
 		schemas = []string{s}
-	} else if cfg.Type == conn.TypeMySQL {
-		// MySQL 没有独立模式层，库名就是模式名。这里必须把请求里的 database 传下去：
+	} else if cfg.Type == conn.TypeMySQL || cfg.Type == conn.TypeClickHouse {
+		// MySQL / ClickHouse 没有独立模式层，库名就是模式名。这里必须把请求里的 database 传下去：
 		// 连接的默认库可能为空（只填了 host/user），传空串会查出 0 张表。
 		schemas = []string{reqDBName(r, cfg)}
 	} else {
@@ -162,9 +162,9 @@ func (h *DatabaseHandler) schemaDoc(w http.ResponseWriter, r *http.Request) {
 
 	// 3) 渲染
 	var (
-		payload  []byte
-		mime     string
-		ext      string
+		payload   []byte
+		mime      string
+		ext       string
 		renderErr error
 	)
 	switch format {

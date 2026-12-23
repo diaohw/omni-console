@@ -15,6 +15,11 @@ func (h *DatabaseHandler) maintenanceOps(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	// 只读连接不展示维护入口（优化/合并等操作会写入表数据目录）
+	if cfg.ReadOnly {
+		writeJSON(w, http.StatusOK, map[string]any{"ops": []dialect.MaintenanceOp{}})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ops": dialect.MaintenanceOpsOf(cfg.Type),
 	})
@@ -32,6 +37,10 @@ type maintainReq struct {
 func (h *DatabaseHandler) maintainTable(w http.ResponseWriter, r *http.Request) {
 	cfg, ok := h.resolveConn(w, r)
 	if !ok {
+		return
+	}
+	if cfg.ReadOnly {
+		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止执行表维护"))
 		return
 	}
 	var req maintainReq

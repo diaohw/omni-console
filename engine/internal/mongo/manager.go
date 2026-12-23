@@ -11,10 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"omni-console/engine/internal/conn"
 	"omni-console/engine/internal/idle"
@@ -41,6 +40,7 @@ func (m *Manager) getClient(ctx context.Context, cfg *conn.ConnConfig) (*mongo.C
 		m.mu.RUnlock()
 		if ok {
 			idle.Touch(idleKey(cacheKeyOf(cfg)))
+			m.touchTunnel(cfg)
 			return c, nil
 		}
 	}
@@ -59,7 +59,7 @@ func (m *Manager) getClient(ctx context.Context, cfg *conn.ConnConfig) (*mongo.C
 			opts.SetHosts([]string{fmt.Sprintf("%s:%d", h, port)})
 		}
 	}
-	client, err := mongo.Connect(ctx, opts)
+	client, err := mongo.Connect(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +73,7 @@ func (m *Manager) getClient(ctx context.Context, cfg *conn.ConnConfig) (*mongo.C
 	if existed, ok := m.clients[key]; ok {
 		_ = client.Disconnect(ctx)
 		idle.Touch(idleKey(key))
+		m.touchTunnel(cfg)
 		return existed, nil
 	}
 	m.clients[key] = client
@@ -81,6 +82,13 @@ func (m *Manager) getClient(ctx context.Context, cfg *conn.ConnConfig) (*mongo.C
 		return nil
 	})
 	return client, nil
+}
+
+// touchTunnel 在客户端缓存命中时刷新 SSH 隧道及其登记录取时间。
+func (m *Manager) touchTunnel(cfg *conn.ConnConfig) {
+	if cfg.SSHHost != "" && m.tunnel != nil {
+		_, _ = m.tunnel(cfg, cfg.Address())
+	}
 }
 
 // evict 断开并移除单个缓存客户端（空闲回收与配置变更共用）。
@@ -131,7 +139,7 @@ func TestConnection(ctx context.Context, cfg *conn.ConnConfig) error {
 		return err
 	}
 	opts.SetServerSelectionTimeout(6 * time.Second)
-	client, err := mongo.Connect(ctx, opts)
+	client, err := mongo.Connect(opts)
 	if err != nil {
 		return explainTestError(cfg, err)
 	}
@@ -347,7 +355,7 @@ func (m *Manager) Close(ctx context.Context) {
 
 func formatID(id any) string {
 	switch v := id.(type) {
-	case primitive.ObjectID:
+	case bson.ObjectID:
 		return v.Hex()
 	default:
 		return fmt.Sprintf("%v", id)

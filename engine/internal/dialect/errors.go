@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -30,6 +31,13 @@ func IsConnectErr(err error) bool {
 	if errors.As(err, &myErr) {
 		return false
 	}
+	// ClickHouse 服务端异常（Exception = proto.Exception）：说明协议握手已完成，是 SQL/权限错误。
+	var chErr *clickhouse.Exception
+	if errors.As(err, &chErr) {
+		return false
+	}
+	// clickhouse-go 的握手失败（如密码错误时服务端回 Exception 后断开）需按连接错误处理，
+	// 但上面的 Exception 已优先判定；这里只对明确的网络层错误归为连接错误。
 	var connErr *pgconn.ConnectError
 	if errors.As(err, &connErr) {
 		return true
@@ -57,6 +65,10 @@ func IsConnectErr(err error) bool {
 		"broken pipe",
 		"unexpected eof",
 		"bad connection",
+		"connection timed out",
+		"connection closed",
+		"tls handshake",
+		"dial tcp",
 	} {
 		if strings.Contains(s, kw) {
 			return true

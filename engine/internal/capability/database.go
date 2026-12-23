@@ -11,6 +11,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/dialect"
 )
 
 // pingCapability 通用「连接测试」能力：通过底层驱动建立连接并 Ping。
@@ -53,9 +54,30 @@ func dmDSN(cfg *conn.ConnConfig) string {
 	return dsn
 }
 
-// RegisterDatabase 注册 MySQL / PostgreSQL / 达梦的连接测试能力。
+// clickhouseCapability ClickHouse 连接测试能力。
+// clickhouse-go 需要 Options（协议自动探测 / TLS / 超时）而非普通 DSN 字符串，
+// 因此直接复用方言的 Open，保证「测试连接」与工作台实际连接参数完全一致。
+type clickhouseCapability struct{}
+
+func (clickhouseCapability) Type() conn.ConnType { return conn.TypeClickHouse }
+
+func (clickhouseCapability) Test(ctx context.Context, cfg *conn.ConnConfig) error {
+	db, err := (dialect.ClickHouseDialect{}).Open(cfg)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return db.PingContext(ctx)
+}
+
+func (clickhouseCapability) Close(_ context.Context, _ string) error { return nil }
+
+// RegisterDatabase 注册 MySQL / PostgreSQL / 达梦 / ClickHouse 的连接测试能力。
 func RegisterDatabase(r *Registry) {
 	r.Register(pingCapability{typ: conn.TypeMySQL, driver: "mysql", dsn: mysqlDSN})
 	r.Register(pingCapability{typ: conn.TypePostgres, driver: "pgx", dsn: pgDSN})
 	r.Register(pingCapability{typ: conn.TypeDM, driver: "dm", dsn: dmDSN})
+	r.Register(clickhouseCapability{})
 }

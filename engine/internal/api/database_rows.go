@@ -82,6 +82,10 @@ func (h *DatabaseHandler) updateRow(w http.ResponseWriter, r *http.Request) {
 	if sc := r.URL.Query().Get("schema"); sc != "" {
 		cfg.Schema = sc
 	}
+	if cfg.ReadOnly {
+		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止修改数据"))
+		return
+	}
 	var req rowEditReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -105,6 +109,10 @@ func (h *DatabaseHandler) insertRow(w http.ResponseWriter, r *http.Request) {
 	if sc := r.URL.Query().Get("schema"); sc != "" {
 		cfg.Schema = sc
 	}
+	if cfg.ReadOnly {
+		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止修改数据"))
+		return
+	}
 	var req rowEditReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -127,6 +135,10 @@ func (h *DatabaseHandler) deleteRow(w http.ResponseWriter, r *http.Request) {
 	cfg = cfgWithDatabase(r, cfg)
 	if sc := r.URL.Query().Get("schema"); sc != "" {
 		cfg.Schema = sc
+	}
+	if cfg.ReadOnly {
+		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止修改数据"))
+		return
 	}
 	var req rowEditReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

@@ -42,6 +42,7 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*elasticsearch.Client, error)
 		m.mu.RUnlock()
 		if ok {
 			idle.Touch(idleKey(key))
+			m.touchTunnel(cfg)
 			return c, nil
 		}
 	}
@@ -56,6 +57,7 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*elasticsearch.Client, error)
 	defer m.mu.Unlock()
 	if existed, ok := m.clients[key]; ok {
 		idle.Touch(idleKey(key))
+		m.touchTunnel(cfg)
 		return existed, nil
 	}
 	m.clients[key] = client
@@ -64,6 +66,13 @@ func (m *Manager) getClient(cfg *conn.ConnConfig) (*elasticsearch.Client, error)
 		return nil
 	})
 	return client, nil
+}
+
+// touchTunnel 在客户端缓存命中时刷新 SSH 隧道及其登记录取时间。
+func (m *Manager) touchTunnel(cfg *conn.ConnConfig) {
+	if cfg.SSHHost != "" && m.tunnel != nil {
+		_, _ = m.tunnel(cfg, cfg.Address())
+	}
 }
 
 // evict 移除缓存客户端并关闭空闲 TCP 连接（go-elasticsearch 没有显式 Close）。

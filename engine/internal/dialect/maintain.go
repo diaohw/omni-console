@@ -33,6 +33,11 @@ var maintenanceOps = map[conn.ConnType][]MaintenanceOp{
 	conn.TypeDM: {
 		{Key: "analyze", Label: "收集统计信息", Hint: "SP_TAB_STAT_INIT，更新表统计信息"},
 	},
+	conn.TypeClickHouse: {
+		{Key: "optimize", Label: "合并数据分片", Hint: "触发 MergeTree 后台合并，释放已删除数据"},
+		{Key: "optimizeFinal", Label: "OPTIMIZE FINAL", Hint: "强制合并到单个分片（耗时、占用 IO，锁表）"},
+		{Key: "optimizeDeduplicate", Label: "去重合并", Hint: "OPTIMIZE ... DEDUPLICATE，合并重复行（ReplacingMergeTree 等引擎）"},
+	},
 }
 
 // MaintenanceOpsOf 返回方言支持的维护操作；不支持的方言返回空切片。
@@ -73,7 +78,7 @@ func BuildMaintenance(typ conn.ConnType, op, schema, table string) ([]string, er
 	}
 
 	q := func(name string) string {
-		if typ == conn.TypeMySQL {
+		if typ == conn.TypeMySQL || typ == conn.TypeClickHouse {
 			return "`" + name + "`"
 		}
 		return `"` + name + `"`
@@ -115,6 +120,16 @@ func BuildMaintenance(typ conn.ConnType, op, schema, table string) ([]string, er
 				return nil, fmt.Errorf("达梦收集统计信息需要指定模式名")
 			}
 			return []string{"CALL SP_TAB_STAT_INIT('" + sqlStr(schema) + "', '" + sqlStr(table) + "')"}, nil
+		}
+	case conn.TypeClickHouse:
+		switch op {
+		case "optimize":
+			return []string{"OPTIMIZE TABLE " + target}, nil
+		case "optimizeFinal":
+			return []string{"OPTIMIZE TABLE " + target + " FINAL"}, nil
+		case "optimizeDeduplicate":
+			// 不带 BY 时按 ORDER BY 键去重（所有列），仅对替换/折叠系列 MergeTree 引擎生效
+			return []string{"OPTIMIZE TABLE " + target + " DEDUPLICATE"}, nil
 		}
 	}
 	return nil, fmt.Errorf("连接类型 %s 不支持维护操作 %s", typ, op)

@@ -41,7 +41,12 @@ func (h *Handler) list(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	// 任何返回给客户端的连接配置都必须是脱敏深拷贝（不含明文/密文密钥）。
+	masked := make([]*conn.ConnConfig, 0, len(list))
+	for _, cfg := range list {
+		masked = append(masked, cfg.Masked())
+	}
+	writeJSON(w, http.StatusOK, masked)
 }
 
 func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +55,7 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, cfg)
+	writeJSON(w, http.StatusOK, cfg.Masked())
 }
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +68,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, cfg)
+	writeJSON(w, http.StatusOK, cfg.Masked())
 }
 
 func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +82,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, cfg)
+	writeJSON(w, http.StatusOK, cfg.Masked())
 }
 
 func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {

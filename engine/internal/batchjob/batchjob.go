@@ -160,20 +160,28 @@ func (m *Manager) Watch(jobID string) (*Job, <-chan *Job, func()) {
 	if !ok {
 		return nil, nil, func() {}
 	}
-	ch := make(chan *Job, 4)
 	job.mu.Lock()
+	snap := job.snapshotLocked()
+	// 已结束的任务不会再通知订阅者：直接返回一个已关闭的通道。
+	if snap.FinishedAt != nil {
+		job.mu.Unlock()
+		done := make(chan *Job)
+		close(done)
+		return snap, done, func() {}
+	}
+	ch := make(chan *Job, 4)
 	if job.watchers == nil {
 		job.watchers = map[chan *Job]struct{}{}
 	}
 	job.watchers[ch] = struct{}{}
-	snap := job.snapshotLocked()
 	job.mu.Unlock()
 
+	// 通道始终由 finishJob 关闭，unsub 只负责摘除订阅。
+	// 这样客户端正常退出、任务恰好同时结束时都不会重复关闭通道。
 	unsub := func() {
 		job.mu.Lock()
 		delete(job.watchers, ch)
 		job.mu.Unlock()
-		close(ch)
 	}
 	return snap, ch, unsub
 }
@@ -237,12 +245,24 @@ func (job *Job) progress(results []TargetResult, sent, failed uint64) {
 }
 
 // notifyLocked 向所有订阅者推送一份快照。调用方须持有 job.mu。
+//
+// 通道满时淘汰最旧的一条再写入最新快照：只丢弃旧进度没关系，但终态快照
+// 必须排在通道里，否则接收方可能只看到 running 就等不到结束通知。
 func (job *Job) notifyLocked() {
 	snap := job.snapshotLocked()
 	for ch := range job.watchers {
 		select {
 		case ch <- snap:
-		default: // 缓冲满：丢弃旧进度，接收方拿到的是最新快照
+		default:
+			// 接收方是唯一的读取者，这里只淘汰一条旧进度腾位置。
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- snap:
+			default:
+			}
 		}
 	}
 }
@@ -303,8 +323,13 @@ func finishJob(job *Job, status, errMsg string) {
 func (m *Manager) sweep() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now()
 	for id, job := range m.jobs {
-		if job.FinishedAt != nil && time.Since(*job.FinishedAt) > jobKeepAlive {
+		// FinishedAt 由任务 goroutine 在 job.mu 下写入，读取必须使用同一把锁。
+		job.mu.Lock()
+		expired := job.FinishedAt != nil && now.Sub(*job.FinishedAt) > jobKeepAlive
+		job.mu.Unlock()
+		if expired {
 			delete(m.jobs, id)
 		}
 	}

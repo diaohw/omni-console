@@ -3,6 +3,7 @@ package conn
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -92,6 +93,14 @@ func (svc *Service) Save(cfg *ConnConfig) error {
 	if cfg.ID == "" {
 		cfg.ID = newID()
 	}
+	// 更新时先在服务端合并敏感字段：请求里留空或回传掩码占位符表示"沿用已保存值"，
+	// 只有 ClearSecrets 显式列出（或提交了新的非空值）才会改变/清除密钥。
+	// 必须在加密落库之前执行，保证空值与占位符永远不会覆盖或加密已存密钥。
+	existing, err := svc.loadExisting(cfg.ID)
+	if err != nil {
+		return err
+	}
+	svc.mergeSecrets(cfg, existing)
 	if cfg.Category == "" {
 		cfg.Category = CategoryOf(cfg.Type)
 	}
@@ -137,7 +146,8 @@ func (svc *Service) Save(cfg *ConnConfig) error {
 		return err
 	}
 	tagsJSON, _ := json.Marshal(cfg.Tags)
-	extraJSON, _ := json.Marshal(cfg.Extra)
+	// extra 里的敏感键（OAuth token/secret、Schema Registry 密码）加密后再落库。
+	extraJSON, _ := json.Marshal(svc.sealExtra(cfg.Extra))
 
 	// 数据库类的连接信息存在 db_connection，主表连接字段留空；非数据库直接存主表
 	recordType := string(cfg.Type)
@@ -217,7 +227,14 @@ func (svc *Service) Delete(id string) error {
 }
 
 // Test 通过注入的连接测试分发函数测试连接。
+// 带已保存连接 ID 且密钥留空/为占位符时，会临时合并服务端已保存的密钥（含 extra 敏感键）
+// 用于本次测试；合并结果只存在于本次调用的内存副本中，绝不会写回存储。
 func (svc *Service) Test(ctx context.Context, cfg *ConnConfig) error {
+	existing, err := svc.loadExisting(cfg.ID)
+	if err != nil {
+		return err
+	}
+	svc.mergeSecrets(cfg, existing)
 	return svc.test(ctx, cfg)
 }
 
@@ -228,6 +245,7 @@ func (svc *Service) toConfig(r *store.ConnRecord, db *store.DBConnectionRecord) 
 	_ = json.Unmarshal([]byte(r.TagsJSON), &tags)
 	var extra map[string]string
 	_ = json.Unmarshal([]byte(r.ExtraJSON), &extra)
+	extra = svc.openExtra(extra)
 
 	cfg := &ConnConfig{
 		ID:        r.ID,
@@ -471,4 +489,134 @@ func (svc *Service) decryptJSON(raw string, out any) bool {
 		plain = dec
 	}
 	return json.Unmarshal([]byte(plain), out) == nil
+}
+
+// extraSecretPrefix 标记 extra 中已加密的敏感值；没有前缀的旧数据按明文读取（向后兼容）。
+const extraSecretPrefix = "enc:v1:"
+
+// sealExtra 返回 extra 的副本，其中敏感键的非空值用主密钥加密并加上前缀。
+func (svc *Service) sealExtra(extra map[string]string) map[string]string {
+	if extra == nil {
+		return nil
+	}
+	out := make(map[string]string, len(extra))
+	for k, v := range extra {
+		if IsSensitiveExtraKey(k) && v != "" {
+			if enc, err := EncryptPassword(svc.key, v); err == nil {
+				v = extraSecretPrefix + enc
+			} else {
+				// 加密失败时绝不能回退成明文落库，直接丢弃该值。
+				v = ""
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// openExtra 解密 extra 中带前缀的敏感值；旧版明文值保持原样。
+// 解密失败的损坏值按空值处理，不把密文透传给能力域当作密钥使用。
+func (svc *Service) openExtra(extra map[string]string) map[string]string {
+	if extra == nil {
+		return nil
+	}
+	for k, v := range extra {
+		if !IsSensitiveExtraKey(k) || !strings.HasPrefix(v, extraSecretPrefix) {
+			continue
+		}
+		plain, err := DecryptPassword(svc.key, strings.TrimPrefix(v, extraSecretPrefix))
+		if err != nil {
+			extra[k] = ""
+			continue
+		}
+		extra[k] = plain
+	}
+	return extra
+}
+
+// loadExisting 读取已保存连接；不存在（sql.ErrNoRows）时返回 (nil, nil)。
+// 其它存储错误必须原样返回，避免在无法确认旧密钥时把留空字段当作清除处理。
+func (svc *Service) loadExisting(id string) (*ConnConfig, error) {
+	if id == "" {
+		return nil, nil
+	}
+	cfg, err := svc.Get(id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// resolveSecret 按契约决定敏感字段最终值：
+//   - 请求提交了非空且非占位符的值 → 使用新值（即使同时被列入 ClearSecrets，新值优先）；
+//   - 请求为空或仅含掩码占位符 → 未列出清除时沿用已保存值，列出清除时置空；
+//   - 新连接（saved 为空）提交占位符 → 置空，绝不加密存入。
+func resolveSecret(incoming, saved string, cleared bool) string {
+	if incoming == "" || IsSecretPlaceholder(incoming) {
+		if cleared {
+			return ""
+		}
+		return saved
+	}
+	return incoming
+}
+
+// mergeSecrets 把服务端已保存的密钥合并进 cfg（更新保存与测试共用同一契约），
+// 并消费掉只属于请求的 ClearSecrets/SecretsSet 字段。
+func (svc *Service) mergeSecrets(cfg, existing *ConnConfig) {
+	clear := func(name string) bool { return cfg.ShouldClearSecret(name) }
+	var saved *ConnConfig
+	if existing != nil {
+		saved = existing
+	} else {
+		saved = &ConnConfig{}
+	}
+
+	cfg.Password = resolveSecret(cfg.Password, saved.Password, clear("password"))
+	cfg.SSHPass = resolveSecret(cfg.SSHPass, saved.SSHPass, clear("sshPass"))
+
+	if cfg.SSL != nil {
+		savedKey := ""
+		if saved.SSL != nil {
+			savedKey = saved.SSL.Key
+		}
+		cfg.SSL.Key = resolveSecret(cfg.SSL.Key, savedKey, clear("sslKey"))
+	}
+	if cfg.HTTP != nil {
+		savedPass := ""
+		if saved.HTTP != nil {
+			savedPass = saved.HTTP.Password
+		}
+		cfg.HTTP.Password = resolveSecret(cfg.HTTP.Password, savedPass, clear("httpPassword"))
+	}
+	for _, k := range SensitiveExtraKeys {
+		incoming := ""
+		if cfg.Extra != nil {
+			incoming = cfg.Extra[k]
+		}
+		savedVal := ""
+		if saved.Extra != nil {
+			savedVal = saved.Extra[k]
+		}
+		merged := resolveSecret(incoming, savedVal, clear("extra:"+k))
+		if merged == "" {
+			if cfg.Extra != nil {
+				// 保留键名并置空：响应里仍能通过 SecretsSet 看出该键是否曾设置，
+				// 前端重新保存时也会继续传递这个键。
+				if _, ok := cfg.Extra[k]; ok {
+					cfg.Extra[k] = ""
+				}
+			}
+			continue
+		}
+		if cfg.Extra == nil {
+			cfg.Extra = map[string]string{}
+		}
+		cfg.Extra[k] = merged
+	}
+	cfg.ClearSecrets = nil
+	cfg.SecretsSet = nil
 }

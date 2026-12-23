@@ -202,28 +202,21 @@ func (h *KafkaHandler) startSim(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *KafkaHandler) simStatus(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	job, err := h.mgr.SimOf(r.PathValue("job"))
+	cfg, err := h.conns.Get(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, job)
+	writeSimStatus(w, r.PathValue("job"), cfg.ID, h.mgr.SimOf)
 }
 
 func (h *KafkaHandler) cancelSim(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if err := h.mgr.CancelSim(r.PathValue("job")); err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	cancelOwnedSim(w, r.PathValue("job"), cfg.ID, h.mgr.SimOf, h.mgr.CancelSim)
 }
 
 // simTerminal 判断模拟发送任务是否已到终态。
@@ -240,13 +233,20 @@ func simTerminal(status string) bool {
 // 事件：snapshot 任务快照（SimJob 结构，与快照接口同构）；终态后服务端主动关闭流。
 // 客户端断开（关标签、切页）时 r.Context() 取消，订阅随之退出，后端不留空转。
 func (h *KafkaHandler) simStream(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	snap, ch, unsub := h.mgr.WatchSim(r.PathValue("job"))
+	jobID := r.PathValue("job")
+	// 归属校验必须在订阅任务、写 text/event-stream 响应头之前完成。
+	if _, err := ownedSimJob(jobID, cfg.ID, h.mgr.SimOf); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	snap, ch, unsub := h.mgr.WatchSim(jobID)
 	if snap == nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("kafka: 找不到模拟发送任务 %s", r.PathValue("job")))
+		writeErr(w, http.StatusNotFound, simNotFound(jobID))
 		return
 	}
 	defer unsub()

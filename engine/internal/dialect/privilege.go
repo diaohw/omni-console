@@ -71,7 +71,8 @@ func hostIdent(name string) bool {
 	return true
 }
 
-func quotePriv(typ conn.ConnType, name string) string {	if typ == conn.TypeMySQL {
+func quotePriv(typ conn.ConnType, name string) string {
+	if typ == conn.TypeMySQL || typ == conn.TypeClickHouse {
 		return "`" + name + "`"
 	}
 	return `"` + name + `"`
@@ -86,6 +87,9 @@ func GranteesSQL(typ conn.ConnType) (string, error) {
 		return "SELECT rolname, rolcanlogin FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY rolname", nil
 	case conn.TypeDM:
 		return "SELECT USERNAME FROM DBA_USERS ORDER BY USERNAME", nil
+	case conn.TypeClickHouse:
+		// ClickHouse 用户不带 host，用户/角色均在 system.users
+		return "SELECT name FROM system.users ORDER BY name", nil
 	}
 	return "", fmt.Errorf("连接类型 %s 不支持权限管理", typ)
 }
@@ -110,6 +114,11 @@ func ParseGrantees(typ conn.ConnType, rows [][]any) []Grantee {
 		case conn.TypePostgres:
 			if len(r) > 1 {
 				g.Role = fmt.Sprint(r[1]) != "true" && fmt.Sprint(r[1]) != "t"
+			}
+		case conn.TypeClickHouse:
+			// default 为内置管理员账号，标出系统账号避免误操作
+			if g.Name == "default" {
+				g.Note = "系统账号"
 			}
 		}
 		out = append(out, g)
@@ -139,6 +148,15 @@ func GrantsSQL(typ conn.ConnType, g Grantee) (string, error) {
   FROM DBA_TAB_PRIVS
  WHERE GRANTEE = '%s'
  ORDER BY OWNER, TABLE_NAME, PRIVILEGE`, strings.ToUpper(esc(g.Name, "'", "''"))), nil
+	case conn.TypeClickHouse:
+		// system.grants 按 (database, table) 粒度记录授权；库级授权的 table 为空。
+		// database/table 是保留字，统一加反引号；is_partial_revoke=1 的记录是撤销标记，不展示。
+		return fmt.Sprintf("SELECT concat(if(ifNull(`database`, '') = '', '*', ifNull(`database`, '')), '.', "+
+			"if(ifNull(`table`, '') = '', '*', ifNull(`table`, ''))) AS obj_name, "+
+			"ifNull(toString(access_type), '') AS priv_name, "+
+			"if(ifNull(grant_option, 0) = 0, 'NO', 'YES') AS grantable "+
+			"FROM system.grants WHERE ifNull(user_name, '') = '%s' AND ifNull(is_partial_revoke, 0) = 0 "+
+			"ORDER BY obj_name, priv_name", esc(g.Name, "'", "''")), nil
 	}
 	return "", fmt.Errorf("连接类型 %s 不支持权限管理", typ)
 }
@@ -267,6 +285,52 @@ func GrantSQL(typ conn.ConnType, req *PrivReq, revoke bool) (string, error) {
 			return sqlText, nil
 		}
 		return "", fmt.Errorf("请选择模式与表")
+	case conn.TypeClickHouse:
+		// 权限类型转换：ClickHouse 的 UPDATE / DELETE 需要写成 ALTER UPDATE / ALTER DELETE
+		privSQL := priv
+		switch priv {
+		case "UPDATE":
+			privSQL = "ALTER UPDATE"
+		case "DELETE":
+			privSQL = "ALTER DELETE"
+		case "EXECUTE", "REFERENCES":
+			return "", fmt.Errorf("ClickHouse 不支持权限类型：%s", priv)
+		}
+		db := req.Database
+		if db == "" {
+			db = req.Schema
+		}
+		if db == "" {
+			return "", fmt.Errorf("缺少库名")
+		}
+		if db != "*" && !privIdent(db) {
+			return "", fmt.Errorf("非法的库名")
+		}
+		if req.Table != "" && req.Table != "*" && !privIdent(req.Table) {
+			return "", fmt.Errorf("非法表名")
+		}
+		var target string
+		switch {
+		case db == "*" || req.Table == "*":
+			if db == "*" {
+				target = "*.*"
+			} else {
+				target = quotePriv(typ, db) + ".*"
+			}
+		case req.Table != "":
+			target = quotePriv(typ, db) + "." + quotePriv(typ, req.Table)
+		default:
+			target = quotePriv(typ, db) + ".*"
+		}
+		role := quotePriv(typ, req.Grantee)
+		if revoke {
+			return fmt.Sprintf("REVOKE %s ON %s FROM %s", privSQL, target, role), nil
+		}
+		sqlText := fmt.Sprintf("GRANT %s ON %s TO %s", privSQL, target, role)
+		if req.WithGrant {
+			sqlText += " WITH GRANT OPTION"
+		}
+		return sqlText, nil
 	}
 	return "", fmt.Errorf("连接类型 %s 不支持权限管理", typ)
 }

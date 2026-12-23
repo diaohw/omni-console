@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Omni Console 引擎 API
-  version: 0.3.0
+  version: 0.7.0
   description: |
     统一数据库与中间件运维控制台的 Go 核心引擎接口契约。
     部署模式只有两种：单机（standalone，桌面端与 Web 自托管都在此列）与集群（cluster），
@@ -17,6 +17,23 @@ info:
        不再需要剩余数据时调用 `DELETE` 主动释放连接。
 
     流式会话由引擎持有游标，空闲超过 3 分钟自动回收，单会话累计行数上限 50 万行。
+
+    ## 鉴权与权限
+    `standalone` 模式不校验登录；`cluster` 模式除 `GET /healthz`、`POST /api/auth/login`、
+    `GET /api/auth/mode` 外均要求 `Authorization: Bearer <token>`，未登录返回 401。token 为服务端
+    随机会话令牌（不是 JWT），默认 30 天有效并在临近过期时滑动续期，落库后重启仍有效；登出或改密后失效。
+
+    `cluster` 模式按当前会话用户在服务端记录的角色鉴权：`admin` 可访问全部管理与数据 API；`user` 仅可
+    `GET /api/auth/me`、`POST /api/auth/logout`、`POST /api/auth/password` 以及自己的
+    `GET/PUT/DELETE /api/preferences`，其余接口返回 403。WebSocket 与下载等无法设置请求头的客户端
+    也可用 `?token=` 传递同一个会话令牌（注意避免把带 token 的 URL 写入日志）。
+
+    ## 密钥与凭据
+    集群模式必须在首次启动前显式配置 `OMNI_MASTER_KEY`（至少 32 字节、至少 8 种不同字符的高熵文本，
+    例如 `openssl rand -base64 32`），未配置或过弱将拒绝启动；`standalone` 未配置时告警并沿用兼容密钥。
+    连接密码、SSH 密码、SSL 私钥、HTTP 隧道密码及敏感 `extra` 键由 AES-256-GCM 加密落库，读取接口
+    不回传明文，仅通过 `secretsSet` 提示已保存的字段；写入时留空或掩码占位符表示沿用，显式清除使用
+    `clearSecrets`。
   contact:
     name: Omni Console
 servers:
@@ -42,18 +59,29 @@ tags:
   - name: Redis
   - name: MongoDB
   - name: Elasticsearch
+  - name: InfluxDB
   - name: Kafka
   - name: RabbitMQ
   - name: Zookeeper
   - name: SSH/SFTP
   - name: 引擎设置
   - name: WebSocket
+  - name: 数据库·模型
+    description: ER 模型与结构文档
+  - name: MQTT
+    description: MQTT 客户端、订阅与消息发布
+  - name: 用户偏好
+    description: 当前用户的界面偏好设置
+  - name: RocketMQ
+    description: RocketMQ 主题、消费组与消息操作
+  - name: 健康检查
+    description: 进程存活探针
 
 paths:
   # ---------------- 鉴权 ----------------
   /api/auth/mode:
     get:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 部署鉴权模式（公开接口）
       description: |
         cluster 模式返回 `{"authRequired": true}`，standalone（含桌面端）为 false。
@@ -68,15 +96,18 @@ paths:
                 type: object
                 properties:
                   authRequired: { type: boolean }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/auth/login:
     post:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 登录（仅 cluster 模式启用）
       description: |
         成功后返回会话 token，后续请求带 `Authorization: Bearer <token>`。
-        首次初始化管理员账号取自 `OMNI_ADMIN_USER` / `OMNI_ADMIN_PASSWORD`
-        （或构建时 -X 注入的默认值），用户已存在时不会被环境变量覆盖。
+        首次初始化管理员账号取自 `OMNI_ADMIN_USER`（默认 `admin`）；`OMNI_ADMIN_PASSWORD` 可显式指定，但必须至少 12 个字符、不超过 72 字节、包含大写/小写/数字/符号中至少三类且不含空白或控制字符。未设置口令时仅首次启动生成一次随机口令并输出到 stderr；已有用户数据不会被环境变量改写。
       security: []
       requestBody:
         required: true
@@ -93,18 +124,24 @@ paths:
                 $ref: '#/components/schemas/LoginResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/auth/logout:
     post:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 退出登录（吊销当前 token）
       responses:
         '200':
           description: 已注销
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/auth/me:
     get:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 当前登录账号
       description: 未启用鉴权的单机模式返回本机管理员（username=local）。
       responses:
@@ -116,10 +153,12 @@ paths:
                 $ref: '#/components/schemas/UserAccount'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/auth/password:
     post:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 修改自己的密码（校验原密码）
       requestBody:
         required: true
@@ -127,7 +166,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [oldPassword, newPassword]
+              required: [ oldPassword, newPassword ]
               properties:
                 oldPassword: { type: string, format: password }
                 newPassword: { type: string, format: password, minLength: 6 }
@@ -136,10 +175,12 @@ paths:
           description: 已修改
         '400':
           description: 原密码不正确或新密码不合规
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/auth/users:
     get:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 列出用户（需管理员）
       responses:
         '200':
@@ -152,8 +193,10 @@ paths:
                   $ref: '#/components/schemas/UserAccount'
         '403':
           description: 需要管理员权限
+        "500":
+          $ref: "#/components/responses/ServerError"
     post:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 新建用户（需管理员）
       requestBody:
         required: true
@@ -161,20 +204,22 @@ paths:
           application/json:
             schema:
               type: object
-              required: [username, password]
+              required: [ username, password ]
               properties:
                 username: { type: string }
                 password: { type: string, format: password, minLength: 6 }
-                role: { type: string, enum: [admin, user] }
+                role: { type: string, enum: [ admin, user ] }
       responses:
         '200':
           description: 已创建
         '400':
           description: 用户已存在或参数不合规
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/auth/users/{username}:
     put:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 调整角色（需管理员，至少保留一个管理员）
       parameters:
         - name: username
@@ -187,16 +232,18 @@ paths:
           application/json:
             schema:
               type: object
-              required: [role]
+              required: [ role ]
               properties:
-                role: { type: string, enum: [admin, user] }
+                role: { type: string, enum: [ admin, user ] }
       responses:
         '200':
           description: 已更新
         '400':
           description: 角色非法或会移除最后一个管理员
+        "500":
+          $ref: "#/components/responses/ServerError"
     delete:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 删除用户（需管理员，不能删自己/最后一个管理员）
       parameters:
         - name: username
@@ -208,10 +255,12 @@ paths:
           description: 已删除
         '400':
           description: 不能删除当前账号或最后一个管理员
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/auth/users/{username}/password:
     post:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 重置他人密码（需管理员）
       parameters:
         - name: username
@@ -224,7 +273,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [password]
+              required: [ password ]
               properties:
                 password: { type: string, format: password, minLength: 6 }
       responses:
@@ -232,10 +281,12 @@ paths:
           description: 已重置
         '400':
           description: 用户不存在或密码不合规
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/auth/audits:
     get:
-      tags: [鉴权]
+      tags: [ 鉴权 ]
       summary: 查询审计日志
       parameters:
         - name: limit
@@ -250,11 +301,15 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/AuditRecord'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- 连接管理 ----------------
   /api/connections:
     get:
-      tags: [连接管理]
+      tags: [ 连接管理 ]
       summary: 列出连接（密码已清空）
       responses:
         '200':
@@ -265,8 +320,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/ConnConfig'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     post:
-      tags: [连接管理]
+      tags: [ 连接管理 ]
       summary: 新建连接（密码 AES-GCM 加密落库）
       requestBody:
         required: true
@@ -281,10 +340,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ConnConfig'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/connections/test:
     post:
-      tags: [连接管理]
+      tags: [ 连接管理 ]
       summary: 测试连接（不落库）
       requestBody:
         required: true
@@ -303,12 +366,16 @@ paths:
                   ok: { type: boolean }
                   message: { type: string }
                   version: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/connections/{id}:
     parameters:
       - $ref: '#/components/parameters/ConnId'
     get:
-      tags: [连接管理]
+      tags: [ 连接管理 ]
       summary: 取单个连接
       responses:
         '200':
@@ -319,8 +386,10 @@ paths:
                 $ref: '#/components/schemas/ConnConfig'
         '404':
           $ref: '#/components/responses/NotFound'
+        "500":
+          $ref: "#/components/responses/ServerError"
     put:
-      tags: [连接管理]
+      tags: [ 连接管理 ]
       summary: 更新连接
       requestBody:
         required: true
@@ -335,17 +404,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ConnConfig'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     delete:
-      tags: [连接管理]
+      tags: [ 连接管理 ]
       summary: 删除连接
       responses:
         '204':
           description: 已删除
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- 分组 ----------------
   /api/groups:
     get:
-      tags: [分组]
+      tags: [ 分组 ]
       summary: 列出分组
       responses:
         '200':
@@ -356,8 +433,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Group'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     post:
-      tags: [分组]
+      tags: [ 分组 ]
       summary: 新建分组
       requestBody:
         required: true
@@ -372,10 +453,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Group'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/groups/order:
     put:
-      tags: [分组]
+      tags: [ 分组 ]
       summary: 保存同级分组顺序（拖拽排序）
       description: ids 为同一 parentId 下分组的完整先后顺序，服务端按顺序写入 sort_order。
       requestBody:
@@ -384,7 +469,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [parentId, ids]
+              required: [ parentId, ids ]
               properties:
                 parentId:
                   type: string
@@ -401,6 +486,10 @@ paths:
                 type: object
                 properties:
                   ok: { type: boolean }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/groups/{id}:
     parameters:
@@ -409,7 +498,7 @@ paths:
         required: true
         schema: { type: string }
     put:
-      tags: [分组]
+      tags: [ 分组 ]
       summary: 更新分组
       requestBody:
         required: true
@@ -424,12 +513,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Group'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     delete:
-      tags: [分组]
+      tags: [ 分组 ]
       summary: 删除分组
       responses:
         '204':
           description: 已删除
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- 数据库·查询 ----------------
   /api/database/{id}/query:
@@ -438,7 +535,7 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     post:
-      tags: [数据库·查询]
+      tags: [ 数据库·查询 ]
       summary: 一次性执行查询（小结果集）
       description: 结果全部读入内存后返回；大结果集请改用 /query/stream。
       requestBody:
@@ -447,7 +544,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [sql]
+              required: [ sql ]
               properties:
                 sql: { type: string }
                 limit:
@@ -473,7 +570,7 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     post:
-      tags: [数据库·查询]
+      tags: [ 数据库·查询 ]
       summary: 执行 DML/DDL，返回影响行数
       description: 只读连接会拒绝非查询语句（403）；DDL 会写入审计日志。
       requestBody:
@@ -482,7 +579,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [sql]
+              required: [ sql ]
               properties:
                 sql: { type: string }
                 database: { type: string }
@@ -499,6 +596,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/query/stream:
     parameters:
@@ -506,7 +605,7 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     post:
-      tags: [数据库·查询]
+      tags: [ 数据库·查询 ]
       summary: 开局流式查询，返回 queryId 与首块数据
       description: |
         引擎在服务端持有游标，本次请求只返回首块（chunk 行）。
@@ -540,7 +639,7 @@ paths:
         description: 本次拉取行数，默认 500，上限 5000
         schema: { type: integer, default: 500 }
     get:
-      tags: [数据库·查询]
+      tags: [ 数据库·查询 ]
       summary: 从已有会话继续拉取一块数据
       responses:
         '200':
@@ -555,12 +654,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        "500":
+          $ref: "#/components/responses/ServerError"
     delete:
-      tags: [数据库·查询]
+      tags: [ 数据库·查询 ]
       summary: 关闭会话，释放游标与数据库连接
       responses:
         '204':
           description: 已关闭（会话不存在也返回 204）
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/query/{queryId}/close:
     parameters:
@@ -570,16 +675,20 @@ paths:
         required: true
         schema: { type: string }
     post:
-      tags: [数据库·查询]
+      tags: [ 数据库·查询 ]
       summary: 关闭会话（DELETE 的兼容写法）
       responses:
         '204':
           description: 已关闭
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- 数据库·元数据 ----------------
   /api/dialects:
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 方言能力表（前端据此决定结构树显示哪些节点）
       responses:
         '200':
@@ -589,12 +698,16 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/databases:
     parameters:
       - $ref: '#/components/parameters/ConnId'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出数据库
       responses:
         '200':
@@ -604,12 +717,16 @@ paths:
               schema:
                 type: array
                 items: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/schemas:
     parameters:
       - $ref: '#/components/parameters/ConnId'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出 schema（PostgreSQL / 达梦）
       responses:
         '200':
@@ -619,6 +736,10 @@ paths:
               schema:
                 type: array
                 items: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/tables:
     parameters:
@@ -626,7 +747,7 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出表
       responses:
         '200':
@@ -637,6 +758,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/TableMeta'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/columns:
     parameters:
@@ -645,7 +770,7 @@ paths:
       - $ref: '#/components/parameters/Schema'
       - $ref: '#/components/parameters/Table'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出表的列
       responses:
         '200':
@@ -656,13 +781,17 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/ColumnMeta'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/views:
     parameters:
       - $ref: '#/components/parameters/ConnId'
       - $ref: '#/components/parameters/Schema'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出视图
       responses:
         '200':
@@ -673,13 +802,17 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/TableMeta'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/matviews:
     parameters:
       - $ref: '#/components/parameters/ConnId'
       - $ref: '#/components/parameters/Schema'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出物化视图（PostgreSQL）
       responses:
         '200':
@@ -690,6 +823,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/TableMeta'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/indexes:
     parameters:
@@ -697,7 +834,7 @@ paths:
       - $ref: '#/components/parameters/Schema'
       - $ref: '#/components/parameters/Table'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出索引
       responses:
         '200':
@@ -709,13 +846,17 @@ paths:
                 items:
                   type: object
                   additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/procedures:
     parameters:
       - $ref: '#/components/parameters/ConnId'
       - $ref: '#/components/parameters/Schema'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出存储过程/函数
       responses:
         '200':
@@ -727,6 +868,10 @@ paths:
                 items:
                   type: object
                   additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/foreignkeys:
     parameters:
@@ -734,7 +879,7 @@ paths:
       - $ref: '#/components/parameters/Schema'
       - $ref: '#/components/parameters/Table'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出外键
       responses:
         '200':
@@ -746,6 +891,10 @@ paths:
                 items:
                   type: object
                   additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/checks:
     parameters:
@@ -753,7 +902,7 @@ paths:
       - $ref: '#/components/parameters/Schema'
       - $ref: '#/components/parameters/Table'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出检查约束
       responses:
         '200':
@@ -765,6 +914,10 @@ paths:
                 items:
                   type: object
                   additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/triggers:
     parameters:
@@ -772,7 +925,7 @@ paths:
       - $ref: '#/components/parameters/Schema'
       - $ref: '#/components/parameters/Table'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 列出触发器
       responses:
         '200':
@@ -784,12 +937,16 @@ paths:
                 items:
                   type: object
                   additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/stats:
     parameters:
       - $ref: '#/components/parameters/ConnId'
     get:
-      tags: [数据库·元数据]
+      tags: [ 数据库·元数据 ]
       summary: 服务端版本与各库容量统计
       responses:
         '200':
@@ -798,6 +955,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ServerInfo'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- 数据库·表操作 ----------------
   /api/database/{id}/table/data:
@@ -821,7 +982,7 @@ paths:
         description: 附加原生 WHERE 片段
         schema: { type: string }
     get:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 分页浏览表数据
       responses:
         '200':
@@ -831,6 +992,10 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/ddl:
     parameters:
@@ -839,7 +1004,7 @@ paths:
       - $ref: '#/components/parameters/Schema'
       - $ref: '#/components/parameters/Table'
     get:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 取建表语句
       responses:
         '200':
@@ -850,6 +1015,10 @@ paths:
                 type: object
                 properties:
                   ddl: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/ddl/rebuild:
     parameters:
@@ -858,7 +1027,7 @@ paths:
       - $ref: '#/components/parameters/Schema'
       - $ref: '#/components/parameters/Table'
     get:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 对照「原生 DDL」与「按采集结构重建的 DDL」
       responses:
         '200':
@@ -868,6 +1037,10 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/ddl/backup:
     parameters:
@@ -876,7 +1049,7 @@ paths:
       - $ref: '#/components/parameters/Schema'
       - $ref: '#/components/parameters/Table'
     post:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 备份建表语句到本地 ddl-backup 目录
       responses:
         '200':
@@ -887,6 +1060,10 @@ paths:
                 type: object
                 properties:
                   path: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/alter:
     parameters:
@@ -894,7 +1071,7 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     post:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 结构化结构变更（字段/索引/外键/检查/触发器/注释）
       description: 前端只传结构化定义，SQL 由后端按方言生成；变更前后各采一次结构快照写入 ddl-history。
       requestBody:
@@ -918,13 +1095,15 @@ paths:
                   affected: { type: integer }
         '400':
           $ref: '#/components/responses/BadRequest'
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/rename:
     parameters:
       - $ref: '#/components/parameters/ConnId'
       - $ref: '#/components/parameters/Database'
     post:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 重命名表
       requestBody:
         required: true
@@ -932,7 +1111,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [schema, table, newName]
+              required: [ schema, table, newName ]
               properties:
                 schema: { type: string }
                 table: { type: string }
@@ -944,13 +1123,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AlterResult'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/duplicate:
     parameters:
       - $ref: '#/components/parameters/ConnId'
       - $ref: '#/components/parameters/Database'
     post:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 复制表结构与数据
       requestBody:
         required: true
@@ -958,7 +1141,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [schema, table, newName]
+              required: [ schema, table, newName ]
               properties:
                 schema: { type: string }
                 table: { type: string }
@@ -971,6 +1154,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AlterResult'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/update:
     parameters:
@@ -978,7 +1165,7 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     post:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 更新数据行
       requestBody:
         required: true
@@ -993,6 +1180,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExecResult'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/insert:
     parameters:
@@ -1000,7 +1191,7 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     post:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 插入数据行
       requestBody:
         required: true
@@ -1015,6 +1206,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExecResult'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/table/delete:
     parameters:
@@ -1022,7 +1217,7 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     post:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 删除数据行
       requestBody:
         required: true
@@ -1037,13 +1232,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExecResult'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/er/layout:
     parameters:
       - $ref: '#/components/parameters/ConnId'
       - $ref: '#/components/parameters/Schema'
     get:
-      tags: [数据库·模型]
+      tags: [ 数据库·模型 ]
       summary: 读取 ER 图布局（按 库.模式 存取）
       responses:
         '200':
@@ -1070,8 +1269,12 @@ paths:
                       x: { type: number }
                       y: { type: number }
                   updatedAt: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     put:
-      tags: [数据库·模型]
+      tags: [ 数据库·模型 ]
       summary: 保存 ER 图布局（1MB 上限，写审计 er_layout）
       requestBody:
         required: true
@@ -1093,8 +1296,12 @@ paths:
                 properties:
                   schema: { type: string }
                   updatedAt: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     delete:
-      tags: [数据库·模型]
+      tags: [ 数据库·模型 ]
       summary: 重置 ER 图布局（删除该 库.模式 的记录）
       responses:
         '200':
@@ -1105,6 +1312,10 @@ paths:
                 type: object
                 properties:
                   deleted: { type: boolean }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/database/{id}/schema-doc:
     parameters:
@@ -1112,14 +1323,14 @@ paths:
       - $ref: '#/components/parameters/Database'
       - $ref: '#/components/parameters/Schema'
     get:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 导出数据库设计文档（md / html / docx）
       parameters:
         - name: format
           in: query
           schema:
             type: string
-            enum: [md, html, docx]
+            enum: [ md, html, docx ]
             default: md
       responses:
         '200':
@@ -1134,10 +1345,12 @@ paths:
             application/vnd.openxmlformats-officedocument.wordprocessingml.document: {}
         '400':
           description: format 非法
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/ddl-history:
     get:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 查询表结构变更历史
       parameters:
         - name: connId
@@ -1158,6 +1371,10 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/DDLHistoryRecord'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/ddl-history/{id}/ddl:
     parameters:
@@ -1168,9 +1385,9 @@ paths:
       - name: side
         in: query
         description: before（变更前，默认）/ after（变更后）
-        schema: { type: string, enum: [before, after] }
+        schema: { type: string, enum: [ before, after ] }
     get:
-      tags: [数据库·表操作]
+      tags: [ 数据库·表操作 ]
       summary: 把历史快照拼回可执行 DDL
       responses:
         '200':
@@ -1181,29 +1398,41 @@ paths:
                 type: object
                 properties:
                   ddl: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- Redis ----------------
   # 下列 Redis 路径都接受可选的 query 参数 db=<库号>，指定在哪个库上操作；
   # 不传则使用连接配置里的默认库。前端树上浏览非默认库时靠它保持读写落在同一个库。
   /api/redis/{id}/databases:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 库列表（库号 + 键数量）
       description: 键数来自 INFO keyspace；库总数来自 CONFIG GET databases，CONFIG 被禁用时按 16 或最大有键库 + 1 兜底。
       responses:
         '200': { description: '[{ "db": 0, "keys": 35 }, ...]' }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/redis/{id}/info:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: INFO 概览
       responses:
         '200': { description: 键值对形式的服务端信息 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/redis/{id}/keys:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 扫描键（支持 pattern / cursor / count）
       parameters:
         - name: pattern
@@ -1217,10 +1446,14 @@ paths:
           schema: { type: integer, default: 100 }
       responses:
         '200': { description: 键列表与下一个游标 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/redis/{id}/value:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 按类型读取键值（string/hash/list/set/zset）
       parameters:
         - name: key
@@ -1229,10 +1462,14 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 键值与类型 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/redis/{id}/detail:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 键详情（类型、TTL、编码、内存占用）
       parameters:
         - name: key
@@ -1241,10 +1478,14 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 键详情 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/redis/{id}/size:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 集合类键的元素数量
       parameters:
         - name: key
@@ -1253,17 +1494,25 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 数量 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/redis/{id}/slowlog:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 慢查询日志
       responses:
         '200': { description: 慢日志条目 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/redis/{id}/exec:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 执行任意命令
       requestBody:
         required: true
@@ -1275,31 +1524,83 @@ paths:
                 command: { type: string, description: 完整命令行，如 GET foo }
       responses:
         '200': { description: 命令返回 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/redis/{id}/expire:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 设置 TTL
       responses:
         '200': { description: 是否成功 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key:
+                  type: string
+                ttl:
+                  type: integer
   /api/redis/{id}/rename:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 重命名键
       responses:
         '200': { description: 是否成功 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                oldKey:
+                  type: string
+                newKey:
+                  type: string
   /api/redis/{id}/set:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 写入 string 值
       responses:
         '200': { description: 是否成功 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key:
+                  type: string
+                type:
+                  type: string
+                value:
+                  type: object
+                  additionalProperties: true
   /api/redis/{id}/key:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     delete:
-      tags: [Redis]
+      tags: [ Redis ]
       summary: 删除键
       parameters:
         - name: key
@@ -1308,19 +1609,27 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 删除结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- MongoDB ----------------
   /api/mongo/{id}/databases:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [MongoDB]
+      tags: [ MongoDB ]
       summary: 列出数据库
       responses:
         '200': { description: 库名列表 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/mongo/{id}/collections:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [MongoDB]
+      tags: [ MongoDB ]
       summary: 列出集合
       parameters:
         - name: database
@@ -1328,10 +1637,14 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 集合名列表 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/mongo/{id}/find:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [MongoDB]
+      tags: [ MongoDB ]
       summary: 查询文档（JSON filter）
       requestBody:
         required: true
@@ -1346,47 +1659,122 @@ paths:
                 limit: { type: integer, default: 50 }
       responses:
         '200': { description: 文档数组 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/mongo/{id}/insert:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [MongoDB]
+      tags: [ MongoDB ]
       summary: 插入文档
       responses:
         '200': { description: 插入结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                database:
+                  type: string
+                collection:
+                  type: string
+                doc:
+                  type: string
+                filter:
+                  type: string
+                update:
+                  type: string
   /api/mongo/{id}/update:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [MongoDB]
+      tags: [ MongoDB ]
       summary: 更新文档
       responses:
         '200': { description: 更新结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                database:
+                  type: string
+                collection:
+                  type: string
+                doc:
+                  type: string
+                filter:
+                  type: string
+                update:
+                  type: string
   /api/mongo/{id}/delete:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [MongoDB]
+      tags: [ MongoDB ]
       summary: 删除文档
       responses:
         '200': { description: 删除结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                database:
+                  type: string
+                collection:
+                  type: string
+                doc:
+                  type: string
+                filter:
+                  type: string
+                update:
+                  type: string
 
   # ---------------- Elasticsearch ----------------
   /api/es/{id}/health:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 集群健康
       responses:
         '200': { description: 健康信息 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/es/{id}/indices:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 索引列表
       responses:
         '200': { description: 索引名与文档数 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/es/{id}/overview:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 集群概览（版本、节点、分片、索引数、文档总数、磁盘占用）
       responses:
         '200':
@@ -1407,10 +1795,14 @@ paths:
                   indexCount: { type: integer }
                   docsCount: { type: integer, format: int64 }
                   storeSize: { type: integer, format: int64, description: 字节 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/es/{id}/index-stats:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 索引体量列表（每个索引的文档数与磁盘占用）
       responses:
         '200':
@@ -1429,10 +1821,14 @@ paths:
                     rep: { type: integer }
                     docsCount: { type: integer, format: int64 }
                     storeSize: { type: integer, format: int64, description: 字节 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/es/{id}/mapping:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 索引映射
       parameters:
         - name: index
@@ -1441,10 +1837,14 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: mapping }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/es/{id}/search:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: DSL 查询
       requestBody:
         required: true
@@ -1457,24 +1857,62 @@ paths:
                 dsl: { type: object, additionalProperties: true }
       responses:
         '200': { description: 命中结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/es/{id}/index:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 写入文档
       responses:
         '200': { description: 写入结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                index:
+                  type: string
+                id:
+                  type: string
+                doc:
+                  type: string
   /api/es/{id}/delete:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 删除文档
       responses:
         '200': { description: 删除结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                index:
+                  type: string
+                id:
+                  type: string
+                doc:
+                  type: string
   /api/es/{id}/query:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 结构化条件查询（字段 + 操作 + 值，DSL 由引擎拼装）
       requestBody:
         required: true
@@ -1484,7 +1922,7 @@ paths:
               type: object
               properties:
                 index: { type: string }
-                logic: { type: string, enum: [and, or] }
+                logic: { type: string, enum: [ and, or ] }
                 from: { type: integer }
                 size: { type: integer, maximum: 500 }
                 conditions:
@@ -1495,15 +1933,19 @@ paths:
                       field: { type: string }
                       op:
                         type: string
-                        enum: [eq, ne, like, phrase, prefix, wildcard, gt, gte, lt, lte, exists]
+                        enum: [ eq, ne, like, phrase, prefix, wildcard, gt, gte, lt, lte, exists ]
                       value: { type: string }
       responses:
         '200':
           description: 命中结果，附 _query 回带本次生成的 DSL
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/es/{id}/create-index:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 新建索引
       requestBody:
         required: true
@@ -1511,17 +1953,21 @@ paths:
           application/json:
             schema:
               type: object
-              required: [name]
+              required: [ name ]
               properties:
                 name: { type: string, description: 小写字母、数字、- _ . }
                 shards: { type: integer, default: 1 }
                 replicas: { type: integer, default: 1 }
       responses:
         '200': { description: 创建结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/es/{id}/delete-docs:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Elasticsearch]
+      tags: [ Elasticsearch ]
       summary: 批量删除文档
       requestBody:
         required: true
@@ -1529,7 +1975,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [index, ids]
+              required: [ index, ids ]
               properties:
                 index: { type: string }
                 ids:
@@ -1537,19 +1983,278 @@ paths:
                   items: { type: string }
       responses:
         '200': { description: 删除结果，deleted 为成功条数 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+
+  # ---------------- InfluxDB ----------------
+  /api/influxdb/{id}/health:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    get:
+      tags: [ InfluxDB ]
+      summary: InfluxDB 健康状态
+      description: 透传上游 `/health` 的主要字段；即使上游返回 503，只要响应有效仍返回 200 JSON，由 `status` 表示健康状态；上游不可达等返回错误。
+      responses:
+        '200':
+          description: InfluxDB 健康信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfluxHealth'
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/influxdb/{id}/overview:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    get:
+      tags: [ InfluxDB ]
+      summary: InfluxDB 概览（状态、版本、组织与 Bucket 统计）
+      responses:
+        '200':
+          description: InfluxDB 概览
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfluxOverview'
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/influxdb/{id}/buckets:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    get:
+      tags: [ InfluxDB ]
+      summary: Bucket 列表
+      responses:
+        '200':
+          description: 当前组织下的 Bucket 列表（含系统 Bucket）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InfluxBucketStat'
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags: [ InfluxDB ]
+      summary: 新建 Bucket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InfluxCreateBucketRequest'
+      responses:
+        '200':
+          description: 创建结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/influxdb/{id}/measurements:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    get:
+      tags: [ InfluxDB ]
+      summary: Measurement 列表
+      parameters:
+        - name: bucket
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: measurement 名称列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/influxdb/{id}/schema:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    get:
+      tags: [ InfluxDB ]
+      summary: Measurement 的字段与 Tag
+      parameters:
+        - name: bucket
+          in: query
+          required: true
+          schema: { type: string }
+        - name: measurement
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: measurement 的 fields 与 tags
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfluxSchema'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/influxdb/{id}/query:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    post:
+      tags: [ InfluxDB ]
+      summary: 执行 Flux 查询
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InfluxQueryRequest'
+      responses:
+        '200':
+          description: 查询结果与耗时
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfluxQueryResult'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/influxdb/{id}/write:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    post:
+      tags: [ InfluxDB ]
+      summary: Line Protocol 写入
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InfluxWriteRequest'
+      responses:
+        '200':
+          description: 写入结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/influxdb/{id}/delete:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    post:
+      tags: [ InfluxDB ]
+      summary: 按时间范围删除数据（不可恢复）
+      description: 按时间范围删除指定 Bucket 的数据，前端须二次确认；`start` / `stop` 为 RFC3339 时间。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InfluxDeleteRequest'
+      responses:
+        '200':
+          description: 删除结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- Kafka ----------------
   /api/kafka/{id}/topics:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Kafka]
+      tags: [ Kafka ]
       summary: 主题列表
       responses:
         '200': { description: 主题与分区数 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    delete:
+      tags:
+        - Kafka
+      summary: 删除主题
+      parameters:
+        - name: topic
+          in: query
+          required: false
+          description: 主题名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - Kafka
+      summary: 创建主题
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                partitions:
+                  type: integer
+                replicationFactor:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/kafka/{id}/partitions:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Kafka]
+      tags: [ Kafka ]
       summary: 分区与位点
       parameters:
         - name: topic
@@ -1558,17 +2263,75 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 分区信息 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - Kafka
+      summary: 增加分区
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                total:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/kafka/{id}/groups:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Kafka]
+      tags: [ Kafka ]
       summary: 消费者组
       responses:
         '200': { description: 消费组列表 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    delete:
+      tags:
+        - Kafka
+      summary: 删除消费组
+      parameters:
+        - name: group
+          in: query
+          required: false
+          description: 消费组
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/kafka/{id}/grouplags:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Kafka]
+      tags: [ Kafka ]
       summary: 消费组堆积
       parameters:
         - name: group
@@ -1577,10 +2340,14 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 各分区 lag }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/kafka/{id}/messages:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Kafka]
+      tags: [ Kafka ]
       summary: 拉取消息
       parameters:
         - name: topic
@@ -1595,10 +2362,14 @@ paths:
           schema: { type: integer, default: 50 }
       responses:
         '200': { description: 消息数组 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/kafka/{id}/messages/stream:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Kafka]
+      tags: [ Kafka ]
       summary: 实时接收消息（SSE）
       description: |
         以 `text/event-stream` 推送新消息，替代前端定时轮询。
@@ -1629,63 +2400,372 @@ paths:
             text/event-stream:
               schema: { type: string }
         '404': { description: 连接不存在 }
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/kafka/{id}/produce:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Kafka]
+      tags: [ Kafka ]
       summary: 生产消息
       responses:
         '200': { description: 写入结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                key:
+                  type: string
+                value:
+                  type: string
 
   # ---------------- RabbitMQ ----------------
   /api/rabbitmq/{id}/overview:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [RabbitMQ]
+      tags: [ RabbitMQ ]
       summary: 概览（节点、队列数、消息速率）
       responses:
         '200': { description: overview }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/rabbitmq/{id}/queues:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [RabbitMQ]
+      tags: [ RabbitMQ ]
       summary: 队列列表
       responses:
         '200': { description: 队列数组 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除队列
+      parameters:
+        - name: ifEmpty
+          in: query
+          required: false
+          description: 仅删除空的资源
+          schema:
+            type: boolean
+        - name: ifUnused
+          in: query
+          required: false
+          description: 仅删除未使用的资源
+          schema:
+            type: boolean
+        - name: name
+          in: query
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 创建队列
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                name:
+                  type: string
+                durable:
+                  type: boolean
+                autoDelete:
+                  type: boolean
+                exclusive:
+                  type: boolean
+                arguments:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/rabbitmq/{id}/exchanges:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [RabbitMQ]
+      tags: [ RabbitMQ ]
       summary: 交换机列表
       responses:
         '200': { description: 交换机数组 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除交换机
+      parameters:
+        - name: ifUnused
+          in: query
+          required: false
+          description: 仅删除未使用的资源
+          schema:
+            type: boolean
+        - name: name
+          in: query
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 创建交换机
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                name:
+                  type: string
+                type:
+                  type: string
+                durable:
+                  type: boolean
+                autoDelete:
+                  type: boolean
+                internal:
+                  type: boolean
+                arguments:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/rabbitmq/{id}/bindings:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [RabbitMQ]
+      tags: [ RabbitMQ ]
       summary: 绑定关系
       responses:
         '200': { description: 绑定数组 }
-  /api/rabbitmq/{id}/messages:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除绑定
+      parameters:
+        - name: destType
+          in: query
+          required: true
+          description: 查询参数 destType
+          schema:
+            type: string
+        - name: destination
+          in: query
+          required: false
+          description: 目标路径
+          schema:
+            type: string
+        - name: props
+          in: query
+          required: false
+          description: 查询参数 props
+          schema:
+            type: string
+        - name: source
+          in: query
+          required: true
+          description: 源路径
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     post:
-      tags: [RabbitMQ]
+      tags:
+        - RabbitMQ
+      summary: 创建绑定
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                source:
+                  type: string
+                destType:
+                  type: string
+                destination:
+                  type: string
+                routingKey:
+                  type: string
+                arguments:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/messages:
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
+    post:
+      tags: [ RabbitMQ ]
       summary: 从队列取消息（peek）
       responses:
         '200': { description: 消息数组 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                queue:
+                  type: string
+                ackmode:
+                  type: string
+                count:
+                  type: integer
   /api/rabbitmq/{id}/publish:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [RabbitMQ]
+      tags: [ RabbitMQ ]
       summary: 发布消息到交换机/队列
       responses:
         '200': { description: 发布结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                exchange:
+                  type: string
+                routingKey:
+                  type: string
+                payload:
+                  type: string
+                properties:
+                  type: object
+                  additionalProperties: true
 
   # ---------------- Zookeeper ----------------
   /api/zk/{id}/children:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Zookeeper]
+      tags: [ Zookeeper ]
       summary: 子节点列表
       parameters:
         - name: path
@@ -1693,10 +2773,14 @@ paths:
           schema: { type: string, default: / }
       responses:
         '200': { description: 子节点名 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/zk/{id}/node:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [Zookeeper]
+      tags: [ Zookeeper ]
       summary: 节点详情（数据、version、ctime、临时节点）
       parameters:
         - name: path
@@ -1705,33 +2789,82 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 节点信息 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/zk/{id}/create:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Zookeeper]
+      tags: [ Zookeeper ]
       summary: 创建节点
       responses:
         '200': { description: 创建结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                data:
+                  type: string
   /api/zk/{id}/set:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Zookeeper]
+      tags: [ Zookeeper ]
       summary: 写入节点数据
       responses:
         '200': { description: 写入结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                data:
+                  type: string
   /api/zk/{id}/delete:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [Zookeeper]
+      tags: [ Zookeeper ]
       summary: 删除节点
       responses:
         '200': { description: 删除结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                data:
+                  type: string
 
   # ---------------- SSH / SFTP ----------------
   /api/ssh/{id}/files:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 目录列表
       parameters:
         - name: path
@@ -1739,10 +2872,14 @@ paths:
           schema: { type: string, default: . }
       responses:
         '200': { description: 文件项数组 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/ssh/{id}/file:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 读取文件内容（在线编辑）
       parameters:
         - name: path
@@ -1751,13 +2888,32 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 文件内容 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     post:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 保存文件内容
       responses:
         '200': { description: 保存结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                content:
+                  type: string
     delete:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 删除文件/目录
       parameters:
         - name: path
@@ -1766,10 +2922,14 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: 删除结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/ssh/{id}/download:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 下载文件（二进制流）
       parameters:
         - name: path
@@ -1784,10 +2944,14 @@ paths:
               schema:
                 type: string
                 format: binary
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/ssh/{id}/upload:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 上传文件（multipart）
       requestBody:
         required: true
@@ -1800,43 +2964,133 @@ paths:
                 file: { type: string, format: binary }
       responses:
         '200': { description: 上传结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /api/ssh/{id}/mkdir:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 新建目录
       responses:
         '200': { description: 创建结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
   /api/ssh/{id}/rename:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 重命名/移动
       responses:
         '200': { description: 结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                oldPath:
+                  type: string
+                newPath:
+                  type: string
   /api/ssh/{id}/chmod:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     post:
-      tags: [SSH/SFTP]
+      tags: [ SSH/SFTP ]
       summary: 修改权限
       responses:
         '200': { description: 结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                mode:
+                  type: integer
 
   # ---------------- 引擎设置 ----------------
   /api/settings/engine:
     get:
-      tags: [引擎设置]
+      tags: [ 引擎设置 ]
       summary: 读取引擎设置（存储后端、主密钥状态等）
       responses:
         '200': { description: 设置项 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     put:
-      tags: [引擎设置]
+      tags: [ 引擎设置 ]
       summary: 更新引擎设置
       responses:
         '200': { description: 更新结果 }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                driver:
+                  type: string
+                path:
+                  type: string
+                host:
+                  type: string
+                port:
+                  type: integer
+                user:
+                  type: string
+                password:
+                  type: string
+                database:
+                  type: string
+                sslMode:
+                  type: string
+                dsn:
+                  type: string
+                currentDriver:
+                  type: string
+                currentTarget:
+                  type: string
+                configPath:
+                  type: string
+                restartRequired:
+                  type: boolean
+                switched:
+                  type: boolean
   /api/settings/engine/test:
     post:
-      tags: [引擎设置]
+      tags: [ 引擎设置 ]
       summary: 测试存储后端连通性
       responses:
         '200':
@@ -1848,10 +3102,49 @@ paths:
                 properties:
                   ok: { type: boolean }
                   message: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                driver:
+                  type: string
+                path:
+                  type: string
+                host:
+                  type: string
+                port:
+                  type: integer
+                user:
+                  type: string
+                password:
+                  type: string
+                database:
+                  type: string
+                sslMode:
+                  type: string
+                dsn:
+                  type: string
+                currentDriver:
+                  type: string
+                currentTarget:
+                  type: string
+                configPath:
+                  type: string
+                restartRequired:
+                  type: boolean
+                switched:
+                  type: boolean
 
   /api/settings/runtime:
     get:
-      tags: [引擎设置]
+      tags: [ 引擎设置 ]
       summary: 读取运行期策略（连接空闲回收）
       responses:
         '200':
@@ -1866,8 +3159,12 @@ paths:
                   idleTimeoutSeconds: { type: integer }
                   cachedConnections: { type: integer, description: 当前已登记的缓存连接数 }
                   configPath: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
     put:
-      tags: [引擎设置]
+      tags: [ 引擎设置 ]
       summary: 更新空闲回收阈值（写 config.ini 并立即生效）
       requestBody:
         required: true
@@ -1875,7 +3172,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [idleTimeoutMinutes]
+              required: [ idleTimeoutMinutes ]
               properties:
                 idleTimeoutMinutes:
                   type: integer
@@ -1885,12 +3182,14 @@ paths:
       responses:
         '200': { description: 更新后的运行期设置 }
         '400': { description: 取值越界 }
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   # ---------------- WebSocket ----------------
   /ws/terminal/{id}:
-    parameters: [{ $ref: '#/components/parameters/ConnId' }]
+    parameters: [ { $ref: '#/components/parameters/ConnId' } ]
     get:
-      tags: [WebSocket]
+      tags: [ WebSocket ]
       summary: 交互式 SSH 终端（WebSocket 升级）
       description: |
         升级为 WebSocket 后双向传输终端数据。
@@ -1898,13 +3197,3377 @@ paths:
       responses:
         '101':
           description: 协议切换成功
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/database/{id}/er:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - 数据库·模型
+      summary: 实体关系模型
+      parameters:
+        - name: schema
+          in: query
+          required: false
+          description: 模式名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/database/{id}/privileges:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - 数据库·表操作
+      summary: 权限列表
+      parameters:
+        - name: grantee
+          in: query
+          required: true
+          description: 查询参数 grantee
+          schema:
+            type: string
+        - name: host
+          in: query
+          required: false
+          description: 查询参数 host
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - 数据库·表操作
+      summary: 授予或撤销权限
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                revoke:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/database/{id}/table/compare:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - 数据库·表操作
+      summary: 比较表结构
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                source:
+                  type: object
+                target:
+                  type: object
+                dropExtra:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/database/{id}/table/count:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - 数据库·表操作
+      summary: 统计表行数
+      parameters:
+        - name: schema
+          in: query
+          required: false
+          description: 模式名
+          schema:
+            type: string
+        - name: table
+          in: query
+          required: true
+          description: 表名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/database/{id}/table/maintain:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - 数据库·表操作
+      summary: 执行表维护
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                schema:
+                  type: string
+                table:
+                  type: string
+                op:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/database/{id}/table/maintenance:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - 数据库·表操作
+      summary: 表维护信息
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/database/{id}/table/sync-data:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - 数据库·表操作
+      summary: 同步表数据
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                source:
+                  type: object
+                target:
+                  type: object
+                mode:
+                  type: string
+                keyColumns:
+                  type: array
+                  items:
+                    type: string
+                batchSize:
+                  type: integer
+                maxRows:
+                  type: integer
+                dryRun:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/acls:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - Kafka
+      summary: 删除 ACL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                principal:
+                  type: string
+                host:
+                  type: string
+                resourceType:
+                  type: string
+                resourceName:
+                  type: string
+                operation:
+                  type: string
+                permission:
+                  type: string
+                pattern:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - Kafka
+      summary: ACL 列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - Kafka
+      summary: 创建 ACL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                principal:
+                  type: string
+                host:
+                  type: string
+                resourceType:
+                  type: string
+                resourceName:
+                  type: string
+                operation:
+                  type: string
+                permission:
+                  type: string
+                pattern:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/brokerconfigs:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: Broker 配置
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - Kafka
+      summary: 修改 Broker 配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                broker:
+                  type: integer
+                configs:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/cluster:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 集群概览
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/deleterecords:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 删除主题记录
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                upTo:
+                  type: object
+                  additionalProperties: true
+                toEnd:
+                  type: boolean
+                dryRun:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/groupmembers:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 消费组成员
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/groups/clean:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 清理空消费组
+      parameters:
+        - name: dryRun
+          in: query
+          required: false
+          description: 仅试运行，不落盘
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/groups/offsets:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 重置消费组位点
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group:
+                  type: string
+                topic:
+                  type: string
+                partitions:
+                  type: array
+                  items:
+                    type: integer
+                strategy:
+                  type: string
+                offset:
+                  type: integer
+                timestamp:
+                  type: integer
+                dryRun:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/groups/offsets/import:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 导入消费组位点
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group:
+                  type: string
+                rows:
+                  type: array
+                  items:
+                    type: object
+                dryRun:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/health:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 集群健康
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/logdirs:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 日志目录
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/messages/search:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 搜索消息
+      parameters:
+        - name: field
+          in: query
+          required: false
+          description: 字段名
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: 返回条数上限
+          schema:
+            type: integer
+        - name: maxScan
+          in: query
+          required: false
+          description: 最大扫描条数
+          schema:
+            type: integer
+        - name: q
+          in: query
+          required: false
+          description: 搜索关键字
+          schema:
+            type: string
+        - name: topic
+          in: query
+          required: false
+          description: 主题名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/produce/sim:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 启动模拟消息生产任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topics:
+                  type: array
+                  items:
+                    type: string
+                groups:
+                  type: array
+                  items:
+                    type: string
+                count:
+                  type: integer
+                rate:
+                  type: integer
+                keyTemplate:
+                  type: string
+                valueTemplate:
+                  type: string
+                headers:
+                  type: object
+                  additionalProperties: true
+                partition:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/produce/sim/{job}:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 查询模拟生产任务
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 模拟任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/kafka/{id}/produce/sim/{job}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 取消模拟生产任务
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 模拟任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/kafka/{id}/produce/sim/{job}/stream:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 模拟生产进度流（SSE）
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE 事件流（`text/event-stream`）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 模拟任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/kafka/{id}/subject:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 读取 Schema
+      parameters:
+        - name: subject
+          in: query
+          required: false
+          description: Schema 主题名
+          schema:
+            type: string
+        - name: version
+          in: query
+          required: false
+          description: Schema 版本
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/subjects:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - Kafka
+      summary: 删除 Schema
+      parameters:
+        - name: permanent
+          in: query
+          required: false
+          description: 是否永久删除（1/true）
+          schema:
+            type: boolean
+        - name: subject
+          in: query
+          required: false
+          description: Schema 主题名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - Kafka
+      summary: Schema 主题列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - Kafka
+      summary: 注册 Schema
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                subject:
+                  type: string
+                schemaType:
+                  type: string
+                schema:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/topicconfigs:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 主题配置
+      parameters:
+        - name: topic
+          in: query
+          required: false
+          description: 主题名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    put:
+      tags:
+        - Kafka
+      summary: 修改主题配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                configs:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/topics/batchdelete:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 批量删除主题
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topics:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/topics/elect:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 触发分区 Leader 选举
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                partitions:
+                  type: array
+                  items:
+                    type: integer
+                preferred:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/topics/reassign:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Kafka
+      summary: 迁移分区副本
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                assignments:
+                  type: array
+                  items:
+                    type: object
+                dryRun:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/kafka/{id}/topicstats:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Kafka
+      summary: 主题统计
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/mongo/{id}/count:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - MongoDB
+      summary: 统计集合文档数
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                database:
+                  type: string
+                collection:
+                  type: string
+                filter:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/mqtt/{id}/clients:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - MQTT
+      summary: 在线客户端
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/mqtt/{id}/publish:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - MQTT
+      summary: 发布消息
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                payload:
+                  type: string
+                qos:
+                  type: integer
+                retain:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/mqtt/{id}/publish/batch:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - MQTT
+      summary: 启动批量发布任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                payload:
+                  type: string
+                qos:
+                  type: integer
+                retain:
+                  type: boolean
+                count:
+                  type: integer
+                rate:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/mqtt/{id}/publish/batch/{job}:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - MQTT
+      summary: 查询批量发布任务
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/mqtt/{id}/publish/batch/{job}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - MQTT
+      summary: 取消批量发布任务
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/mqtt/{id}/publish/batch/{job}/stream:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - MQTT
+      summary: 批量发布进度流（SSE）
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE 事件流（`text/event-stream`）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/mqtt/{id}/subscriptions:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - MQTT
+      summary: 订阅列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/mqtt/{id}/topics:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - MQTT
+      summary: 主题列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/preferences:
+    delete:
+      tags:
+        - 用户偏好
+      summary: 清空用户偏好
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - 用户偏好
+      summary: 读取用户偏好
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    put:
+      tags:
+        - 用户偏好
+      summary: 保存用户偏好
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                values:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/channels:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 频道列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/channels/{name}:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 关闭频道
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/connections:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 连接列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/connections/{name}:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 关闭连接
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/definitions:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RabbitMQ
+      summary: Broker 定义导出
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 导入 Broker 定义
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/global-parameters:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除全局参数
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 全局参数列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 新增或更新全局参数
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                value:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/operator-policies:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除运维策略
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 运维策略列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 新增或更新运维策略
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                name:
+                  type: string
+                pattern:
+                  type: string
+                applyTo:
+                  type: string
+                priority:
+                  type: integer
+                definition:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/parameters:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除参数
+      parameters:
+        - name: component
+          in: query
+          required: true
+          description: 组件名
+          schema:
+            type: string
+        - name: name
+          in: query
+          required: false
+          description: 资源名称
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 参数列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 新增或更新参数
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                component:
+                  type: string
+                vhost:
+                  type: string
+                name:
+                  type: string
+                value:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/permissions:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 撤销权限
+      parameters:
+        - name: user
+          in: query
+          required: true
+          description: 用户名
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 权限列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 授予或更新权限
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                user:
+                  type: string
+                configure:
+                  type: string
+                write:
+                  type: string
+                read:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/policies:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除策略
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 策略列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 新增或更新策略
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                name:
+                  type: string
+                pattern:
+                  type: string
+                applyTo:
+                  type: string
+                priority:
+                  type: integer
+                definition:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/publish/batch:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 启动批量发布任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                exchange:
+                  type: string
+                routingKey:
+                  type: string
+                payload:
+                  type: string
+                properties:
+                  type: object
+                  additionalProperties: true
+                count:
+                  type: integer
+                rate:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/publish/batch/{job}:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 查询批量发布任务
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/rabbitmq/{id}/publish/batch/{job}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 取消批量发布任务
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/rabbitmq/{id}/publish/batch/{job}/stream:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 批量发布进度流（SSE）
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE 事件流（`text/event-stream`）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/rabbitmq/{id}/queues/purge:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 清空队列
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/topic-permissions:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 撤销主题权限
+      parameters:
+        - name: user
+          in: query
+          required: true
+          description: 用户名
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: false
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 主题权限列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 授予或更新主题权限
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                user:
+                  type: string
+                exchange:
+                  type: string
+                write:
+                  type: string
+                read:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/user-limits:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 清除用户限制
+      parameters:
+        - name: type
+          in: query
+          required: false
+          description: 元素类型
+          schema:
+            type: string
+        - name: user
+          in: query
+          required: true
+          description: 用户名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 用户限制列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 设置用户限制
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                user:
+                  type: string
+                type:
+                  type: string
+                value:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/users:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除用户
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 用户列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 新增或更新用户
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                password:
+                  type: string
+                tags:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/vhost-limits:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 清除虚拟主机限制
+      parameters:
+        - name: type
+          in: query
+          required: false
+          description: 元素类型
+          schema:
+            type: string
+        - name: vhost
+          in: query
+          required: true
+          description: 虚拟主机
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 虚拟主机限制列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 设置虚拟主机限制
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vhost:
+                  type: string
+                type:
+                  type: string
+                value:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rabbitmq/{id}/vhosts:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    delete:
+      tags:
+        - RabbitMQ
+      summary: 删除虚拟主机
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: 资源名称
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    get:
+      tags:
+        - RabbitMQ
+      summary: 虚拟主机列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - RabbitMQ
+      summary: 新增或更新虚拟主机
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                description:
+                  type: string
+                tags:
+                  type: string
+                tracing:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/redis/{id}/cache/clear:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Redis
+      summary: 清理 Redis 本地查询快照
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/redis/{id}/element:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - Redis
+      summary: 读取元素
+      parameters:
+        - name: field
+          in: query
+          required: false
+          description: 字段名
+          schema:
+            type: string
+        - name: index
+          in: query
+          required: false
+          description: 索引
+          schema:
+            type: integer
+        - name: key
+          in: query
+          required: true
+          description: 键名
+          schema:
+            type: string
+        - name: member
+          in: query
+          required: false
+          description: 查询参数 member
+          schema:
+            type: string
+        - name: type
+          in: query
+          required: false
+          description: 元素类型
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+    post:
+      tags:
+        - Redis
+      summary: 写入元素
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key:
+                  type: string
+                type:
+                  type: string
+                index:
+                  type: integer
+                field:
+                  type: string
+                member:
+                  type: string
+                value:
+                  type: string
+                score:
+                  type: number
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/redis/{id}/element/rename:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Redis
+      summary: 重命名元素
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key:
+                  type: string
+                field:
+                  type: string
+                newField:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/redis/{id}/search:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - Redis
+      summary: 搜索键或元素
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key:
+                  type: string
+                keyword:
+                  type: string
+                limit:
+                  type: integer
+                maxScan:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/groups:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RocketMQ
+      summary: 消费组列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/groups/reset:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 重置消费组位点
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group:
+                  type: string
+                topic:
+                  type: string
+                queueId:
+                  type: integer
+                offset:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/groups/{group}/members:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RocketMQ
+      summary: 消费组成员
+      parameters:
+        - name: group
+          in: path
+          required: true
+          description: 消费组
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/groups/{group}/stats:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RocketMQ
+      summary: 消费组状态
+      parameters:
+        - name: group
+          in: path
+          required: true
+          description: 消费组
+          schema:
+            type: string
+        - name: topic
+          in: query
+          required: true
+          description: 主题名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/messages:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 拉取消息
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group:
+                  type: string
+                topic:
+                  type: string
+                count:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/messages/dlq:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 拉取死信消息
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group:
+                  type: string
+                limit:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/messages/query:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 查询消息
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group:
+                  type: string
+                topic:
+                  type: string
+                key:
+                  type: string
+                msgId:
+                  type: string
+                tag:
+                  type: string
+                beginMs:
+                  type: integer
+                endMs:
+                  type: integer
+                queueId:
+                  type: integer
+                offset:
+                  type: integer
+                limit:
+                  type: integer
+                order:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/messages/trace:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 查询消息轨迹
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group:
+                  type: string
+                topic:
+                  type: string
+                msgId:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/publish:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 发布消息
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                tag:
+                  type: string
+                payload:
+                  type: string
+                count:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/publish/batch:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 启动批量发布任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                tag:
+                  type: string
+                payload:
+                  type: string
+                count:
+                  type: integer
+                rate:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/publish/batch/{job}:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RocketMQ
+      summary: 查询批量发布任务
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/rocketmq/{id}/publish/batch/{job}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 取消批量发布任务
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/rocketmq/{id}/publish/batch/{job}/stream:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RocketMQ
+      summary: 批量发布进度流（SSE）
+      parameters:
+        - name: job
+          in: path
+          required: true
+          description: 后台任务 ID
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE 事件流（`text/event-stream`）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/ServerError"
+      description: 任务不存在，或 `job` 不属于路径中的连接时，统一返回 404。
+  /api/rocketmq/{id}/topics:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RocketMQ
+      summary: 主题列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/topics/create:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 创建主题
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                readQueue:
+                  type: integer
+                writeQueue:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/topics/delete:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - RocketMQ
+      summary: 删除主题
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic:
+                  type: string
+                readQueue:
+                  type: integer
+                writeQueue:
+                  type: integer
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/rocketmq/{id}/topics/{topic}/queues:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - RocketMQ
+      summary: 主题队列
+      parameters:
+        - name: topic
+          in: path
+          required: true
+          description: 主题名
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/ssh/{id}/download/to:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - SSH/SFTP
+      summary: 下载远端文件到指定路径
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                dstPath:
+                  type: string
+                resume:
+                  type: boolean
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/ssh/{id}/procs:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - SSH/SFTP
+      summary: 进程列表
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/ssh/{id}/stats:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - SSH/SFTP
+      summary: 系统资源统计
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/ssh/{id}/sysinfo:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - SSH/SFTP
+      summary: 系统信息
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/ssh/{id}/upload/chunk:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    put:
+      tags:
+        - SSH/SFTP
+      summary: 上传文件分片
+      parameters:
+        - name: offset
+          in: query
+          required: true
+          description: 起始偏移（字节）
+          schema:
+            type: integer
+        - name: path
+          in: query
+          required: true
+          description: 远端路径
+          schema:
+            type: string
+        - name: total
+          in: query
+          required: true
+          description: 总大小（字节）
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/ssh/{id}/upload/finish:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    post:
+      tags:
+        - SSH/SFTP
+      summary: 完成分片上传
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                tmpPath:
+                  type: string
+                dstPath:
+                  type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /api/ssh/{id}/upload/stat:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - SSH/SFTP
+      summary: 查询远端文件状态
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: 远端路径
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 操作成功，返回 JSON 结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
+  /healthz:
+    get:
+      tags:
+        - 健康检查
+      summary: 健康检查
+      responses:
+        "200":
+          description: 服务健康
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: ok
+        "500":
+          $ref: "#/components/responses/ServerError"
+      security: []
+  /ws/lsp/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ConnId"
+    get:
+      tags:
+        - WebSocket
+      summary: SQL LSP 语言服务（WebSocket 升级）
+      parameters:
+        - name: db
+          in: query
+          required: true
+          description: 查询参数 db
+          schema:
+            type: string
+      responses:
+        "101":
+          description: 协议切换成功（WebSocket）
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
+      description: |-
+        `cluster` 模式的会话令牌，来自 `POST /api/auth/login`。请求头格式：
+        `Authorization: Bearer <token>`。`admin` 可访问全部接口；`user` 仅可访问自己的
+        `/api/auth/me`、`/api/auth/logout`、`/api/auth/password` 与 `/api/preferences`。
+        `standalone` 模式不需要令牌。
 
   parameters:
     ConnId:
@@ -1963,6 +6626,116 @@ components:
           type: string
           description: 可直接展示给用户的错误信息
 
+    InfluxHealth:
+      type: object
+      description: InfluxDB `/health` 的主要字段（原样透传）
+      properties:
+        name: { type: string }
+        message: { type: string }
+        status: { type: string, description: 健康状态，如 pass / fail }
+        version: { type: string }
+        commit: { type: string }
+        checks:
+          type: array
+          items: {}
+
+    InfluxOverview:
+      type: object
+      description: InfluxDB 连接与组织概览
+      required: [ name, version, commit, status, message, org, bucketCount, userBuckets, systemBuckets, finiteRetention ]
+      properties:
+        name: { type: string }
+        version: { type: string }
+        commit: { type: string }
+        status: { type: string }
+        message: { type: string }
+        org: { type: string }
+        bucketCount: { type: integer }
+        userBuckets: { type: integer }
+        systemBuckets: { type: integer }
+        finiteRetention: { type: integer, description: user Bucket 中设置了有限保留期的数量（不含系统 Bucket） }
+
+    InfluxBucketStat:
+      type: object
+      required: [ id, orgId, type, name, description, retentionSeconds, createdAt ]
+      properties:
+        id: { type: string }
+        orgId: { type: string, description: 组织 ID（字段名小写 d） }
+        type: { type: string, description: 如 user / system }
+        name: { type: string }
+        description: { type: string }
+        retentionSeconds: { type: integer, description: 保留期（秒），0 表示永久 }
+        createdAt: { type: string, format: date-time, description: RFC3339 时间 }
+
+    InfluxCreateBucketRequest:
+      type: object
+      required: [ name, retentionSeconds ]
+      properties:
+        name: { type: string }
+        retentionSeconds: { type: integer, minimum: 0, description: 保留期（秒），0 表示永久 }
+        description: { type: string }
+
+    InfluxSchema:
+      type: object
+      required: [ measurement, fields, tags ]
+      properties:
+        measurement: { type: string }
+        fields:
+          type: array
+          items: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+
+    InfluxQueryRequest:
+      type: object
+      required: [ query ]
+      properties:
+        query: { type: string, description: Flux 查询语句 }
+
+    InfluxQueryResult:
+      type: object
+      required: [ columns, rows, rowCount, durationMs ]
+      properties:
+        columns:
+          type: array
+          items: { type: string }
+        rows:
+          type: array
+          items:
+            type: object
+            additionalProperties:
+              type: [ string, number, boolean, 'null' ]
+        rowCount: { type: integer }
+        durationMs: { type: integer }
+
+    InfluxWriteRequest:
+      type: object
+      required: [ bucket, data ]
+      properties:
+        bucket: { type: string }
+        data: { type: string, description: Line Protocol 文本 }
+        precision:
+          type: string
+          enum: [ ns, us, ms, s ]
+          default: ns
+          description: 时间戳精度，默认 ns
+
+    InfluxDeleteRequest:
+      type: object
+      required: [ bucket, start, stop ]
+      properties:
+        bucket: { type: string }
+        start: { type: string, format: date-time, description: 起始时间（RFC3339） }
+        stop: { type: string, format: date-time, description: 截止时间（RFC3339） }
+        predicate: { type: string, description: 可选删除谓词 }
+
+    OkResponse:
+      type: object
+      required: [ ok ]
+      properties:
+        ok: { type: boolean }
+
     ConnConfig:
       type: object
       properties:
@@ -1970,16 +6743,38 @@ components:
         name: { type: string }
         category:
           type: string
-          enum: [database, redis, mongodb, elasticsearch, kafka, rabbitmq, zookeeper, ssh]
+          enum:
+            - database
+            - timeseries
+            - redis
+            - mongodb
+            - elasticsearch
+            - mq
+            - zookeeper
+            - ssh
         type:
           type: string
-          enum: [mysql, postgresql, dm, redis, mongodb, elasticsearch, kafka, rabbitmq, zookeeper, ssh]
+          enum:
+            - mysql
+            - postgresql
+            - dm
+            - clickhouse
+            - redis
+            - mongodb
+            - elasticsearch
+            - influxdb
+            - kafka
+            - rabbitmq
+            - rocketmq
+            - mqtt
+            - zookeeper
+            - ssh
         host: { type: string }
         port: { type: integer }
         user: { type: string }
         password:
           type: string
-          description: 仅写入时使用；读取时恒为空串
+          description: 数据库密码（InfluxDB 为 API Token）。仅写入时使用；留空或掩码占位符（至少 3 个 `*`/`•`）表示沿用已保存值。响应恒为空串，是否已设置见 `secretsSet.password`。
         database: { type: string }
         groupId: { type: string }
         group: { type: string }
@@ -1989,15 +6784,96 @@ components:
         sshHost: { type: string }
         sshPort: { type: integer }
         sshUser: { type: string }
-        sshPass: { type: string }
+        sshPass: { type: string, description: SSH 跳板机密码。仅写入时使用；留空或掩码占位符表示沿用；响应恒为空串，见 `secretsSet.sshPass`。 }
         extra:
           type: object
           additionalProperties: { type: string }
+          description: 能力域扩展参数（InfluxDB 的组织名通过 `org` 传入）。`oauthToken`、`oauthClientSecret`、`schemaRegistryPass` 属于敏感键：写入时加密落库，读取时值为空串并通过 `secretsSet.extra` 列出键名。
         rememberPassword: { type: boolean }
         readOnly: { type: boolean }
         schema: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+        ssl:
+          type: object
+          description: TLS 配置。私钥 `key` 仅写入；读取时恒为空串，见 `secretsSet.sslKey`。
+          properties:
+            enabled:
+              type: boolean
+            mode:
+              type: string
+              description: TLS 校验模式，如 disabled / require / verify-ca / verify-full；具体支持值随连接类型而定
+            ca:
+              type: string
+              description: CA 证书 PEM
+            caName:
+              type: string
+            cert:
+              type: string
+              description: 客户端证书 PEM
+            certName:
+              type: string
+            key:
+              type: string
+              description: 客户端私钥 PEM；仅写入，读取时恒为空串
+            keyName:
+              type: string
+        http:
+          type: object
+          description: HTTP 管理接口/隧道配置（如部分消息中间件）。密码只写入，读取为空串。
+          properties:
+            enabled:
+              type: boolean
+            host:
+              type: string
+            port:
+              type: integer
+            user:
+              type: string
+            password:
+              type: string
+              description: 仅写入；响应恒为空串，见 `secretsSet.httpPassword`。
+        advanced:
+          type: object
+          description: 可选高级连接参数；留空使用驱动默认值。
+          properties:
+            charset:
+              type: string
+            connectTimeout:
+              type: integer
+              description: 连接超时（秒）
+            readTimeout:
+              type: integer
+              description: 读超时（秒）
+            writeTimeout:
+              type: integer
+              description: 写超时（秒）
+            keepalive:
+              type: integer
+              description: 连接保活间隔（秒）
+        secretsSet:
+          type: object
+          readOnly: true
+          description: 仅响应字段，只提示哪些敏感字段已保存，不包含任何明文。
+          properties:
+            password:
+              type: boolean
+            sshPass:
+              type: boolean
+            sslKey:
+              type: boolean
+            httpPassword:
+              type: boolean
+            extra:
+              type: array
+              items:
+                type: string
+        clearSecrets:
+          type: array
+          items:
+            type: string
+            pattern: ^(password|sshPass|sslKey|httpPassword|extra:.+)$
+          description: 仅更新/测试请求：显式清除已保存的敏感字段。可选 `password`、`sshPass`、`sslKey`、`httpPassword` 或 `extra:<键名>`；同一请求中非空新值优先于清除标记。
 
     Group:
       type: object
@@ -2029,7 +6905,7 @@ components:
 
     StreamQueryRequest:
       type: object
-      required: [sql]
+      required: [ sql ]
       properties:
         sql: { type: string }
         database: { type: string }
@@ -2152,7 +7028,7 @@ components:
 
     LoginRequest:
       type: object
-      required: [username, password]
+      required: [ username, password ]
       properties:
         username: { type: string }
         password: { type: string, format: password }
@@ -2160,16 +7036,16 @@ components:
     LoginResponse:
       type: object
       properties:
-        token: { type: string, description: 会话 token（内存态，重启后失效需重新登录） }
+        token: { type: string, description: 服务端会话 token（随机会话标识，非 JWT）。默认 30 天有效并滑动续期；落库后重启仍有效，退出登录或修改密码后立即失效。 }
         username: { type: string }
-        role: { type: string, enum: [admin, user] }
+        role: { type: string, enum: [ admin, user ] }
 
     UserAccount:
       type: object
       properties:
         id: { type: string }
         username: { type: string }
-        role: { type: string, enum: [admin, user] }
+        role: { type: string, enum: [ admin, user ] }
         createdAt: { type: integer, description: Unix 秒 }
 
     AuditRecord:

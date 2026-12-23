@@ -98,7 +98,15 @@ func (h *DatabaseHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/database/{id}/table/sync-data", h.syncTableData)
 	mux.HandleFunc("POST /api/database/{id}/table/update", h.updateRow)
 	mux.HandleFunc("POST /api/database/{id}/table/insert", h.insertRow)
+	mux.HandleFunc("POST /api/database/{id}/table/insert-batch", h.insertBatch)
 	mux.HandleFunc("POST /api/database/{id}/table/delete", h.deleteRow)
+	// 库级导入 / 导出（Navicat 式「转储 SQL 文件」「运行 SQL 文件」）
+	mux.HandleFunc("POST /api/database/{id}/export/sql", h.exportSQL)
+	// 表数据导出（多表聚合 / 单表，引擎侧流式生成 csv、xlsx、json、xml、html、sql）
+	mux.HandleFunc("POST /api/database/{id}/export/data", h.exportData)
+	mux.HandleFunc("POST /api/database/{id}/import/sql", h.importSQL)
+	// 导入 / 导出的实时进度（SSE，按 taskId 订阅）
+	mux.HandleFunc("GET /api/database/{id}/transfer/progress", h.transferProgressStream)
 }
 
 type queryReq struct {
@@ -137,6 +145,13 @@ func (h *DatabaseHandler) query(w http.ResponseWriter, r *http.Request) {
 	var req queryReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	// 只读连接：拒绝任何非查询语句（与 exec 入口保持同一套约束，
+	// 避免通过 query/stream 入口执行 ALTER/INSERT 等写语句绕过只读保护）
+	if cfg.ReadOnly && !isReadStatement(req.SQL) {
+		writeErr(w, http.StatusForbidden,
+			errors.New("该连接为只读模式，禁止执行写操作（可在连接编辑页关闭只读）"))
 		return
 	}
 	result, err := h.exec.Query(r.Context(), cfg, req.SQL, req.Limit, req.Database)

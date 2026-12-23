@@ -363,35 +363,29 @@ func (h *RocketMQHandler) startBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *RocketMQHandler) batchStatus(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	job, err := h.mgr.BatchOf(r.PathValue("job"))
+	cfg, err := h.conns.Get(r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, job)
+	writeBatchStatus(w, r.PathValue("job"), cfg.ID, h.mgr.BatchOf)
 }
 
 func (h *RocketMQHandler) cancelBatch(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if err := h.mgr.CancelBatch(r.PathValue("job")); err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	cancelOwnedBatch(w, r.PathValue("job"), cfg.ID, h.mgr.BatchOf, h.mgr.CancelBatch)
 }
 
 // batchStream 批量任务进度 SSE 推送，替代前端轮询。
 func (h *RocketMQHandler) batchStream(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.conns.Get(r.PathValue("id")); err != nil {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	serveBatchStream(w, r, h.mgr.WatchBatch, r.PathValue("job"))
+	streamOwnedBatch(w, r, r.PathValue("job"), cfg.ID, h.mgr.BatchOf, h.mgr.WatchBatch)
 }

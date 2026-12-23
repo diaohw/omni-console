@@ -111,6 +111,8 @@ func (m *Manager) StartSim(cfg *conn.ConnConfig, req SimRequest) (*SimJob, error
 		req.Rate = 0
 	}
 
+	m.sweepSims()
+
 	// 主题必须存在：先校验一遍，避免任务跑起来才一个个报 UNKNOWN_TOPIC
 	client, err := m.getClient(cfg)
 	if err != nil {
@@ -189,19 +191,28 @@ func (m *Manager) WatchSim(jobID string) (*SimJob, <-chan *SimJob, func()) {
 	if !ok {
 		return nil, nil, func() {}
 	}
-	ch := make(chan *SimJob, 4)
 	job.mu.Lock()
+	snap := job.snapshotLocked()
+	// 已结束的任务不会再通知订阅者：直接返回一个已关闭的通道。
+	if snap.FinishedAt != nil {
+		job.mu.Unlock()
+		done := make(chan *SimJob)
+		close(done)
+		return snap, done, func() {}
+	}
+	ch := make(chan *SimJob, 4)
 	if job.watchers == nil {
 		job.watchers = map[chan *SimJob]struct{}{}
 	}
 	job.watchers[ch] = struct{}{}
-	snap := job.snapshotLocked()
 	job.mu.Unlock()
+
+	// 通道始终由 finishJob 关闭，unsub 只负责摘除订阅。
+	// 这样客户端正常退出、任务恰好同时结束时都不会重复关闭通道。
 	unsub := func() {
 		job.mu.Lock()
 		delete(job.watchers, ch)
 		job.mu.Unlock()
-		close(ch)
 	}
 	return snap, ch, unsub
 }
@@ -296,12 +307,24 @@ func (job *SimJob) progress(results []SimTopicResult, sent, failed uint64) {
 }
 
 // notifyLocked 向所有订阅者推送一份快照。调用方须持有 job.mu。
+//
+// 通道满时淘汰最旧的一条再写入最新快照：只丢弃旧进度没关系，但终态快照
+// 必须排在通道里，否则接收方可能只看到 running 就等不到结束通知。
 func (job *SimJob) notifyLocked() {
 	snap := job.snapshotLocked()
 	for ch := range job.watchers {
 		select {
 		case ch <- snap:
-		default: // 缓冲满：丢弃旧进度，接收方拿到的是最新快照
+		default:
+			// 接收方是唯一的读取者，这里只淘汰一条旧进度腾位置。
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- snap:
+			default:
+			}
 		}
 	}
 }
@@ -369,6 +392,22 @@ func finishJob(job *SimJob, status, errMsg string) {
 	job.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+}
+
+// sweepSims 清理超过保留期的已结束模拟任务，避免注册表无限增长。
+func (m *Manager) sweepSims() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for id, job := range m.sims {
+		// FinishedAt 由任务 goroutine 在 job.mu 下写入，读取必须使用同一把锁。
+		job.mu.Lock()
+		expired := job.FinishedAt != nil && now.Sub(*job.FinishedAt) > simJobKeepAlive
+		job.mu.Unlock()
+		if expired {
+			delete(m.sims, id)
+		}
 	}
 }
 
@@ -454,4 +493,3 @@ func listTopicsOf(client *kgo.Client) (map[string]int, error) {
 	}
 	return out, nil
 }
-

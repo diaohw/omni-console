@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 )
@@ -42,6 +43,10 @@ func (h *DatabaseHandler) streamStart(w http.ResponseWriter, r *http.Request) {
 	var req streamQueryReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if cfg.ReadOnly && !isReadStatement(req.SQL) {
+		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止执行写操作（可在连接编辑页关闭只读）"))
 		return
 	}
 

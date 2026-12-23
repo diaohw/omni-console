@@ -2,6 +2,7 @@
 package ssh
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -36,15 +37,62 @@ type FileInfo struct {
 type Manager struct {
 	mu      sync.RWMutex
 	clients map[string]*ssh.Client
+	tunnels map[string]*sshTunnel
 	// 运行状态采样的上一次快照：CPU 与网卡速率都要靠两次采样求差
 	statsMu sync.Mutex
 	stats   map[string]*rawSnapshot
+}
+
+// sshTunnel 是一个缓存的本地转发监听器。
+// 有连接 ID 的隧道复用该 ID 的 SSH 客户端；ID 为空的临时连接（例如新建连接时的测试）
+// 没有 SSH 客户端缓存，由隧道自己持有 client 并在回收时关闭。
+type sshTunnel struct {
+	key        string
+	ownerID    string
+	target     string
+	address    string
+	listener   net.Listener
+	client     *ssh.Client
+	ownsClient bool
+	closeOnce  sync.Once
+}
+
+func (t *sshTunnel) close() {
+	t.closeOnce.Do(func() {
+		_ = t.listener.Close()
+		if t.ownsClient && t.client != nil {
+			_ = t.client.Close()
+		}
+	})
+}
+
+func (t *sshTunnel) serve() {
+	for {
+		local, err := t.listener.Accept()
+		if err != nil {
+			return
+		}
+		go func(local net.Conn) {
+			defer local.Close()
+			remote, err := t.client.Dial("tcp", t.target)
+			if err != nil {
+				return
+			}
+			defer remote.Close()
+			go func() {
+				_, _ = io.Copy(remote, local)
+				_ = remote.Close()
+			}()
+			_, _ = io.Copy(local, remote)
+		}(local)
+	}
 }
 
 // NewManager 构造 SSH 管理器。
 func NewManager() *Manager {
 	return &Manager{
 		clients: map[string]*ssh.Client{},
+		tunnels: map[string]*sshTunnel{},
 		stats:   map[string]*rawSnapshot{},
 	}
 }
@@ -146,11 +194,18 @@ func (m *Manager) drop(id string, client *ssh.Client) {
 		return
 	}
 	m.mu.Lock()
-	if cur, ok := m.clients[id]; ok && cur == client {
-		delete(m.clients, id)
+	if cur, ok := m.clients[id]; !ok || cur != client {
+		m.mu.Unlock()
+		return
 	}
+	delete(m.clients, id)
+	tunnels := m.detachTunnelsLocked(id)
 	m.mu.Unlock()
 	idle.Drop(idleKey(id))
+	for _, t := range tunnels {
+		idle.Drop(tunnelIdleKey(t.key))
+		t.close()
+	}
 }
 
 // isConnBroken 判断错误是否属于「连接已不可用」：这类错误剔缓存后重连一次可以恢复；
@@ -665,39 +720,105 @@ func (m *Manager) Download(cfg *conn.ConnConfig, path string) (string, error) {
 	return base64.StdEncoding.EncodeToString(data), nil
 }
 
-// Tunnel 建立到跳板机的 SSH 隧道：本地监听随机端口，转发到 targetAddr。
-// 返回本地监听地址（127.0.0.1:port），调用方用该地址连接目标服务。
+// tunnelCacheKey 生成隧道缓存键。有连接 ID 时按「连接 + 目标」复用，并由
+// Invalidate(id) 统一失效；新建连接测试时 ID 为空，用 SSH 参数与目标的指纹缓存，
+// 避免每次测试都新建本地监听器和 SSH 连接。
+func tunnelCacheKey(cfg *conn.ConnConfig, targetAddr string) string {
+	if cfg.ID != "" {
+		return cfg.ID + "|" + targetAddr
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s\x00%s\x00%s\x00%s",
+		cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Extra["dialTimeoutSeconds"], targetAddr)))
+	return fmt.Sprintf("anon:%x", sum[:16])
+}
+
+func tunnelIdleKey(cacheKey string) string { return "ssh-tunnel:" + cacheKey }
+
+// Tunnel 返回缓存的 SSH 隧道本地监听地址（127.0.0.1:port），没有缓存才建立。
+// 命中缓存会刷新隧道和所属 SSH 客户端的空闲时间，避免活跃连接被 janitor 提前回收。
 func (m *Manager) Tunnel(sshCfg *conn.ConnConfig, targetAddr string) (string, error) {
+	key := tunnelCacheKey(sshCfg, targetAddr)
+	m.mu.RLock()
+	cached := m.tunnels[key]
+	m.mu.RUnlock()
+	if cached != nil {
+		idle.Touch(tunnelIdleKey(key))
+		if sshCfg.ID != "" {
+			idle.Touch(idleKey(sshCfg.ID))
+		}
+		return cached.address, nil
+	}
+
 	client, err := m.getClient(sshCfg)
 	if err != nil {
 		return "", err
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		// 有 ID 的 client 属于共享缓存，监听失败时不能关掉；匿名临时 client 由本次调用持有。
+		if sshCfg.ID == "" {
+			_ = client.Close()
+		}
 		return "", err
 	}
-	go func() {
-		for {
-			local, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer local.Close()
-				remote, err := client.Dial("tcp", targetAddr)
-				if err != nil {
-					return
-				}
-				defer remote.Close()
-				go func() {
-					_, _ = io.Copy(remote, local)
-					_ = remote.Close()
-				}()
-				_, _ = io.Copy(local, remote)
-			}()
+	entry := &sshTunnel{
+		key:        key,
+		ownerID:    sshCfg.ID,
+		target:     targetAddr,
+		address:    listener.Addr().String(),
+		listener:   listener,
+		client:     client,
+		ownsClient: sshCfg.ID == "",
+	}
+
+	m.mu.Lock()
+	if m.tunnels == nil {
+		m.tunnels = map[string]*sshTunnel{}
+	}
+	if existing := m.tunnels[key]; existing != nil {
+		m.mu.Unlock()
+		_ = listener.Close()
+		if entry.ownsClient {
+			_ = client.Close()
 		}
-	}()
-	return listener.Addr().String(), nil
+		// 另一并发请求已完成建连并登记；本次同样算一次使用。
+		idle.Touch(tunnelIdleKey(key))
+		if sshCfg.ID != "" {
+			idle.Touch(idleKey(sshCfg.ID))
+		}
+		return existing.address, nil
+	}
+	m.tunnels[key] = entry
+	idle.Track(tunnelIdleKey(key), func() error {
+		m.evictTunnel(key, entry)
+		return nil
+	})
+	m.mu.Unlock()
+	go entry.serve()
+	return entry.address, nil
+}
+
+// detachTunnelsLocked 摘除某个 SSH 连接 ID 下的全部隧道，调用方需持有 m.mu 写锁。
+func (m *Manager) detachTunnelsLocked(id string) []*sshTunnel {
+	var tunnels []*sshTunnel
+	for key, t := range m.tunnels {
+		if t.ownerID == id {
+			delete(m.tunnels, key)
+			tunnels = append(tunnels, t)
+		}
+	}
+	return tunnels
+}
+
+// evictTunnel 是空闲回收回调：只删除仍是同一个 entry 的缓存项，
+// 避免误删同 key 下并发新建的隧道，然后关闭监听器（以及匿名 tunnel 持有的 client）。
+func (m *Manager) evictTunnel(key string, entry *sshTunnel) {
+	m.mu.Lock()
+	if m.tunnels[key] == entry {
+		delete(m.tunnels, key)
+	}
+	m.mu.Unlock()
+	entry.close()
 }
 
 // Invalidate 丢弃指定连接的缓存客户端：地址/账号/密码被修改后，
@@ -711,8 +832,13 @@ func (m *Manager) Invalidate(id string) {
 	if ok {
 		delete(m.clients, id)
 	}
+	tunnels := m.detachTunnelsLocked(id)
 	m.mu.Unlock()
 	idle.Drop(idleKey(id))
+	for _, t := range tunnels {
+		idle.Drop(tunnelIdleKey(t.key))
+		t.close()
+	}
 	if client != nil {
 		_ = client.Close()
 	}
@@ -723,8 +849,15 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	clients := m.clients
 	m.clients = map[string]*ssh.Client{}
+	tunnels := m.tunnels
+	m.tunnels = map[string]*sshTunnel{}
 	m.mu.Unlock()
-	for _, c := range clients {
+	for key, t := range tunnels {
+		idle.Drop(tunnelIdleKey(key))
+		t.close()
+	}
+	for id, c := range clients {
+		idle.Drop(idleKey(id))
 		_ = c.Close()
 	}
 }
