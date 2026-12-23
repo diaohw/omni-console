@@ -10,22 +10,19 @@
 | 进程 | 非 root（uid 10001） |
 | 数据卷 | `/data`（SQLite 元数据库 + `config.ini` + `runtime.json`） |
 | 健康检查 | `GET /healthz` |
-| 主密钥 | 环境变量 `OMNI_MASTER_KEY` |
-| 内置管理员 | 构建期 `--build-arg ADMIN_USER/ADMIN_PASSWORD`，运行期 `-e OMNI_ADMIN_USER/OMNI_ADMIN_PASSWORD` 覆盖 |
+| 主密钥 | 环境变量 `OMNI_MASTER_KEY`，集群模式必须显式提供至少 32 字节的高熵随机值 |
+| 初始管理员 | 首次启动读取 `OMNI_ADMIN_USER`（默认 `admin`）与 `OMNI_ADMIN_PASSWORD`；未设口令时随机生成并仅在 stderr 打印一次 |
 
 ## 快速开始
 
 ```bash
 # 1. 构建（仓库根目录；Dockerfile 在 deploy/docker/ 下）
-docker build -f deploy/docker/Dockerfile -t omni-console:0.7.2 \
-  --build-arg ADMIN_USER=admin \
-  --build-arg ADMIN_PASSWORD='ChangeMe#2026' .
+docker build -f deploy/docker/Dockerfile -t omni-console:0.7.2 .
 
 # 国内网络建议加镜像站，否则 npm / go 拉依赖会很慢
 docker build -f deploy/docker/Dockerfile -t omni-console:0.7.2 \
   --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
-  --build-arg GOPROXY=https://goproxy.cn,direct \
-  --build-arg ADMIN_PASSWORD='ChangeMe#2026' .
+  --build-arg GOPROXY=https://goproxy.cn,direct .
 
 # 2. 运行
 docker run -d --name omni-console \
@@ -56,7 +53,6 @@ docker buildx create --use --name omni-builder   # 一次性；Docker Desktop �
 docker buildx build -f deploy/docker/Dockerfile --platform linux/amd64,linux/arm64 \
   --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
   --build-arg GOPROXY=https://goproxy.cn,direct \
-  --build-arg ADMIN_PASSWORD='ChangeMe#2026' \
   -t your-registry/omni-console:0.7.2 --push .
 ```
 
@@ -68,26 +64,29 @@ docker buildx build -f deploy/docker/Dockerfile --platform linux/amd64,linux/arm
 
 ## 必须知道的五件事
 
-**1. `OMNI_MASTER_KEY` 一旦定下就不能换。** 连接密码用 AES-256-GCM 加密后存库，密钥由这个值 SHA-256 派生（`engine/internal/conn/crypto.go`）。换掉它，已保存的密码全部解不开，表现为连接测试突然失败、密码看着像空。镜像里给了默认值 `omni-console`，**仅供试跑**，正式部署务必覆盖：默认值是公开的，等于没加密。
+**1. `OMNI_MASTER_KEY` 必须显式配置高熵随机值，且一旦定下就不能换。** 连接密码、SSH 口令、SSL 私钥、HTTP 隧道口令以及 `extra` 中的 OAuth token/client secret/Schema Registry 密码都用 AES-256-GCM 加密后存库，密钥由这个值派生。集群模式要求至少 32 字节、至少 8 种不同字符；未配置、过短或使用内置默认值 `omni-console` 都会拒绝启动。换掉它，已保存的敏感字段全部解不开，表现为连接测试突然失败、密码看着像空。镜像里不再内置任何默认密钥，请用 `openssl rand -hex 32` 或 `openssl rand -base64 32` 生成并妥善保管。
 
 **2. `/data` 就是全部状态。** SQLite 元数据库、`config.ini` 都在卷里，删卷等于把所有连接配置和账号清空。备份就备份这个卷（或 `docker cp omni-console:/data/omni-console/omni-console.db`）。
 
-**3. 管理员账号两层来源，只在「首次初始化」时生效。**
+**3. 管理员账号只在「首次初始化」时由运行时环境变量决定。**
 
-| 层级 | 写法 | 作用 |
-| --- | --- | --- |
-| 镜像默认值 | `--build-arg ADMIN_USER=admin --build-arg ADMIN_PASSWORD=xxx` | 烤进二进制，`docker run` 不传任何账号变量也能登录 |
-| 运行时覆盖 | `-e OMNI_ADMIN_USER=... -e OMNI_ADMIN_PASSWORD=...` | 优先级更高，同一镜像可部署出不同初始账号 |
+镜像不再烤入默认管理员口令。首次启动（用户表为空）时：
 
-两者都只在**用户表为空**时被读取。一旦账号建好，改环境变量不会重置密码 —— 改密码请走界面（`设置 → 账号与安全 → 修改我的密码`，管理员还能重置他人）。这避免了「重启容器把线上密码改回去」这类事故。
+- 账号取 `OMNI_ADMIN_USER`（默认 `admin`），口令取 `OMNI_ADMIN_PASSWORD`；口令至少 12 个字符、在大小写字母/数字/符号中至少包含三类，且不能是 `admin123` 等常见弱口令，否则拒绝启动；
+- 未设置 `OMNI_ADMIN_PASSWORD` 时，进程会安全随机生成一次性初始口令并**只在这次启动的 stderr 打印一次**（`docker logs omni-console` 可看到），请立即保存并在登录后修改；
+- 一旦账号建好（用户表非空），之后启动不再读取或覆盖任何账号/口令环境变量。改密码请走界面（`设置 → 账号与安全 → 修改我的密码`，管理员还能重置他人）。这避免了「重启容器把线上密码改回去」这类事故。
+
+**3.1 集群模式的权限与跨域。** 普通 `user` 角色只能访问自己的信息、登出、修改自己的密码和使用自己的偏好设置，其余管理/数据接口默认拒绝；只有 `admin` 可管理连接、查询数据、查看审计和用户。默认只允许同源请求；跨域部署请用 `OMNI_CORS_ORIGINS` 配置精确来源白名单（逗号分隔，不支持通配符）。
 
 **4. 默认就是 cluster（要登录）。** 服务器部署不该裸奔，所以镜像默认 `-mode cluster`：所有 `/api/*` 走 Bearer Token，未登录直接回登录页。模式只有 `cluster`（集群·需登录）与 `standalone`（单机·免登录）两种，本机单人试跑覆盖成 `-mode standalone` 即可：
 
 ```bash
 docker run -d --name omni-console -p 18000:18000 \
-  -e OMNI_MASTER_KEY=... -v omni-data:/data \
+  -v omni-data:/data \
   omni-console:0.7.2 -mode standalone
 ```
+
+`standalone` 面向单人本机使用，不做登录拦截，请勿直接暴露到公网。该模式未设置 `OMNI_MASTER_KEY` 时会告警并沿用仅用于解密旧本地数据的兼容密钥；显式设置的值会原样使用。共享/服务器部署请始终使用 `cluster` 模式并配置强随机主密钥。
 
 **5. 重启不掉线。** 登录会话（token）和账号一起落在元数据库里，`docker restart`、升级镜像、宿主机重启之后浏览器**不用重新登录**，只要 token 没到期：
 
@@ -113,7 +112,7 @@ docker run -d --name omni-console -p 18000:18000 \
 ```bash
 docker run -d --name omni-console \
   -p 18000:18000 \
-  -e OMNI_MASTER_KEY=... \
+  -e OMNI_MASTER_KEY="$(openssl rand -hex 32)" \
   omni-console:0.7.2 \
   -mode cluster -addr :18000 \
   -store postgres \

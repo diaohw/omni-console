@@ -4,16 +4,20 @@
 #   ./up.sh                 # mongo / elasticsearch / rabbitmq / sshd
 #   ./up.sh --with-zk       # 追加独立 Zookeeper（占用 2181，需先停掉本机 Kafka 自带的 ZK）
 #   ./up.sh --with-redis    # 追加 Redis（宿主机 6380，requirepass 123456）
+#   ./up.sh --with-clickhouse  # 追加 ClickHouse（HTTP 8123 默认 / native 9000 → 宿主 19000，omni:omni123）
+#                              # 9000/9001 留给 MinIO，故 native TCP 在宿主侧错开到 19000；8443 HTTPS 默认不启用故不映射
 #   ./down.sh [--purge]     # 停止，--purge 同时删除数据卷
 set -euo pipefail
 
 NET=omni-dev
 ZK=0
 REDIS=0
+CH=0
 for arg in "$@"; do
   case "$arg" in
     --with-zk) ZK=1 ;;
     --with-redis) REDIS=1 ;;
+    --with-clickhouse) CH=1 ;;
     *) echo "未知参数: $arg"; exit 1 ;;
   esac
 done
@@ -70,6 +74,18 @@ if [ "$REDIS" = 1 ]; then
     -p 6380:6379 \
     -v omni-redis-data:/data \
     redis:7-alpine redis-server --requirepass 123456
+fi
+
+if [ "$CH" = 1 ]; then
+  start omni-clickhouse \
+    -p 8123:8123 -p 19000:9000 \
+    -e CLICKHOUSE_USER=omni -e CLICKHOUSE_PASSWORD=omni123 \
+    -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -e TZ=Asia/Shanghai \
+    -v omni-clickhouse-data:/var/lib/clickhouse \
+    -v omni-clickhouse-logs:/var/log/clickhouse-server \
+    --ulimit nofile=262144:262144 \
+    clickhouse/clickhouse-server:24.8
+  echo "  种子数据：docker exec -i omni-clickhouse clickhouse-client --user omni --password omni123 --multiquery < clickhouse-seed.sql"
 fi
 
 echo

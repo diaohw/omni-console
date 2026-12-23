@@ -28,6 +28,20 @@ data/schema/
 # 日志与临时文件
 *.log
 *.tmp
+# 本地 Go 构建缓存（重定向 GOPATH 用，动辄 1GB）
+.gocache/
+# 本地大文件压测数据（yx-data.sql 300MB 级，只做性能测试，不入库）
+yx-data.sql
+# 权限/ACL 排查时留下的备份与报告
+.acl-recovery/
+# 检索工具（memsearch）的本地索引与每日记录
+.memsearch/
+# 临时校验文件
+qa-write-test.txt
+# QA 脚本运行时产出的工件与日志（脚本本身入库，结果不入库）
+scripts/qa/**/artifacts/
+scripts/qa/**/*.jsonl
+scripts/qa/**/api-results.txt
 # 本地排查引擎时把输出重定向到的文件
 engine/engine-run.out
 engine/engine-run.err

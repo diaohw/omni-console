@@ -1,6 +1,6 @@
 # Omni Console
 
-**一个控制台，管完整个技术栈。** 把关系型数据库、缓存、文档库、搜索引擎、消息队列、协调服务和远程终端收进同一套界面：一套 Go 核心引擎 + 一套 React 前端，桌面端（Tauri）与 Web 端（浏览器）跑的是同一份代码，不存在「桌面版功能多、网页版功能少」的割裂。
+**一个控制台，管完整个技术栈。** 把关系型数据库、时序数据库、缓存、文档库、搜索引擎、消息队列、协调服务和远程终端收进同一套界面：一套 Go 核心引擎 + 一套 React 前端，桌面端（Tauri）与 Web 端（浏览器）跑的是同一份代码，不存在「桌面版功能多、网页版功能少」的割裂。
 
 `v0.7.0` · Go 1.26 · React 18 + TypeScript · Tauri 2 · [Apache-2.0](LICENSE)
 
@@ -18,9 +18,9 @@ Omni Console 想解决的就是这件事：
 
 
 
-* **一套连接管理**：10 类资源统一录入、分组、打标签、连通性测试，密码用 AES-GCM 加密存储。
+* **一套连接管理**：14 种连接类型统一录入、分组、打标签、连通性测试，密码用 AES-GCM 加密存储。
 
-* **一套交互语言**：八个能力域同一个外壳，左侧域导航 + 连接列表，中栏数据层级，右侧工作区。切域不跳页面，换连接只换上下文。
+* **一套交互语言**：各能力域共用同一个外壳，左侧域导航 + 连接列表，中栏数据层级，右侧工作区。切域不跳页面，换连接只换上下文。
 
 * **一份引擎**：业务逻辑全在 Go 引擎里，桌面端把引擎当 sidecar 内嵌，Web 端把同一个二进制当服务跑。前端只负责画界面。
 
@@ -36,6 +36,8 @@ Omni Console 想解决的就是这件事：
 
 
 ![Elasticsearch](assets/ui/es-workbench.png)
+
+**InfluxDB**：概览、Bucket 管理与 Flux 查询工作台，支持测量 / 字段 / Tag 浏览、Line Protocol 写入与按时间范围删除。
 
 **MongoDB**：库 → 集合 → 文档三级浏览，嵌套文档与数组原样展开。
 
@@ -57,11 +59,15 @@ Omni Console 想解决的就是这件事：
 | ------------------------------- | --------------------------------------------------------------------------------------------------- |
 | **连接管理**                        | 新建 / 编辑 / 测试 / 删除，分组与标签，AES-GCM 加密存储，TLS 与 SSH 隧道复用，磁贴墙总览                                           |
 | **MySQL / PostgreSQL / 达梦 DM8** | Monaco SQL IDE、Schema 结构树、结果集虚拟滚动与增量拉取、数据增删改、DDL 编辑与执行、表设计器、执行历史、库 / 表 / 列 / 索引 / 外键 / 视图 / 存储过程元数据 |
+| **ClickHouse**                  | SQL 工作台、库 / 表 / 列 / 视图 / 物化视图 / 函数 / 索引元数据、数据分页与增删改（ALTER UPDATE / DELETE mutation）、表设计器与 DDL、快照同步、用户与权限管理、OPTIMIZE 维护；不支持外键 / 触发器 / 检查约束 / 存储过程 |
 | **Redis**                       | 库与键的二级树（每库显示键数）、string/hash/list/set/zset 全类型浏览与编辑、TTL、命令行、SCAN 检索                                  |
 | **MongoDB**                     | 库 / 集合浏览、JSON filter 查询、分页、插入 / 更新 / 删除、嵌套文档展示                                                      |
 | **Elasticsearch**               | 集群健康与概览、索引列表与体量、DSL 查询工作台、mapping、单文档写入与删除                                                          |
+| **InfluxDB（时序数据库）**       | 概览、Bucket 列表 / 搜索 / 新建、测量 / 字段 / Tag 浏览、Flux 查询工作台与结果表（列选择、分页）、Line Protocol 写入（精度选择）、按时间范围与 predicate 删除（二次确认）；首版聚焦 InfluxDB 2.x（不支持 1.x / 3.x） |
 | **Kafka**                       | 主题增删与批量治理、分区与副本重分配、消息浏览 / 搜索 / 导出、消费者组位点重置与导入导出、主题与 broker 配置、ACL、Schema Registry、流量模拟（含循环发送）       |
-| **RabbitMQ**                    | 概览、交换机 / 队列 / 绑定、消息 peek、发布测试消息                                                                     |
+| **RabbitMQ**                    | 概览、连接 / 通道、交换机 / 队列 / 绑定、vhost、用户与权限、策略 / 参数 / 限制、定义导入导出、消息 peek、发布与 purge、批量发布 |
+| **RocketMQ**                    | 主题 / 队列、消费组堆积与成员、位点重置、消息与消费轨迹查询、死信、发布消息（含批量与进度） |
+| **MQTT（EMQX）**                 | 主题 / 客户端 / 订阅浏览、按 QoS 0/1/2 发布消息、批量发布与进度 |
 | **ZooKeeper**                   | 节点树、节点数据与 stat、digest ACL 认证                                                                        |
 | **SSH / SFTP**                  | xterm.js 交互式终端、目录浏览、文件上传下载与在线编辑                                                                     |
 
@@ -73,9 +79,9 @@ Omni Console 想解决的就是这件事：
 
 * **SQL 补全走 LSP**：引擎内置 `omni-sql-lsp`，通过 `/ws/lsp/{connId}` 用标准 JSON-RPC 对话 Monaco，换编辑器不用重写语言逻辑。
 
-* **真实协议实现**：十个能力域全部是真实协议 / 驱动，没有桩；Kafka 用 franz-go、ES 用官方 v8 客户端、达梦走独立 DM 协议。
+* **真实协议实现**：各能力域使用真实协议 / 驱动，没有桩；Kafka 用 franz-go、ES 用官方 v8 客户端、达梦走独立 DM 协议、ClickHouse 用官方 clickhouse-go/v2 原生 / HTTP 协议、InfluxDB 直连 v2 HTTP API（Flux）、RabbitMQ 走 Management API、MQTT 对接 EMQX v5 REST API、RocketMQ 使用官方 Go 客户端。
 
-* **接口契约**：`engine/docs/openapi.yaml`（OpenAPI 3.1，96 个操作），引擎侧 155 条路由。
+* **接口契约**：`engine/docs/openapi.yaml` / `openapi.json`（OpenAPI 3.1，202 条路径、258 个操作，覆盖当前注册的 255 条 REST 路由、2 个 WebSocket 与 `/healthz`；请求 schema 多数从 Go DTO 提取，动态 payload 使用宽松对象）。
 
 ## 架构
 
@@ -90,10 +96,11 @@ Go 核心引擎（同一份二进制，两种运行模式）
    ├── 通信层：HTTP + WebSocket（CORS 可配）
    ├── 连接管理：分组 / 标签 / AES-GCM 加密 / 连接测试 / TLS / SSH 隧道
    ├── 能力域注册层
-   │    ├── 数据库：方言适配（MySQL / PostgreSQL / 达梦）+ SQL 执行引擎 + 流式游标
-   │    ├── 中间件：Redis / MongoDB / Elasticsearch / Kafka / RabbitMQ / ZooKeeper
-   │    └── 远程：SSH 终端 + SFTP
-   └── 存储：SQLite（桌面/单机）/ PostgreSQL（集群）
+    │    ├── 数据库：方言适配（MySQL / PostgreSQL / 达梦 / ClickHouse）+ SQL 执行引擎 + 流式游标
+    │    ├── 时序数据库：InfluxDB 2.x（HTTP API / Flux）
+    │    ├── 中间件：Redis / MongoDB / Elasticsearch / Kafka / RabbitMQ / RocketMQ / MQTT / ZooKeeper
+    │    └── 远程：SSH 终端 + SFTP
+    └── 存储：SQLite（桌面/单机默认）/ PostgreSQL / MySQL（服务端元数据库）
 ```
 
 两种运行形态，共用一份引擎与一份前端：
@@ -141,7 +148,7 @@ npm install
 npm run dev        # http://localhost:5173
 ```
 
-集群模式启动后访问会跳登录页，默认账号 `admin / admin123`。
+集群模式首次启动会初始化管理员：设置 `OMNI_ADMIN_USER`（默认 `admin`）和可选的 `OMNI_ADMIN_PASSWORD`（至少 12 字符、不超过 72 字节，大写/小写/数字/符号至少三类，且不能是常见弱口令）；未设置口令时，仅首次启动会在 stderr 打印一次随机初始口令。已有用户数据不会被环境变量改动，`OMNI_ADMIN_PASSWORD` 也不会重置既有账号。`standalone` 模式不需要登录。
 
 ### 打包成单文件（推荐）
 
@@ -183,7 +190,7 @@ cd desktop && npm install && npm run tauri dev
 
 ### 本地联调环境
 
-`deploy/dev-services/` 里备好了 Docker 一键起 MySQL、PostgreSQL、达梦、MongoDB、Elasticsearch、RabbitMQ、Redis、ZooKeeper、SSH 的脚本，以及灌演示数据的 `seed` 脚本，不往宿主机装任何服务。
+`deploy/dev-services/` 里备好了 Docker 一键起 MySQL、PostgreSQL、达梦、MongoDB、Elasticsearch、RabbitMQ、Redis、ZooKeeper、SSH 的脚本，以及灌演示数据的 `seed` 脚本，不往宿主机装任何服务。`./up.sh --with-clickhouse` 会追加启动 ClickHouse（HTTP 8123，演示账号 omni / omni123），并用 `clickhouse-seed.sql` 灌入演示表。
 
 ## 技术栈
 
@@ -192,16 +199,17 @@ cd desktop && npm install && npm run tauri dev
 | 层        | 选型                                                                                                      |
 | -------- | ------------------------------------------------------------------------------------------------------- |
 | 引擎       | Go 1.26，标准库 `net/http` + WebSocket                                                                      |
-| 数据库驱动    | `pgx`、`go-sql-driver/mysql`、`chunanyong/dm`（达梦，纯 Go 无 CGO）                                              |
-| 中间件客户端   | `go-redis/v9`、`mongo-driver`、`go-elasticsearch/v8`、`franz-go`、RabbitMQ Management API、`go-zookeeper/zk` |
+| 数据库驱动    | `pgx`、`go-sql-driver/mysql`、`chunanyong/dm`（达梦，纯 Go 无 CGO）、`ClickHouse/clickhouse-go/v2`（ClickHouse）                                              |
+| 时序数据库    | InfluxDB 2.x（HTTP API / Flux）                                                                           |
+| 中间件客户端   | `go-redis/v9`、`mongo-driver`、`go-elasticsearch/v8`、`franz-go`、RabbitMQ Management API、RocketMQ Go 客户端 / Admin API、EMQX v5 REST API、`go-zookeeper/zk` |
 | 远程       | `x/crypto/ssh` + `pkg/sftp`                                                                             |
 | 接口契约     | OpenAPI 3.1 + Protobuf（预留 gRPC）                                                                         |
 | 前端       | React 18、TypeScript、Vite 5、Ant Design、TanStack Query / Table / Virtual、Zustand                          |
 | 编辑器 / 终端 | Monaco（含 monaco-languageclient）、xterm.js                                                                |
 | 桌面壳      | Tauri 2（Rust）                                                                                           |
-| 存储       | SQLite（本地）/ PostgreSQL（服务端）                                                                             |
+| 存储       | SQLite（本地默认）/ PostgreSQL / MySQL（服务端元数据库）                                                            |
 
-规模参考：Go 约 2.1 万行，前端 TS/TSX 约 2.3 万行。
+规模参考：Go 引擎约 3 万行，前端 TS/TSX 约 3.6 万行（含测试与生成代码，随开发变动）。
 
 ## 目录结构
 
@@ -210,18 +218,20 @@ cd desktop && npm install && npm run tauri dev
 ```
 omni-console/
 ├── engine/                  # Go 核心引擎
-│   ├── cmd/                 # server（Web）、sidecar（桌面）及若干诊断工具
-│   ├── docs/openapi.yaml    # 接口契约
+│   ├── cmd/                 # server（Web）、sidecar（桌面）、backend（仅后端）
+│   ├── docs/                # OpenAPI 3.1 契约（YAML + JSON，内容一致）
 │   ├── proto/               # Protobuf 契约
 │   └── internal/
 │       ├── api/             # HTTP / WebSocket 路由与 handler
 │       ├── conn/ store/     # 连接管理与加密存储
+│       ├── auth/            # 会话、RBAC 与审计（cluster 模式）
 │       ├── dialect/ sqlexec/# 数据库方言与 SQL 执行（含流式游标）
-│       ├── redis|mongo|es|kafka|rabbitmq|zookeeper|ssh/
+│       ├── redis|mongo|es|influxdb|kafka|rabbitmq|rocketmq|mqtt|zookeeper|ssh/
+│       ├── tlsutil/         # 连接 TLS 配置
 │       ├── lsp/             # 内置 SQL language server
 │       └── web/             # 内嵌前端（编译产物）
 ├── frontend/                # React + TypeScript + Vite
-│   └── src/pages/           # 各能力域工作台
+│   └── src/                 # api/、pages/、components/ 等
 ├── desktop/                 # Tauri 桌面壳
 ├── deploy/dev-services/     # 本地联调中间件（Docker）
 ├── scripts/build.ps1        # 一键打包（前端构建 → 内嵌 → 编译引擎）
@@ -232,23 +242,29 @@ omni-console/
 
 
 
-* 连接密码使用 **AES-256-GCM** 加密后落库，主密钥可由环境变量 `OMNI_MASTER_KEY` 覆盖；未设置时使用内置默认值，**生产环境务必设置**。
+* 连接密码、SSH 密码、SSL 私钥、HTTP 隧道密码，以及 `extra` 中的 OAuth token、client secret、Schema Registry 密码，均使用 **AES-256-GCM** 加密后落库；连接 API 不回传这些字段的明文，只通过 `secretsSet` 提示已保存的键名。更新/测试时密钥留空或填写掩码占位符表示沿用已保存值；显式清除用 `clearSecrets`（`password` / `sshPass` / `sslKey` / `httpPassword` / `extra:<key>`），占位符不会落库。旧版本已存的明文 `extra` 敏感值仍可读取，重新保存后改为加密存储。
 
-* 所有能力域支持 TLS（可跳过证书校验、可指定 CA）与 SSH 隧道，凭据不落地到日志。
+* 集群模式必须显式配置 `OMNI_MASTER_KEY`（至少 32 字节、至少 8 种不同字符的高熵文本，例如 `openssl rand -base64 32`）；未配置或强度不足会拒绝启动，不再回退内置密钥。`OMNI_MASTER_KEY` 必须在首次写入加密凭据前确定并长期保持不变，否则历史密码无法解密。`standalone` 未配置时会告警并沿用兼容密钥，以解密已有本地数据；该兼容行为仅用于单机/本地部署。
 
-* 鉴权口径：`cluster` 模式启用多用户登录与审计日志；`standalone`（含桌面端）面向单人本机使用，不做登录拦截，请勿直接暴露到公网。
+* 集群模式启用多用户登录与审计日志：管理员可访问管理与数据 API；普通 `user` 仅可访问 `GET /api/auth/me`、`POST /api/auth/logout`、`POST /api/auth/password` 和自己的 `GET/PUT/DELETE /api/preferences`，其余接口默认返回 403；未登录返回 401。权限以服务端会话对应的当前用户记录为准。审计只记录操作者、目标与动作，不记录密码、token 或密钥。
+
+* 集群模式默认只允许同源请求；跨域部署需用 `OMNI_CORS_ORIGINS` 配置精确来源白名单（逗号分隔，不使用通配符，不启用 Cookie 凭证，未授权来源的预检和 WebSocket 升级会被拒绝）。`standalone` 保持宽松的本地跨域策略。
+
+* 数据库、Redis、MongoDB、Elasticsearch、InfluxDB、Kafka、RabbitMQ、ZooKeeper 等连接支持 TLS 配置（可指定 CA、客户端证书，也可按需跳过校验）；MQTT 与 RocketMQ 当前不使用该 TLS 配置。InfluxDB 的 API Token 使用已有加密 `password` 字段保存，组织名存于 `extra.org`。连接可通过 SSH 隧道复用跳板机，凭据不写入日志。
+
+* `standalone`（含桌面端）面向单人本机使用，不做登录拦截，请勿直接暴露到公网。
 
 ## 项目状态
 
-`v0.7.0`：十个能力域均已完成并跑过真实实例联调；Web / 桌面双形态可用；界面为 2024 年以来重写的控制台风格（双主题、品牌图标、两级导航）。
+`v0.7.0`：数据库、Redis、MongoDB、Elasticsearch、Kafka、RabbitMQ、RocketMQ、MQTT、ZooKeeper、SSH/SFTP 等能力页均已完成并跑过真实实例联调；Web / 桌面双形态可用；界面为 2024 年以来重写的控制台风格（双主题、品牌图标、两级导航）。
 
 已知待办：集群模式的高可用与多副本调度、桌面端自动更新、部分能力域（Kerberos、Schema Registry）只做到「配置可用、错误可读」。
 
 ## 参与与反馈
 
-* 问题与建议走 Issues；提交代码前请确保 `scripts/build.ps1` 能跑通、`frontend` 的 `tsc -b` 无报错。
+* 问题与建议走 Issues；提交代码前请至少运行 `cd engine && go test ./...` 与 `cd frontend && npm run build`（后者包含 `tsc -b` 类型检查），并确保 `scripts/build.ps1` 能跑通。涉及鉴权 / RBAC、CORS、密钥脱敏、连接归属或批量任务的改动，还需覆盖对应安全测试。
 
-* 改动涉及接口时，请同步 `engine/docs/openapi.yaml`，前后端契约以它为准。
+* 改动涉及接口时，请同步 `engine/docs/openapi.yaml` 与 `engine/docs/openapi.json`（两者内容保持一致），前后端契约以它们为准。
 
 ## 许可证
 
@@ -258,4 +274,4 @@ omni-console/
 
 * 二次分发时请随附 `LICENSE` 与 [NOTICE](NOTICE)，NOTICE 里列了依赖清单与品牌图标的商标说明。
 
-* 品牌图标（MySQL、PostgreSQL、Redis、MongoDB、Elasticsearch、Kafka、RabbitMQ）为各自所有者的商标，仅用于标识对应产品，协议不授予商标使用权。
+* 品牌图标（MySQL、PostgreSQL、Redis、MongoDB、Elasticsearch、InfluxDB、Kafka、RabbitMQ）为各自所有者的商标，仅用于标识对应产品，协议不授予商标使用权。

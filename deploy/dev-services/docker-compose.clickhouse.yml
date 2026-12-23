@@ -1,0 +1,55 @@
+version: "3.8"
+
+# ClickHouse 联调容器（HTTP 8123 默认 / native TCP 9000 → 宿主 19000）
+# 端口约定：
+#   - 8123 HTTP 保持 ClickHouse 默认端口，直接映射；
+#   - 9000 是 ClickHouse 默认 native TCP，但本机 9000/9001 留给 MinIO，故宿主侧错开到 19000；
+#   - 8443 HTTPS 官方镜像默认是注释掉的（config.xml 里 `<!-- <https_port>8443</https_port> -->`），
+#     不开就不映射，避免出现「端口通但服务不听」的假象。需要时自行加证书 + config.d/https.xml。
+#   docker compose -f docker-compose.clickhouse.yml up -d
+#   docker exec -i omni-clickhouse clickhouse-client --user omni --password omni123 --multiquery < clickhouse-seed.sql
+#
+# 本机 WSL 目前没有 compose v2 插件、v1(docker-compose 1.29) 与新版 docker-py 不兼容，
+# 起不来时用等价命令：
+#   docker run -d --name omni-clickhouse --restart unless-stopped --network omni-dev \
+#     -e CLICKHOUSE_USER=omni -e CLICKHOUSE_PASSWORD=omni123 \
+#     -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -e TZ=Asia/Shanghai \
+#     -p 8123:8123 -p 19000:9000 \
+#     -v omni-clickhouse-data:/var/lib/clickhouse \
+#     -v omni-clickhouse-logs:/var/log/clickhouse-server \
+#     clickhouse/clickhouse-server:24.8
+#
+# 账号约定（与 README 的能力域说明一致）：
+#   ClickHouse  omni / omni123（HTTP http://<host>:8123，native TCP <host>:19000，demo 库 omni_demo）
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: omni-clickhouse
+    environment:
+      - CLICKHOUSE_USER=omni
+      - CLICKHOUSE_PASSWORD=omni123
+      - CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1
+      - TZ=Asia/Shanghai
+    ports:
+      - "8123:8123"
+      - "19000:9000"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - clickhouse-logs:/var/log/clickhouse-server
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "omni", "--password", "omni123", "--query", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  clickhouse-data:
+    name: omni-clickhouse-data
+  clickhouse-logs:
+    name: omni-clickhouse-logs

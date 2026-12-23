@@ -9,8 +9,11 @@
 # 说明：
 #   - 默认 cluster（集群·需登录）：服务器部署必须登录，账号在「设置 → 账号与安全」里维护；
 #     模式只有 cluster / standalone（单机·免登录）两种；
-#   - OMNI_ADMIN_USER / OMNI_ADMIN_PASSWORD 只在「用户表为空」的首次启动时生效，
-#     之后改密码请走界面，改环境变量不会重置已存在的账号；
+#   - OMNI_MASTER_KEY 必须是至少 32 字节的高熵随机值（如 openssl rand -hex 32），
+#     缺失或过弱会拒绝启动；不要复用任何文档示例里的值；
+#   - OMNI_ADMIN_USER / OMNI_ADMIN_PASSWORD 只在「用户表为空」的首次启动时生效：
+#     口令至少 12 字符且包含大写/小写/数字/符号至少三类；未设置时会随机生成并在
+#     该次启动的 stderr 打印一次。之后改密码请走界面，改环境变量不会重置已有账号；
 #   - omni-data 卷装的是 SQLite 元数据库 + config.ini + 登录会话，删卷等于清空所有连接配置和账号；
 #   - 会话落库，docker restart / 升级镜像后浏览器不用重新登录（详见 README 第 5 条）。
 
@@ -23,20 +26,17 @@ services:
         # 网络受限时换成镜像站：https://registry.npmmirror.com / https://goproxy.cn,direct
         NPM_REGISTRY: https://registry.npmjs.org
         GOPROXY: https://proxy.golang.org,direct
-        # 内置管理员的编译期默认值（可被下面 environment 覆盖）
-        ADMIN_USER: ${OMNI_ADMIN_USER:-admin}
-        ADMIN_PASSWORD: ${OMNI_ADMIN_PASSWORD:-admin123}
     image: omni-console:0.7.2
     container_name: omni-console
     restart: unless-stopped
     ports:
       - "18000:18000"
     environment:
-      # 加密连接密码的主密钥：必须显式提供，且长期不变
-      OMNI_MASTER_KEY: ${OMNI_MASTER_KEY:?请先设置 OMNI_MASTER_KEY（例如 openssl rand -hex 32）}
+      # 加密连接密码等敏感字段的主密钥：必须显式提供高熵值（>=32 字节），且长期不变
+      OMNI_MASTER_KEY: ${OMNI_MASTER_KEY:?请先设置 OMNI_MASTER_KEY（至少 32 字节随机值，例如 openssl rand -hex 32）}
       # 首次初始化管理员：只在用户表为空时读取
       OMNI_ADMIN_USER: ${OMNI_ADMIN_USER:-admin}
-      OMNI_ADMIN_PASSWORD: ${OMNI_ADMIN_PASSWORD:?请设置 OMNI_ADMIN_PASSWORD（首次初始化管理员密码）}
+      OMNI_ADMIN_PASSWORD: ${OMNI_ADMIN_PASSWORD:?请设置 OMNI_ADMIN_PASSWORD（首次初始化管理员密码：至少 12 字符，大写/小写/数字/符号至少三类）}
       # 登录会话有效期（小时），默认 720 = 30 天；会话落库，重启不掉线
       OMNI_SESSION_TTL_HOURS: ${OMNI_SESSION_TTL_HOURS:-720}
       TZ: Asia/Shanghai
