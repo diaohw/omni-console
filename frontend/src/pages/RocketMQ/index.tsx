@@ -51,7 +51,13 @@ import {
   type RmqQueryMessage,
   type RmqTraceStage,
 } from "../../api/rocketmq";
-import { type BatchJob, openBatchStream, awaitBatchTerminal } from "../../api/batch";
+import {
+  type BatchJob,
+  openBatchStream,
+  awaitBatchTerminal,
+  BatchWaitError,
+  BATCH_STREAM_RECONNECT_GRACE_MS,
+} from "../../api/batch";
 
 type Row = Record<string, unknown>;
 
@@ -173,7 +179,7 @@ export default function RocketMQPage() {
   });
   const [batchJob, setBatchJob] = useState<BatchJob | null>(null);
   const [batchStarting, setBatchStarting] = useState(false);
-  const loopToken = useRef<{ stop: boolean } | null>(null);
+  const loopToken = useRef<{ stop: boolean; ac: AbortController; unmounted: boolean } | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newTopic, setNewTopic] = useState("");
@@ -214,18 +220,31 @@ export default function RocketMQPage() {
     reloadAll();
   }, [connId, reloadAll]);
 
-  // 页面卸载时停掉前端循环定时器（后端正在跑的那一轮仍会自然结束）
+  // 页面卸载时停掉前端循环并中止等待（只关闭前端 SSE/定时器，后端正在跑的那一轮仍会自然结束）
   useEffect(() => {
     return () => {
-      if (loopToken.current) loopToken.current.stop = true;
+      const t = loopToken.current;
+      if (!t) return;
+      t.unmounted = true;
+      t.stop = true;
+      t.ac.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 批量任务运行中经 SSE 推送进度；终态后流自动关闭
+  // 批量任务运行中经 SSE 推送进度；断线自动重连，终态后流自动关闭
   useEffect(() => {
     if (!connId || !batchJob || batchJob.status !== "running") return;
-    const close = openBatchStream("rocketmq", connId, batchJob.id, setBatchJob);
+    const close = openBatchStream("rocketmq", connId, batchJob.id, setBatchJob, {
+      reconnectGraceMs: BATCH_STREAM_RECONNECT_GRACE_MS,
+      onError: (info) => {
+        if (!info.willRetry) {
+          toastError(
+            "批量任务进度连接已断开，无法确认任务结果；任务可能仍在后台执行，请稍后刷新状态"
+          );
+        }
+      },
+    });
     return close;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId, batchJob?.id, batchJob?.status]);
@@ -348,7 +367,21 @@ export default function RocketMQPage() {
     setQLimit(50);
   };
 
-  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+  // 可中止的延时：取消/卸载时立即醒来，不把定时器留在后台
+  const sleep = (ms: number, signal?: AbortSignal) =>
+    new Promise<void>((r) => {
+      if (signal?.aborted) {
+        r();
+        return;
+      }
+      const done = () => {
+        window.clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        r();
+      };
+      const timer = window.setTimeout(done, ms);
+      signal?.addEventListener("abort", done, { once: true });
+    });
   const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
   const buildBatchReq = (count: number) => ({
@@ -392,18 +425,22 @@ export default function RocketMQPage() {
   };
 
   const stopLoop = () => {
-    if (loopToken.current) loopToken.current.stop = true;
+    const t = loopToken.current;
+    if (!t) return;
+    t.stop = true;
+    t.ac.abort();
   };
 
-  // 循环发送：每轮投一个后台任务、SSE 等到结束、按终止条件决定是否进入下一轮。
-  // 定时器完全在前端，页面卸载/刷新即中止。
+  // 循环发送：每轮投一个后台任务、SSE 等到终态、按终止条件决定是否进入下一轮。
+  // 定时器完全在前端，页面卸载/刷新即中止；"停止循环"会取消当前这一轮的后台任务。
   const runLoop = async () => {
     if (!pubTopic.trim() || !pubPayload.trim()) {
       message.warning("请输入主题与消息内容");
       return;
     }
     const cfg = { ...loopCfg };
-    const token = { stop: false };
+    const ac = new AbortController();
+    const token = { stop: false, ac, unmounted: false };
     loopToken.current = token;
     let rounds = 0;
     let sent = 0;
@@ -411,58 +448,109 @@ export default function RocketMQPage() {
     let failStreak = 0;
     setLoopStat({ running: true, rounds: 0, sent: 0, failed: 0, reason: "" });
 
-    while (!token.stop) {
-      const countThisRound = Math.max(
-        1,
-        Math.min(pubCount, Math.ceil((cfg.totalLimit - sent) / 1))
-      );
-      let cur: BatchJob;
+    // 用户主动停止：释放 running 并取消当前后台任务；取消失败要提示，不能静默吞掉
+    const stopNow = async (jobId: string) => {
+      setLoopStat({ running: false, rounds, sent, failed, reason: "手动停止" });
       try {
-        cur = await rmqStartBatch(connId, buildBatchReq(countThisRound));
+        await rmqCancelBatch(connId, jobId);
       } catch (e) {
-        failStreak += 1;
-        const msg = errText(e);
-        if (failStreak >= cfg.failLimit) {
-          setLoopStat({ running: false, rounds, sent, failed, reason: `连续 ${failStreak} 轮启动失败：${msg}` });
-          loopToken.current = null;
+        if (!token.unmounted) toastError("取消失败", e);
+      }
+    };
+
+    try {
+      while (!token.stop) {
+        const countThisRound = Math.max(
+          1,
+          Math.min(pubCount, Math.ceil((cfg.totalLimit - sent) / 1))
+        );
+        let cur: BatchJob;
+        try {
+          cur = await rmqStartBatch(connId, buildBatchReq(countThisRound));
+        } catch (e) {
+          if (token.stop) break;
+          failStreak += 1;
+          const msg = errText(e);
+          if (failStreak >= cfg.failLimit) {
+            setLoopStat({ running: false, rounds, sent, failed, reason: `连续 ${failStreak} 轮启动失败：${msg}` });
+            return;
+          }
+          setLoopStat({ running: true, rounds, sent, failed, reason: `本轮启动失败（${msg}），${cfg.intervalSec}s 后重试` });
+          await sleep(cfg.intervalSec * 1000, ac.signal);
+          continue;
+        }
+        if (token.stop) {
+          // 启动请求返回前用户已点停止：取消刚创建的任务，不再等终态
+          if (!token.unmounted) await stopNow(cur.id);
           return;
         }
-        setLoopStat({ running: true, rounds, sent, failed, reason: `本轮启动失败（${msg}），${cfg.intervalSec}s 后重试` });
-        await sleep(cfg.intervalSec * 1000);
-        continue;
+        setBatchJob(cur);
+        try {
+          cur = await awaitBatchTerminal("rocketmq", connId, cur.id, setBatchJob, {
+            job: cur,
+            signal: ac.signal,
+          });
+        } catch (e) {
+          if (e instanceof BatchWaitError && e.code === "aborted") {
+            if (!token.unmounted) await stopNow(cur.id);
+            return;
+          }
+          if (token.stop) {
+            // 停止与断流同时发生：仍要取消这一轮，别把任务留在后台
+            if (!token.unmounted) await stopNow(cur.id);
+            return;
+          }
+          // 超时/进度流中断只代表"没等到终态"，任务可能仍在后台执行，不累计失败轮次
+          toastError("等待批量任务结束失败", e);
+          setLoopStat({ running: false, rounds, sent, failed, reason: errText(e) });
+          return;
+        }
+        if (token.stop) {
+          if (!token.unmounted) await stopNow(cur.id);
+          return;
+        }
+        rounds += 1;
+        sent += cur.sent;
+        failed += cur.failed;
+        failStreak =
+          cur.status === "error" || (cur.total > 0 && cur.failed >= cur.total)
+            ? failStreak + 1
+            : 0;
+
+        let reason = "";
+        if (sent >= cfg.totalLimit) reason = `达到总量上限 ${cfg.totalLimit} 条`;
+        else if (cfg.maxRounds > 0 && rounds >= cfg.maxRounds) reason = `达到轮次上限 ${cfg.maxRounds} 轮`;
+        else if (failStreak >= cfg.failLimit) reason = "连续轮次投递失败";
+
+        if (reason) {
+          setLoopStat({ running: false, rounds, sent, failed, reason });
+          message.info(`循环发送结束：${reason}`);
+          return;
+        }
+        setLoopStat({ running: true, rounds, sent, failed, reason: `下一轮将在 ${cfg.intervalSec}s 后开始` });
+
+        await sleep(cfg.intervalSec * 1000, ac.signal);
       }
-      setBatchJob(cur);
-      cur = await awaitBatchTerminal("rocketmq", connId, cur.id, setBatchJob);
-      if (token.stop) await rmqCancelBatch(connId, cur.id).catch((e: unknown) => toastError("取消失败", e));
-      rounds += 1;
-      sent += cur.sent;
-      failed += cur.failed;
-      failStreak =
-        cur.status === "error" || (cur.total > 0 && cur.failed >= cur.total)
-          ? failStreak + 1
-          : 0;
-
-      let reason = "";
-      if (token.stop) reason = "手动停止";
-      else if (sent >= cfg.totalLimit) reason = `达到总量上限 ${cfg.totalLimit} 条`;
-      else if (cfg.maxRounds > 0 && rounds >= cfg.maxRounds) reason = `达到轮次上限 ${cfg.maxRounds} 轮`;
-      else if (failStreak >= cfg.failLimit) reason = "连续轮次投递失败";
-
-      if (reason) {
-        setLoopStat({ running: false, rounds, sent, failed, reason });
+      if (!token.unmounted) {
+        setLoopStat((s) => ({ ...s, running: false, reason: "手动停止" }));
+      }
+    } catch (e) {
+      // 兜底：任何意外异常都要释放 running，并让用户看到原因
+      if (!token.unmounted) {
+        toastError("循环发送异常", e);
+        setLoopStat({ running: false, rounds, sent, failed, reason: errText(e) });
+      }
+    } finally {
+      // 只由"仍是当前循环"的实例收尾：旧循环取消期间用户已开始新循环时，不能把新循环的 running 关掉
+      if (loopToken.current === token) {
         loopToken.current = null;
-        message.info(`循环发送结束：${reason}`);
-        return;
-      }
-      setLoopStat({ running: true, rounds, sent, failed, reason: `下一轮将在 ${cfg.intervalSec}s 后开始` });
-
-      const until = Date.now() + cfg.intervalSec * 1000;
-      while (Date.now() < until && !token.stop) {
-        await sleep(200);
+        if (!token.unmounted) {
+          setLoopStat((s) =>
+            s.running ? { ...s, running: false, reason: s.reason || "循环已结束" } : s
+          );
+        }
       }
     }
-    setLoopStat((s) => ({ ...s, running: false, reason: "手动停止" }));
-    loopToken.current = null;
   };
 
   const openCreate = () => {

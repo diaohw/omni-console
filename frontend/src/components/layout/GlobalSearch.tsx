@@ -10,10 +10,13 @@ const CONN_ROUTE: Record<string, string> = {
   database: "sql",
   mysql: "sql",
   postgresql: "sql",
+  clickhouse: "sql",
   dm: "sql",
   redis: "redis",
   mongodb: "mongo",
   elasticsearch: "es",
+  timeseries: "influxdb",
+  influxdb: "influxdb",
   kafka: "kafka",
   rabbitmq: "rabbitmq",
   rocketmq: "rocketmq",
@@ -54,7 +57,7 @@ export default function GlobalSearch({ compact = false }: { compact?: boolean })
     if (!open) return;
     const pending = connections.filter(
       (c) =>
-        (c.category === "database" || ["mysql", "postgresql", "dm"].includes(c.type)) &&
+        (c.category === "database" || ["mysql", "postgresql", "clickhouse", "dm"].includes(c.type)) &&
         !dbs[c.id]
     );
     if (!pending.length) return;
@@ -62,7 +65,7 @@ export default function GlobalSearch({ compact = false }: { compact?: boolean })
     Promise.all(
       pending.map(async (c) => {
         const list =
-          c.type === "mysql"
+          c.type === "mysql" || c.type === "clickhouse"
             ? await listDatabases(c.id).catch(() => [])
             : await listSchemas(c.id).catch(() => []);
         return [c.id, list ?? []] as const;

@@ -1,4 +1,5 @@
-import { http } from "./client";
+import { API_BASE, http } from "./client";
+import { isDesktopShell, pickSavePath } from "../lib/nativeExport";
 
 export interface ResultColumn {
   name: string;
@@ -448,6 +449,710 @@ export async function deleteRow(
     where,
   });
   return data;
+}
+
+// ---- 库级导入 / 导出（Navicat 式「转储 SQL 文件」「运行 SQL 文件」）----
+
+export interface ExportSqlOptions {
+  /** 目标库；留空用连接默认库 */
+  database?: string;
+  /** 表所在模式（MySQL / ClickHouse 与库同名，PG 一般是 public） */
+  schema?: string;
+  /** 要导出的表；留空表示整库 */
+  tables?: string[];
+  structure?: boolean;
+  data?: boolean;
+  /** CREATE 前加 DROP TABLE IF EXISTS */
+  dropTable?: boolean;
+  /** 文件头加 CREATE DATABASE IF NOT EXISTS */
+  createDatabase?: boolean;
+  /** 每条 INSERT 合并的行数 */
+  batchRows?: number;
+  /** 每张表最多导出行数，0 = 不限 */
+  maxRows?: number;
+  /**
+   * 数据行写法：
+   * - batch（默认）每条 INSERT 合并 batchRows 行，文件小、导入快
+   * - row 每条记录一条 INSERT 独占一行（Navicat 默认风格，便于 grep / 断点续传）
+   */
+  insertMode?: "batch" | "row";
+  /** 进度通道标识（带上即可订阅 /transfer/progress） */
+  taskId?: string;
+}
+
+/**
+ * 库级转储（一次性读进内存）：整份文件先落到 Blob 再触发下载。
+ * 大文件请用 exportSqlDumpStream，这条路径只作为降级兜底保留。
+ */
+export async function exportSqlDump(
+  id: string,
+  opts: ExportSqlOptions
+): Promise<{ blob: Blob; filename: string; tables: number }> {
+  const res = await http.post(`/database/${id}/export/sql`, opts, {
+    responseType: "blob",
+    // 整库转储可能很慢，不跟随全局 30s 超时
+    timeout: 0,
+  });
+  const cd = String(res.headers["content-disposition"] ?? "");
+  const m = /filename="?([^";]+)"?/.exec(cd);
+  const raw = res.data as Blob;
+  return {
+    blob: raw,
+    filename: m?.[1] ?? "dump.sql",
+    tables: Number(res.headers["x-export-tables"] ?? 0),
+  };
+}
+
+/**
+ * 是否支持「先选保存位置、再边收边写」。
+ * 浏览器看 File System Access API，桌面端（Tauri）走原生保存对话框 + 原生写盘，
+ * 所以不能只看 showSaveFilePicker —— WebView2 里它不存在。
+ */
+export function canStreamToDisk(): boolean {
+  if (typeof window === "undefined") return false;
+  return isDesktopShell() || "showSaveFilePicker" in window;
+}
+
+// ---- 导入 / 导出实时进度（SSE）----
+
+/** 引擎侧一次导入/导出任务的进度快照。 */
+export interface TransferProgress {
+  taskId: string;
+  /** export / import */
+  phase: string;
+  stage: string;
+  table: string;
+  tableIndex: number;
+  tableTotal: number;
+  rows: number;
+  statements: number;
+  batches: number;
+  bytesRead: number;
+  /** 0 表示未知总量 */
+  totalBytes: number;
+  bytesOut: number;
+  /** 预计总行数（导出，按方言统计信息估算，仅用于算百分比） */
+  totalRows: number;
+  failed: number;
+  finished: boolean;
+  error: string;
+  elapsedMs: number;
+}
+
+/**
+ * 订阅导入/导出的实时进度。
+ *
+ * 用 fetch + ReadableStream 读 SSE，而不是 EventSource：
+ * EventSource 不能带 Authorization 头，集群模式下会 401。
+ * 返回值为取消订阅函数（组件卸载 / 弹窗关闭时必须调用）。
+ */
+export function subscribeTransferProgress(
+  id: string,
+  taskId: string,
+  onEvent: (p: TransferProgress) => void,
+  onError?: (e: unknown) => void
+): () => void {
+  const ctrl = new AbortController();
+  const headers: Record<string, string> = {};
+  const token = localStorage.getItem("omni.auth.token");
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const url = `${API_BASE}/database/${id}/transfer/progress?taskId=${encodeURIComponent(taskId)}`;
+  // 首帧前的兜底快照：缺字段也能安全读（引擎的 open/missing 控制帧不带完整进度）
+  let last: TransferProgress = {
+    taskId,
+    phase: "",
+    stage: "",
+    table: "",
+    tableIndex: 0,
+    tableTotal: 0,
+    rows: 0,
+    statements: 0,
+    batches: 0,
+    bytesRead: 0,
+    totalBytes: 0,
+    bytesOut: 0,
+    totalRows: 0,
+    failed: 0,
+    finished: false,
+    error: "",
+    elapsedMs: 0,
+  };
+
+  void (async () => {
+    try {
+      const res = await fetch(url, { headers, signal: ctrl.signal });
+      if (!res.ok || !res.body) throw new Error(`进度订阅失败（HTTP ${res.status}）`);
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let at = buf.indexOf("\n\n");
+        while (at >= 0) {
+          const frame = buf.slice(0, at);
+          buf = buf.slice(at + 2);
+          at = buf.indexOf("\n\n");
+          let evName = "";
+          const dataLines: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event:")) evName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          const data = dataLines.join("");
+          // open / missing 是控制帧：只表示"订阅上了/任务还没注册"，里面没有进度字段
+          if (!data || evName === "open" || evName === "missing") continue;
+          try {
+            // 与上一帧合并，避免个别字段缺失时下游读到 undefined
+            last = { ...last, ...(JSON.parse(data) as Partial<TransferProgress>) };
+            onEvent(last);
+          } catch {
+            /* 坏帧直接忽略，不影响后续 */
+          }
+        }
+      }
+    } catch (e) {
+      if (!ctrl.signal.aborted) onError?.(e);
+    }
+  })();
+
+  return () => ctrl.abort();
+}
+
+/** 生成任务号（进度通道标识）。 */
+export function newTransferTaskId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return c.randomUUID();
+  return `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export interface DumpStreamResult {
+  /** 用户在保存对话框里取消 */
+  canceled: boolean;
+  /** 实际落盘字节数 */
+  bytes: number;
+  filename: string;
+  tables: number;
+  /** true = 边收边写；false = 浏览器不支持，退回内存 Blob（此时 blob 有值） */
+  streamed: boolean;
+  blob?: Blob;
+  /** 桌面端原生落盘时的绝对路径（引擎直接写盘，内容不经过 WebView） */
+  path?: string;
+}
+
+/** 桌面端：让引擎把转储直接写进指定路径，返回落盘统计。 */
+export async function exportSqlDumpToPath(
+  id: string,
+  opts: ExportSqlOptions,
+  path: string
+): Promise<{ path: string; bytes: number; tables: number; rows: number; elapsedMs: number; failed: string[] }> {
+  const { data } = await http.post(
+    `/database/${id}/export/sql`,
+    { ...opts, savePath: path },
+    { timeout: 0 }
+  );
+  return data as { path: string; bytes: number; tables: number; rows: number; elapsedMs: number; failed: string[] };
+}
+
+function parseDumpFilename(cd: string | null, fallback: string): string {
+  const m = /filename="?([^";]+)"?/.exec(cd ?? "");
+  return m?.[1] ?? fallback;
+}
+
+/**
+ * 库级转储（流式落盘）：fetch 读响应流，边收边写进用户选定的文件。
+ * 浏览器内存不随文件体积增长，GB 级 dump 也能导出。
+ *
+ * 必须先调用（由点击事件直接触发）本函数，让 showSaveFilePicker 处在用户手势里；
+ * 否则浏览器会以「需要用户激活」为由拒绝弹出保存对话框。
+ */
+export async function exportSqlDumpStream(
+  id: string,
+  opts: ExportSqlOptions,
+  handlers: {
+    /** 保存对话框里的默认文件名 */
+    suggestedName: string;
+    /** 已接收字节数（约每 512KB 回调一次） */
+    onProgress?: (receivedBytes: number) => void;
+  }
+): Promise<DumpStreamResult> {
+  // 桌面端：原生保存对话框 + 引擎侧直写文件。
+  // 好处是整份内容连 WebView 都不经过，GB 级转储的内存占用与文件大小无关。
+  if (isDesktopShell()) {
+    const path = await pickSavePath(handlers.suggestedName, {
+      name: "SQL 转储文件",
+      extensions: ["sql"],
+    });
+    if (!path) {
+      return { canceled: true, bytes: 0, filename: handlers.suggestedName, tables: 0, streamed: false };
+    }
+    const res = await exportSqlDumpToPath(id, opts, path);
+    const name = path.split(/[\\/]/).pop() || handlers.suggestedName;
+    handlers.onProgress?.(res.bytes);
+    return {
+      canceled: false,
+      bytes: res.bytes,
+      filename: name,
+      tables: res.tables,
+      streamed: true,
+      path: res.path,
+    };
+  }
+
+  let handle: FileSystemFileHandle | null = null;
+  const picker = (
+    window as unknown as {
+      showSaveFilePicker?: (o: {
+        suggestedName?: string;
+        types?: { description: string; accept: Record<string, string[]> }[];
+      }) => Promise<FileSystemFileHandle>;
+    }
+  ).showSaveFilePicker;
+  if (picker) {
+    try {
+      handle = await picker({
+        suggestedName: handlers.suggestedName,
+        types: [{ description: "SQL 转储文件", accept: { "application/sql": [".sql"] } }],
+      });
+    } catch (e) {
+      if ((e as DOMException)?.name === "AbortError") {
+        return { canceled: true, bytes: 0, filename: handlers.suggestedName, tables: 0, streamed: false };
+      }
+      // 参数不被接受（旧内核）等情况：降级为内存 Blob 下载
+      handle = null;
+    }
+  }
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = localStorage.getItem("omni.auth.token");
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch(`${API_BASE}/database/${id}/export/sql`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(opts),
+  });
+  if (!res.ok) {
+    let detail = `导出失败（HTTP ${res.status}）`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body?.error) detail = body.error;
+    } catch {
+      /* 响应不是 JSON，用默认文案 */
+    }
+    throw new Error(detail);
+  }
+  const filename = parseDumpFilename(res.headers.get("content-disposition"), handlers.suggestedName);
+  const tables = Number(res.headers.get("x-export-tables") ?? 0);
+
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error("当前浏览器不支持流式响应");
+
+  let bytes = 0;
+  let reported = 0;
+  const tick = (n: number) => {
+    bytes += n;
+    if (bytes - reported >= 512 * 1024) {
+      reported = bytes;
+      handlers.onProgress?.(bytes);
+    }
+  };
+
+  if (handle) {
+    const writable = await handle.createWritable();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          await writable.write(value);
+          tick(value.byteLength);
+        }
+      }
+      await writable.close();
+    } catch (e) {
+      await writable.abort().catch(() => undefined);
+      throw e;
+    }
+    handlers.onProgress?.(bytes);
+    return { canceled: false, bytes, filename, tables, streamed: true };
+  }
+
+  const chunks: BlobPart[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      tick(value.byteLength);
+    }
+  }
+  handlers.onProgress?.(bytes);
+  return {
+    canceled: false,
+    bytes,
+    filename,
+    tables,
+    streamed: false,
+    blob: new Blob(chunks, { type: "application/sql" }),
+  };
+}
+
+// ---- 表数据导出（多表聚合，引擎侧流式生成）----
+//
+// 这条路径取代了以前的「前端 pageTable 逐表拉全量 → 拼 Blob」：
+// 行数据不再进 JS 堆，内存占用与表大小无关。GB 级 / 多表百万行都能导。
+
+export type ExportDataFormat = "csv" | "xlsx" | "json" | "xml" | "html" | "sql";
+
+export interface ExportDataOptions {
+  database?: string;
+  schema?: string;
+  /** 要导出的表，顺序即输出顺序 */
+  tables: string[];
+  format: ExportDataFormat;
+  /** 每表最多导出多少行；0 / 不传 = 不限 */
+  maxRows?: number;
+  /** 进度通道标识（配合 subscribeTransferProgress 拿实时进度） */
+  taskId?: string;
+}
+
+export interface ExportDataResult {
+  /** 用户在保存对话框里取消 */
+  canceled: boolean;
+  bytes: number;
+  filename: string;
+  tables: number;
+  rows: number;
+  /** true = 边收边写；false = 浏览器不支持，退回内存 Blob（此时 blob 有值） */
+  streamed: boolean;
+  blob?: Blob;
+  /** 桌面端原生落盘 / 引擎直写时的绝对路径 */
+  path?: string;
+  /** 引擎侧失败的表 */
+  failed?: string[];
+}
+
+const EXPORT_DATA_MIME: Record<ExportDataFormat, string> = {
+  csv: "text/csv;charset=utf-8",
+  json: "application/json;charset=utf-8",
+  xml: "application/xml;charset=utf-8",
+  html: "text/html;charset=utf-8",
+  sql: "text/plain;charset=utf-8",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+};
+
+const EXPORT_DATA_LABEL: Record<ExportDataFormat, string> = {
+  csv: "CSV 文件",
+  json: "JSON 文件",
+  xml: "XML 文件",
+  html: "HTML 网页",
+  sql: "SQL 脚本",
+  xlsx: "Excel 工作簿",
+};
+
+const ZIP_LABEL = "ZIP 压缩包";
+
+function safeFileName(s: string): string {
+  return (s || "export").replace(/[\\/:*?"<>|\r\n\t]/g, "_").trim() || "export";
+}
+
+function nameStamp(now = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}_` +
+    `${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`
+  );
+}
+
+/** csv 多表会打成 zip，扩展名和类型名都要跟着变。 */
+function exportExt(format: ExportDataFormat, tableCount: number): { ext: string; mime: string; label: string } {
+  if (format === "csv" && tableCount > 1) {
+    return { ext: "zip", mime: "application/zip", label: ZIP_LABEL };
+  }
+  return { ext: format, mime: EXPORT_DATA_MIME[format], label: EXPORT_DATA_LABEL[format] };
+}
+
+/**
+ * 建议文件名：与引擎侧命名保持一致。
+ * 单表 → table_<表>.<ext>；多表 → <库>_<时间>.<ext>（csv 多表 → <库>_csv_<时间>.zip）。
+ */
+export function suggestedExportDataName(
+  database: string | undefined,
+  format: ExportDataFormat,
+  tables: string[]
+): string {
+  const { ext } = exportExt(format, tables.length);
+  if (tables.length === 1) return `table_${safeFileName(tables[0])}.${ext}`;
+  const base = safeFileName(database || "export");
+  if (format === "csv") return `${base}_csv_${nameStamp()}.zip`;
+  return `${base}_${nameStamp()}.${ext}`;
+}
+
+/** 桌面端：让引擎把文件直接写进指定路径，返回落盘统计。 */
+export async function exportDataToPath(
+  id: string,
+  opts: ExportDataOptions,
+  path: string
+): Promise<{ path: string; bytes: number; tables: number; rows: number; elapsedMs: number; failed: string[] }> {
+  const { data } = await http.post(
+    `/database/${id}/export/data`,
+    { ...opts, savePath: path },
+    { timeout: 0 }
+  );
+  return data as { path: string; bytes: number; tables: number; rows: number; elapsedMs: number; failed: string[] };
+}
+
+/**
+ * 表数据导出（流式落盘）。
+ *
+ * 桌面端走原生保存对话框 + 引擎直写（内容连 WebView 都不经过）；
+ * 浏览器走 File System Access 边收边写；都不支持才退回内存 Blob。
+ */
+export async function exportDataStream(
+  id: string,
+  opts: ExportDataOptions,
+  handlers: {
+    /** 保存对话框里的默认文件名 */
+    suggestedName: string;
+    /** 已接收字节数（约每 512KB 回调一次） */
+    onProgress?: (receivedBytes: number) => void;
+  }
+): Promise<ExportDataResult> {
+  const { ext, mime, label } = exportExt(opts.format, opts.tables.length);
+  const fileName = handlers.suggestedName;
+
+  if (isDesktopShell()) {
+    const path = await pickSavePath(fileName, { name: label, extensions: [ext] });
+    if (!path) return { canceled: true, bytes: 0, filename: fileName, tables: 0, rows: 0, streamed: false };
+    const res = await exportDataToPath(id, opts, path);
+    handlers.onProgress?.(res.bytes);
+    const name = path.split(/[\\/]/).pop() || fileName;
+    return {
+      canceled: false,
+      bytes: res.bytes,
+      filename: name,
+      tables: res.tables,
+      rows: res.rows,
+      streamed: true,
+      path: res.path,
+      failed: res.failed ?? [],
+    };
+  }
+
+  let handle: FileSystemFileHandle | null = null;
+  const picker = (
+    window as unknown as {
+      showSaveFilePicker?: (o: {
+        suggestedName?: string;
+        types?: { description: string; accept: Record<string, string[]> }[];
+      }) => Promise<FileSystemFileHandle>;
+    }
+  ).showSaveFilePicker;
+  if (picker) {
+    try {
+      handle = await picker({
+        suggestedName: fileName,
+        types: [{ description: label, accept: { [mime.split(";")[0]]: [`.${ext}`] } }],
+      });
+    } catch (e) {
+      if ((e as DOMException)?.name === "AbortError") {
+        return { canceled: true, bytes: 0, filename: fileName, tables: 0, rows: 0, streamed: false };
+      }
+      handle = null;
+    }
+  }
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = localStorage.getItem("omni.auth.token");
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch(`${API_BASE}/database/${id}/export/data`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(opts),
+  });
+  if (!res.ok) {
+    let detail = `导出失败（HTTP ${res.status}）`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body?.error) detail = body.error;
+    } catch {
+      /* 响应不是 JSON，用默认文案 */
+    }
+    throw new Error(detail);
+  }
+  const tables = Number(res.headers.get("x-export-tables") ?? opts.tables.length);
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error("当前浏览器不支持流式响应");
+
+  let bytes = 0;
+  let reported = 0;
+  const tick = (n: number) => {
+    bytes += n;
+    if (bytes - reported >= 512 * 1024) {
+      reported = bytes;
+      handlers.onProgress?.(bytes);
+    }
+  };
+
+  if (handle) {
+    const writable = await handle.createWritable();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          await writable.write(value);
+          tick(value.byteLength);
+        }
+      }
+      await writable.close();
+    } catch (e) {
+      await writable.abort().catch(() => undefined);
+      throw e;
+    }
+    handlers.onProgress?.(bytes);
+    return { canceled: false, bytes, filename: fileName, tables, rows: 0, streamed: true };
+  }
+
+  const chunks: BlobPart[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      tick(value.byteLength);
+    }
+  }
+  handlers.onProgress?.(bytes);
+  return {
+    canceled: false,
+    bytes,
+    filename: fileName,
+    tables,
+    rows: 0,
+    streamed: false,
+    blob: new Blob(chunks, { type: mime }),
+  };
+}
+
+export interface ImportSqlError {
+  index: number;
+  statement: string;
+  error: string;
+}
+
+export interface ImportSqlResult {
+  statements: number;
+  executed: number;
+  failed: number;
+  /** 实际下发的语句条数（连续单行 INSERT 会被后端合并，通常远小于 statements） */
+  batches?: number;
+  /** 合并通道写入的数据行数 */
+  rows?: number;
+  elapsedMs: number;
+  errors: ImportSqlError[];
+}
+
+/** 运行 SQL 脚本到指定库（按分号切分，可遇错继续）。 */
+export async function importSqlScript(
+  id: string,
+  req: { database?: string; schema?: string; sql: string; stopOnError?: boolean; mergeRows?: number }
+): Promise<ImportSqlResult> {
+  const { data } = await http.post<ImportSqlResult>(`/database/${id}/import/sql`, req, {
+    timeout: 0,
+  });
+  return data;
+}
+
+/**
+ * 运行 SQL 文件（流式上传）。
+ * 文件字节直接作为请求体发给引擎，不经过 JSON 转义、也不读进 JS 内存，
+ * 几百 MB 的转储文件同样能跑；引擎边收边切分边执行。
+ */
+export function importSqlFile(
+  id: string,
+  file: Blob,
+  opts: {
+    database?: string;
+    schema?: string;
+    stopOnError?: boolean;
+    /** 连续单行 INSERT 合并行数，默认 200；负数 = 不合并 */
+    mergeRows?: number;
+    /** 进度通道标识 */
+    taskId?: string;
+    onProgress?: (sentBytes: number, totalBytes: number) => void;
+  } = {}
+): Promise<ImportSqlResult> {
+  const qs = new URLSearchParams();
+  if (opts.database) qs.set("database", opts.database);
+  if (opts.schema) qs.set("schema", opts.schema);
+  qs.set("stopOnError", opts.stopOnError ? "true" : "false");
+  if (typeof opts.mergeRows === "number") qs.set("mergeRows", String(opts.mergeRows));
+  if (opts.taskId) {
+    qs.set("taskId", opts.taskId);
+    // 总字节数由前端提供，引擎据此算「已读 / 总量」百分比
+    qs.set("totalBytes", String(file.size));
+  }
+  const url = `${API_BASE}/database/${id}/import/sql?${qs.toString()}`;
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url, true);
+    xhr.setRequestHeader("Content-Type", "application/sql");
+    const token = localStorage.getItem("omni.auth.token");
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) opts.onProgress?.(ev.loaded, ev.total);
+    };
+    xhr.onerror = () => reject(new Error("网络中断，文件上传失败"));
+    xhr.onabort = () => reject(new Error("上传已取消"));
+    xhr.onload = () => {
+      let payload: ImportSqlResult & { error?: string } | null = null;
+      try {
+        payload = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        payload = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && payload) {
+        resolve(payload);
+        return;
+      }
+      reject(new Error(payload?.error || `导入失败（HTTP ${xhr.status}）`));
+    };
+    xhr.send(file);
+  });
+}
+
+export interface InsertBatchResult {
+  inserted: number;
+  failed: number;
+  errors: string[];
+  elapsedMs: number;
+}
+
+/** 批量插入（导入向导用，后端按 chunk 合并成多行 INSERT）。 */
+export async function insertRowsBatch(
+  id: string,
+  req: {
+    schema?: string;
+    table: string;
+    columns: string[];
+    rows: unknown[][];
+    chunk?: number;
+    /** 进度旁路 taskId，配合 subscribeTransferProgress 显示实时进度 */
+    taskId?: string;
+  }
+): Promise<InsertBatchResult> {
+  const { data } = await http.post<InsertBatchResult>(
+    `/database/${id}/table/insert-batch`,
+    req,
+    { timeout: 0, params: req.taskId ? { taskId: req.taskId } : undefined }
+  );
+  // 后端在无错误时返回 errors: null，统一补成空数组，避免调用方直接 .map/.slice
+  return { ...data, errors: data.errors ?? [] };
 }
 
 // ---- 表结构变更（结构化，SQL 由后端生成）----

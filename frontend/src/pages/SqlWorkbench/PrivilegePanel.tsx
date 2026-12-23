@@ -53,7 +53,8 @@ export default function PrivilegePanel({ connId, dbType, open, onClose, database
   const [withGrant, setWithGrant] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const isMySQL = dbType === "mysql";
+  // ClickHouse 权限清单同样以语句形式展示，表单只给到库/表粒度
+  const isMySQL = dbType === "mysql" || dbType === "clickhouse";
 
   const loadGrantees = useCallback(async () => {
     setLoading(true);
@@ -254,7 +255,7 @@ export default function PrivilegePanel({ connId, dbType, open, onClose, database
                   </pre>
                 ))}
                 <p className="pt-1 text-xs text-content-faint">
-                  MySQL 的权限以语句形式展示；回收请在下方表单里选择同一权限与对象后点「回收」。
+                  该类型的权限以语句形式展示；回收请在下方表单里选择同一权限与对象后点「回收」。
                 </p>
               </div>
             ) : (

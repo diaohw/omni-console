@@ -9,11 +9,25 @@ use tauri::Manager;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
+mod native_io;
+
 struct SidecarState(CommandChild);
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        // 原生落盘：保存对话框 + 流式写文件的句柄表
+        .manage(native_io::SinkRegistry::default())
+        .invoke_handler(tauri::generate_handler![
+            native_io::native_save_dialog,
+            native_io::native_sink_open,
+            native_io::native_sink_write,
+            native_io::native_sink_close,
+            native_io::native_sink_abort,
+            native_io::native_reveal,
+            native_io::native_io_ready,
+        ])
         .setup(|app| {
             // 存储与部署参数交给引擎自己的 config.ini（%APPDATA%\omni-console\config.ini），
             // 桌面端只覆盖监听地址；sidecar 入口本身就是单机模式（standalone，免登录），

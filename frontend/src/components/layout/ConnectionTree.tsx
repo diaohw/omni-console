@@ -60,10 +60,12 @@ function buildGroupTree(
 const TYPE_ICON: Record<string, LucideIcon> = {
   mysql: Database,
   postgresql: Database,
+  clickhouse: Database,
   dm: Database,
   redis: Server,
   mongodb: Boxes,
   elasticsearch: Search,
+  influxdb: Database,
   kafka: MessageSquare,
   rabbitmq: MessageSquare,
   rocketmq: MessageSquare,
@@ -75,10 +77,12 @@ const TYPE_ICON: Record<string, LucideIcon> = {
 const TYPE_ROUTE: Record<string, string> = {
   mysql: "/sql",
   postgresql: "/sql",
+  clickhouse: "/sql",
   dm: "/sql",
   redis: "/redis",
   mongodb: "/mongo",
   elasticsearch: "/es",
+  influxdb: "/influxdb",
   kafka: "/kafka",
   rabbitmq: "/rabbitmq",
   rocketmq: "/rocketmq",
@@ -90,10 +94,12 @@ const TYPE_ROUTE: Record<string, string> = {
 const TYPE_LABEL: Record<string, string> = {
   mysql: "MySQL",
   postgresql: "PostgreSQL",
+  clickhouse: "ClickHouse",
   dm: "达梦 DM",
   redis: "Redis",
   mongodb: "MongoDB",
   elasticsearch: "Elasticsearch",
+  influxdb: "InfluxDB",
   kafka: "Kafka",
   rabbitmq: "RabbitMQ",
   rocketmq: "RocketMQ",
@@ -320,7 +326,7 @@ export default function ConnectionTree() {
 
         {conns.map((c) => {
           const Icon = TYPE_ICON[c.type] ?? Server;
-          const isDb = ["mysql", "postgresql", "dm"].includes(c.type);
+          const isDb = ["mysql", "postgresql", "clickhouse", "dm"].includes(c.type);
           return (
             <div key={c.id} onContextMenu={(e) => e.stopPropagation()}>
               <Dropdown

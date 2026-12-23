@@ -20,12 +20,13 @@ interface Props {
 const TYPE_LABEL: Record<string, string> = {
   mysql: "MySQL",
   postgresql: "PostgreSQL",
+  clickhouse: "ClickHouse",
   dm: "达梦",
 };
 
-/** MySQL 没有独立的模式概念（库即模式），达梦 / PG 才有 */
+/** MySQL / ClickHouse 没有独立的模式概念（库即模式），达梦 / PG 才有 */
 function hasSchemaLayer(type: string | undefined): boolean {
-  return type !== "mysql";
+  return type !== "mysql" && type !== "clickhouse";
 }
 
 /**
@@ -39,7 +40,7 @@ export default function SchemaDocDialog({ open, onClose, connId, database, schem
   const dbConns = useMemo(
     () =>
       (allConnections ?? []).filter(
-        (c: ConnConfig) => c.category === "database" && ["mysql", "postgresql", "dm"].includes(c.type)
+        (c: ConnConfig) => c.category === "database" && ["mysql", "postgresql", "clickhouse", "dm"].includes(c.type)
       ),
     [allConnections]
   );

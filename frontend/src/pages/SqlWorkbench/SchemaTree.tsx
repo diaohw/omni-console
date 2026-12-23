@@ -29,6 +29,7 @@ import {
   RefreshCw,
   Info,
   Download,
+  Upload,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { App, Dropdown, Input, Modal } from "antd";
@@ -69,6 +70,7 @@ import type { ConnConfig, GroupInfo } from "../../types";
 const TYPE_ICON: Record<string, { icon: LucideIcon; className: string }> = {
   mysql: { icon: DbIcon, className: "text-[#00758f]" },
   postgresql: { icon: DbIcon, className: "text-[#336791]" },
+  clickhouse: { icon: DbIcon, className: "text-[#FFCC01]" },
   dm: { icon: DbIcon, className: "text-[#c8102e]" },
   redis: { icon: ServerIcon, className: "text-[#d82c20]" },
   mongodb: { icon: Leaf, className: "text-[#47a248]" },
@@ -83,6 +85,7 @@ const CONN_ROUTE: Record<string, string> = {
   database: "sql",
   mysql: "sql",
   postgresql: "sql",
+  clickhouse: "sql",
   dm: "sql",
   redis: "redis",
   mongodb: "mongo",
@@ -96,6 +99,7 @@ const CONN_ROUTE: Record<string, string> = {
 const TYPE_LABEL: Record<string, string> = {
   mysql: "MySQL",
   postgresql: "PostgreSQL",
+  clickhouse: "ClickHouse",
   dm: "达梦 DM",
   redis: "Redis",
   mongodb: "MongoDB",
@@ -124,6 +128,8 @@ interface SchemaTreeProps {
   onNewTable?: (opts: { db?: string; schema?: string }) => void;
   /** 表右键「同步到其他表」：打开结构/数据同步面板 */
   onSyncTable?: (schema: string, table: string) => void;
+  /** 库右键的导入/导出入口（Navicat 的「转储 SQL 文件」「运行 SQL 文件」「导入数据」） */
+  onTransfer?: (mode: "dump" | "runSql" | "importData", db: string) => void;
 }
 
 interface TableState {
@@ -170,6 +176,7 @@ export default function SchemaTree({
   onNewQuery,
   onNewTable,
   onSyncTable,
+  onTransfer,
 }: SchemaTreeProps) {
   const { message, modal } = App.useApp();
   const navigate = useNavigate();
@@ -526,10 +533,9 @@ export default function SchemaTree({
 
   // 方言能力由后端下发（按 database / middleware / nosql 分类）
   const caps = useDialectCaps(conn?.type);
-  const isMySQL = conn?.type === "mysql";
-  // 标识符引用风格由后端下发（backtick / double）
+  // 标识符引用风格由后端下发（backtick / double）；ClickHouse 固定反引号
   const qi = (name: string) =>
-    caps.quote === "backtick" ? `\`${name}\`` : `"${name}"`;
+    caps.quote === "backtick" || conn?.type === "clickhouse" ? `\`${name}\`` : `"${name}"`;
   const qualified = (schema: string, table: string) => `${qi(schema)}.${qi(table)}`;
 
   const reloadDb = async (db: string) => {
@@ -612,7 +618,7 @@ export default function SchemaTree({
   const dbType = conn?.type ?? "";
   const isPg = dbType === "postgresql";
   const isMysql = dbType === "mysql";
-  /** PostgreSQL / 达梦有多模式概念；MySQL 的库就是 schema */
+  /** PostgreSQL / 达梦有多模式概念；MySQL / ClickHouse 的库就是 schema（无独立模式层） */
   const hasSchema = isPg || dbType === "dm";
 
   /** 统一执行 DDL：只读连接直接拦掉，失败把后端错误贴出来 */
@@ -784,6 +790,10 @@ export default function SchemaTree({
         : []),
       { type: "divider" as const },
       { key: "props", label: "库属性", icon: <Info className="h-3.5 w-3.5" /> },
+      // 与 Navicat 对齐：库级「转储 SQL 文件 / 运行 SQL 文件 / 导入数据」
+      { key: "dump", label: "转储 SQL 文件", icon: <Download className="h-3.5 w-3.5" /> },
+      { key: "runSql", label: "运行 SQL 文件", icon: <Upload className="h-3.5 w-3.5" /> },
+      { key: "importData", label: "导入数据…", icon: <Upload className="h-3.5 w-3.5" /> },
       { key: "exportDdl", label: "导出库结构 SQL", icon: <Download className="h-3.5 w-3.5" /> },
       { key: "refresh", label: "刷新", icon: <RefreshCw className="h-3.5 w-3.5" /> },
       { type: "divider" as const },
@@ -799,6 +809,9 @@ export default function SchemaTree({
       else if (key === "newTable") onNewTable?.({ db });
       else if (key === "newSchema") confirmNewSchema(db);
       else if (key === "props") void showDbProps(db);
+      else if (key === "dump") onTransfer?.("dump", db);
+      else if (key === "runSql") onTransfer?.("runSql", db);
+      else if (key === "importData") onTransfer?.("importData", db);
       else if (key === "exportDdl") void exportSchemaSql(db);
       else if (key === "refresh") {
         void reloadDb(db);

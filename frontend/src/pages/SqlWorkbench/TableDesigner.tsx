@@ -91,6 +91,39 @@ const TYPE_OPTIONS = [
   "bytea",
 ].map((t) => ({ label: t, value: t }));
 
+/** ClickHouse 常用基础类型（Nullable 由「不是 null」控制；Decimal 用长度/小数点） */
+const CLICKHOUSE_TYPE_OPTIONS = [
+  "string",
+  "int8",
+  "int16",
+  "int32",
+  "int64",
+  "int128",
+  "int256",
+  "uint8",
+  "uint16",
+  "uint32",
+  "uint64",
+  "uint128",
+  "uint256",
+  "float32",
+  "float64",
+  "decimal",
+  "bool",
+  "date",
+  "date32",
+  "datetime",
+  "datetime64",
+  "uuid",
+  "array",
+  "map",
+  "tuple",
+  "lowcardinality",
+  "ipv4",
+  "ipv6",
+  "json",
+].map((t) => ({ label: t, value: t }));
+
 
 /** PostgreSQL / 达梦的 data_type 与下拉选项值的映射 */
 const TYPE_ALIAS: Record<string, string> = {
@@ -128,10 +161,17 @@ function parseType(raw: string): { type: string; length: string; scale: string }
   };
 }
 
-const emptyColumn = (): ColumnDef => ({
+/** ClickHouse 类型可能被 Nullable(...) / LowCardinality(...) 包裹，先剥掉再解析 */
+function normalizeClickHouseType(raw: string): string {
+  let t = raw.trim().replace(/^nullable\((.+)\)$/i, "$1").trim();
+  t = t.replace(/^lowcardinality\((.+)\)$/i, "$1").trim();
+  return t;
+}
+
+const emptyColumn = (type = "varchar", length = "255"): ColumnDef => ({
   name: "",
-  type: "varchar",
-  length: "255",
+  type,
+  length,
   scale: "",
   nullable: true,
   primaryKey: false,
@@ -148,7 +188,9 @@ export default function TableDesigner({
   const isEdit = !!editTable;
   const { message, modal } = App.useApp();
   const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
+  const isClickHouse = conn?.type === "clickhouse";
   const isMySQL = conn?.type === "mysql";
+  const typeOptions = isClickHouse ? CLICKHOUSE_TYPE_OPTIONS : TYPE_OPTIONS;
 
   const [tableName, setTableName] = useState(editTable || "");
   const [columns, setColumns] = useState<ColumnDef[]>([]);
@@ -173,7 +215,7 @@ export default function TableDesigner({
 
       const defs: ColumnDef[] = cols.map((c) => {
         // 优先用后端返回的 length / scale（准确），回退到解析类型名
-        const p = parseType(c.dataType);
+        const p = parseType(isClickHouse ? normalizeClickHouseType(c.dataType) : c.dataType);
         return {
           name: c.name,
           origName: c.name,
@@ -208,7 +250,7 @@ export default function TableDesigner({
       setChecks(ckList.map((c) => ({ name: c.name, expression: c.expression })));
       setSelected(0);
     },
-    [connId, schema]
+    [connId, schema, isClickHouse]
   );
 
   useEffect(() => {
@@ -217,7 +259,7 @@ export default function TableDesigner({
     void reload(editTable);
   }, [editTable, reload]);
 
-  const qi = (n: string) => `"${n}"`;
+  const qi = (n: string) => (isClickHouse ? `\`${n}\`` : `"${n}"`);
   const typeExpr = (c: ColumnDef) => {
     if (LENGTH_TYPES.has(c.type) && c.length) {
       return c.scale ? `${c.type}(${c.length},${c.scale})` : `${c.type}(${c.length})`;
@@ -338,7 +380,10 @@ export default function TableDesigner({
     setColumns((s) => s.map((c, idx) => (idx === i ? { ...c, ...patch } : c)));
 
   const addColumn = () => {
-    setColumns((s) => [...s, emptyColumn()]);
+    setColumns((s) => [
+      ...s,
+      emptyColumn(isClickHouse ? "string" : "varchar", isClickHouse ? "" : "255"),
+    ]);
     setSelected(columns.length);
     setTab("fields");
   };
@@ -507,7 +552,7 @@ export default function TableDesigner({
       triggers: [],
     };
 
-    // 前置校验：已有数据的表新增 NOT NULL 列必须有默认值（PG / 达梦无法为历史行填 NULL）
+    // 前置校验：已有数据的表新增 NOT NULL 列必须有默认值（PG / 达梦 / ClickHouse 无法为历史行填 NULL）
     if (isEdit && !isMySQL) {
       const bad = columnChanges.find(
         (c) => c.action === "add" && !c.nullable && (c.default === null || c.default === undefined || c.default === "")
@@ -524,7 +569,7 @@ export default function TableDesigner({
                 勾选了「不是 null」，但未指定默认值。
               </p>
               <p className="text-xs text-content-muted">
-                表中已有数据时，PostgreSQL / 达梦 无法为历史行填充 NULL，会直接报 23502（NOT NULL 冲突）。
+                 表中已有数据时，PostgreSQL / 达梦 / ClickHouse 无法为历史行填充 NULL，会直接报错（如 PG 的 23502 NOT NULL 冲突）。
                 请二选一：
               </p>
               <ul className="list-disc space-y-1 pl-5 text-xs text-content-muted">
@@ -796,7 +841,11 @@ export default function TableDesigner({
                       <Select
                         size="small"
                         value={c.type}
-                        options={TYPE_OPTIONS}
+                        options={
+                          typeOptions.some((o) => o.value === c.type)
+                            ? typeOptions
+                            : [{ label: c.type, value: c.type }, ...typeOptions]
+                        }
                         onChange={(v) => update(i, { type: v })}
                         style={{ width: "100%" }}
                         showSearch

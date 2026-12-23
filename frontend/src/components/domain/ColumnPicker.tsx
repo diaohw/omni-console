@@ -32,11 +32,18 @@ export function useColumnChoice(
   allColumns: string[],
   defaultCount = DEFAULT_COLUMN_COUNT
 ) {
-  const [saved, setSaved] = useState<string[] | null>(() => readCols(prefKey));
+  const [savedState, setSavedState] = useState<{ key: string; cols: string[] | null }>(() => ({
+    key: prefKey,
+    cols: readCols(prefKey),
+  }));
+  // 换索引/集合（或结果列集）时立即按新 key 读取，不等 effect：
+  // 否则当次渲染会拿旧 key 的列选择去过滤新列，可能整表为空。
+  const saved = savedState.key === prefKey ? savedState.cols : readCols(prefKey);
 
-  // 换索引/集合时读它自己那份
   useEffect(() => {
-    setSaved(readCols(prefKey));
+    setSavedState((prev) =>
+      prev.key === prefKey ? prev : { key: prefKey, cols: readCols(prefKey) }
+    );
   }, [prefKey]);
 
   const chosen = saved ?? allColumns.slice(0, defaultCount);
@@ -46,7 +53,7 @@ export function useColumnChoice(
   const showId = saved ? chosen.includes("_id") : true;
 
   const set = (next: string[]) => {
-    setSaved(next);
+    setSavedState({ key: prefKey, cols: next });
     if (!prefKey) return;
     try {
       localStorage.setItem(storageKey(prefKey), JSON.stringify(next));
@@ -56,7 +63,7 @@ export function useColumnChoice(
   };
 
   const reset = () => {
-    setSaved(null);
+    setSavedState({ key: prefKey, cols: null });
     if (!prefKey) return;
     try {
       localStorage.removeItem(storageKey(prefKey));

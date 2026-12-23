@@ -122,7 +122,7 @@ function Root() {
         <ToastBridge />
         <QueryClientProvider client={queryClient}>
           <ErrorBoundary>
-            <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+            <BrowserRouter>
               <EngineGate>
                 <App />
               </EngineGate>

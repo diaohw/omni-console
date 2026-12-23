@@ -31,10 +31,11 @@ import { onPrefChange, prefGet, PREF_KEYS, setPref } from "../../stores/prefsSto
 
 /** 列表分组的展示顺序（与侧栏一致） */
 const GROUP_ORDER: { key: string; label: string; match: string[] }[] = [
-  { key: "database", label: "数据库", match: ["database", "mysql", "postgresql", "dm"] },
+  { key: "database", label: "数据库", match: ["database", "mysql", "postgresql", "clickhouse", "dm"] },
   { key: "cache", label: "缓存", match: ["redis"] },
   { key: "doc", label: "文档库", match: ["mongodb"] },
   { key: "search", label: "检索", match: ["elasticsearch"] },
+  { key: "timeseries", label: "时序数据库", match: ["timeseries", "influxdb"] },
   { key: "mq", label: "消息队列", match: ["mq", "kafka", "rabbitmq", "rocketmq", "mqtt"] },
   { key: "coord", label: "协调服务", match: ["zookeeper"] },
   { key: "remote", label: "远程", match: ["ssh"] },
@@ -77,8 +78,8 @@ export default function ConnectionPage() {
     return {
       total: connections.length,
       domains: groups.length,
-      dbs: count(["database", "mysql", "postgresql", "dm"]),
-      mid: count(["redis", "mongodb", "elasticsearch", "mq", "kafka", "rabbitmq", "rocketmq", "mqtt", "zookeeper"]),
+      dbs: count(["database", "mysql", "postgresql", "clickhouse", "dm"]),
+      mid: count(["redis", "mongodb", "elasticsearch", "timeseries", "influxdb", "mq", "kafka", "rabbitmq", "rocketmq", "mqtt", "zookeeper"]),
       remote: count(["ssh"]),
     };
   }, [connections, groups.length]);
@@ -267,7 +268,7 @@ export default function ConnectionPage() {
     <div className="pb-8">
       <PageHeader
         title="连接管理"
-        description="数据库、缓存、消息与远程资源的统一入口，配置加密存储"
+        description="数据库、时序、缓存、消息与远程资源的统一入口，配置加密存储"
         extra={
           <div className="flex items-center gap-2">
             <Segmented
@@ -309,8 +310,8 @@ export default function ConnectionPage() {
                 value={stats.total}
                 hint={`覆盖 ${stats.domains} 个能力域`}
               />
-              <StatTile large label="数据库" value={stats.dbs} hint="MySQL / PostgreSQL / 达梦" />
-              <StatTile large label="缓存与消息" value={stats.mid} hint="Redis / Mongo / ES / MQ / ZK" />
+              <StatTile large label="数据库" value={stats.dbs} hint="MySQL / PostgreSQL / 达梦 / ClickHouse" />
+              <StatTile large label="缓存与消息" value={stats.mid} hint="Redis / Mongo / ES / 时序 / MQ / ZK" />
               <StatTile large label="远程登录" value={stats.remote} hint="SSH / SFTP" />
             </div>
 

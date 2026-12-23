@@ -1,6 +1,16 @@
 import axios from "axios";
 import { useEngineStore } from "../stores/engineStore";
 
+declare module "axios" {
+  export interface AxiosRequestConfig<D = any, P = any> {
+    /**
+     * 仅代表本次业务请求失败（例如 InfluxDB 慢查询超时），不代表引擎宕机。
+     * 置为 true 时，失败/超时不会计入全局引擎可用性判定。
+     */
+    skipEngineFailure?: boolean;
+  }
+}
+
 // 检测是否运行在 Tauri 桌面壳内。
 const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -49,7 +59,8 @@ http.interceptors.response.use(
       !!data && typeof data === "object" && typeof data.error === "string";
     // 没有 response = 连接被拒/超时；5xx 且无业务错误体 = 代理/后端真的不可用
     const engineDown = !error.response || (status >= 500 && !businessError);
-    if (engineDown) {
+    // 长查询等业务请求显式标记后，超时/失败只影响当前操作，不把引擎标为不可用
+    if (engineDown && error.config?.skipEngineFailure !== true) {
       const reason = error.response
         ? `HTTP ${status}`
         : error.code === "ECONNABORTED"
@@ -70,10 +81,12 @@ http.interceptors.response.use(
 export const CONN_TYPE_OPTIONS: { label: string; value: string }[] = [
   { label: "MySQL", value: "mysql" },
   { label: "PostgreSQL", value: "postgresql" },
+  { label: "ClickHouse", value: "clickhouse" },
   { label: "达梦 DM", value: "dm" },
   { label: "Redis", value: "redis" },
   { label: "MongoDB", value: "mongodb" },
   { label: "Elasticsearch", value: "elasticsearch" },
+  { label: "InfluxDB", value: "influxdb" },
   { label: "Kafka", value: "kafka" },
   { label: "RabbitMQ", value: "rabbitmq" },
   { label: "RocketMQ", value: "rocketmq" },

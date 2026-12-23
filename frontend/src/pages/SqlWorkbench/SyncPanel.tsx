@@ -54,7 +54,8 @@ export default function SyncPanel({
   onChanged,
 }: Props) {
   const { message } = App.useApp();
-  const isMySQL = conn?.type === "mysql";
+  // MySQL / ClickHouse：库即顶层，无独立模式层（schema 传空，按当前库）
+  const isMySQL = conn?.type === "mysql" || conn?.type === "clickhouse";
 
   const [tables, setTables] = useState<string[]>([]);
   const [srcSchema, setSrcSchema] = useState(schema ?? "");

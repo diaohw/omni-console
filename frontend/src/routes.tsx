@@ -12,6 +12,7 @@ const ErDiagramPage = lazy(() => import("./pages/SqlWorkbench/ErDiagram"));
 const RedisPage = lazy(() => import("./pages/Redis"));
 const MongoPage = lazy(() => import("./pages/Mongo"));
 const ElasticsearchPage = lazy(() => import("./pages/Elasticsearch"));
+const InfluxDBPage = lazy(() => import("./pages/InfluxDB"));
 const KafkaPage = lazy(() => import("./pages/Kafka"));
 const RabbitMQPage = lazy(() => import("./pages/RabbitMQ"));
 const RocketMQPage = lazy(() => import("./pages/RocketMQ"));
@@ -48,6 +49,7 @@ export const pageRoutes: RouteObject[] = [
   { path: "/redis/:connId", element: page(<RedisPage />) },
   { path: "/mongo/:connId", element: page(<MongoPage />) },
   { path: "/es/:connId", element: page(<ElasticsearchPage />) },
+  { path: "/influxdb/:connId", element: page(<InfluxDBPage />) },
   { path: "/kafka/:connId", element: page(<KafkaPage />) },
   { path: "/rabbitmq/:connId", element: page(<RabbitMQPage />) },
   { path: "/rocketmq/:connId", element: page(<RocketMQPage />) },

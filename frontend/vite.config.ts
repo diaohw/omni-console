@@ -73,32 +73,33 @@ function codingameSubpathResolver(): Plugin {
 
 /**
  * codingame 的包在源码里用 `new URL('./x.json' | '../../external/.../onig.wasm' | './vscode/src/...html', import.meta.url)`
- * 定位扩展资源、oniguruma 运行时和扩展宿主 iframe。这些包会被 esbuild 预构建，import.meta.url 变成
+ * 定位扩展资源、oniguruma 运行时和扩展宿主 iframe。这些包会被依赖预构建，import.meta.url 变成
  * .vite/deps，相对路径全部落空（dev 下拿到 SPA fallback 的 index.html：wasm 报 magic word、iframe 起不来）。
- * 这里在预构建阶段把能落到真实文件的相对路径改写成 dev 下可直接访问的绝对路径；生产构建走 Rollup，不受影响。
+ * 这里在预构建阶段把能落到真实文件的相对路径改写成 dev 下可直接访问的绝对路径；生产构建不走 optimizeDeps，不受影响。
+ * Vite 8 的依赖优化器已改用 Rolldown，所以这里注册的是 Rolldown 风格的 load 插件（原 esbuild onLoad 的迁移）。
  */
-function codingameExtensionResources() {
+function codingameExtensionResources(): Plugin {
   const filter =
     /monaco-vscode-(?:(?:sql|json|theme-defaults)-default-extension|textmate-service-override|extensions-service-override)[\\/].*\.js$/;
   const root = rootDir.replace(/\\/g, "/").replace(/\/$/, "");
   return {
     name: "codingame-extension-resources",
-    setup(build: any) {
-      build.onLoad({ filter }, (args: { path: string }) => {
-        const pkg = /@codingame[\\/]([^\\/]+)[\\/]/.exec(args.path)?.[1];
-        if (!pkg) return null;
-        let code = fs.readFileSync(args.path, "utf8");
-        code = code.replace(
-          /new URL\(\s*(['"])(\.{1,2}\/[^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g,
-          (whole: string, quote: string, rel: string) => {
-            const abs = path.resolve(path.dirname(args.path), rel);
-            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return whole;
-            const relFromRoot = path.relative(root, abs).replace(/\\/g, "/");
-            return `new URL('/${relFromRoot}', import.meta.url)`;
-          },
-        );
-        return { contents: code, loader: "js" };
-      });
+    load(id) {
+      const file = id.split("?")[0];
+      if (!filter.test(file)) return null;
+      const pkg = /@codingame[\\/]([^\\/]+)[\\/]/.exec(file)?.[1];
+      if (!pkg) return null;
+      let code = fs.readFileSync(file, "utf8");
+      code = code.replace(
+        /new URL\(\s*(['"])(\.{1,2}\/[^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g,
+        (whole: string, quote: string, rel: string) => {
+          const abs = path.resolve(path.dirname(file), rel);
+          if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return whole;
+          const relFromRoot = path.relative(root, abs).replace(/\\/g, "/");
+          return `new URL('/${relFromRoot}', import.meta.url)`;
+        },
+      );
+      return { code, moduleType: "js" };
     },
   };
 }
@@ -174,7 +175,7 @@ export default defineConfig({
   // 显式预构建，避免 dev 模式报 "Could not resolve dayjs"。
   optimizeDeps: {
     include: ["dayjs"],
-    esbuildOptions: {
+    rolldownOptions: {
       plugins: [codingameExtensionResources()],
     },
   },
@@ -183,7 +184,7 @@ export default defineConfig({
     // 试过把 @codingame/@monaco-editor/monaco-languageclient 单独成 chunk，
     // 结果 monaco-vendor 12.8MB + index 0.7MB，总量比不拆还大（跨 chunk 的共享模块被复制），
     // 而 monaco 又是首屏必需的，拆了也省不下首屏。真正有效的瘦身是 App.tsx 里的路由级 lazy。
-    rollupOptions: {
+    rolldownOptions: {
       output: {},
     },
   },

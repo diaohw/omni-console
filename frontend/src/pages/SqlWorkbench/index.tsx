@@ -26,6 +26,7 @@ import {
   Table,
   Trash2,
   Upload,
+  UploadCloud,
   Users,
   Wand2,
 } from "lucide-react";
@@ -51,6 +52,7 @@ import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import ResultGrid from "./ResultGrid";
 import TableDataGrid from "./TableDataGrid";
 import ImportExportWizard from "./ImportExportWizard";
+import type { TransferMode } from "./ImportExportWizard";
 import TableDesigner from "./TableDesigner";
 import PrivilegePanel from "./PrivilegePanel";
 import SyncPanel from "./SyncPanel";
@@ -253,6 +255,8 @@ export default function SqlWorkbenchPage() {
   const [dbTablesLoading, setDbTablesLoading] = useState(false);
   // 导入/导出向导（顶部对象导航的全局入口）
   const [transferOpen, setTransferOpen] = useState(false);
+  // 打开向导时预置的模式：转储 SQL / 运行 SQL / 导入数据（Navicat 式入口）
+  const [transferMode, setTransferMode] = useState<TransferMode>("dump");
   // 权限管理 / 同步（结构 + 数据）
   const [privilegeOpen, setPrivilegeOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
@@ -427,7 +431,7 @@ export default function SqlWorkbenchPage() {
   const formatSql = () => {
     if (!sql.trim()) return;
     try {
-      setSql(format(sql, { language: "mysql" }));
+      setSql(format(sql, { language: conn?.type === "clickhouse" ? "clickhouse" : "mysql" }));
     } catch (e) {
       toastError("格式化失败", e);
     }
@@ -536,7 +540,7 @@ export default function SqlWorkbenchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId]);
 
-  // 切库 / 切连接后重置默认模式：PostgreSQL 用 public，MySQL 无模式概念。
+  // 切库 / 切连接后重置默认模式：PostgreSQL 用 public，MySQL / ClickHouse 无模式概念。
   // 达梦不预设：它的模式是业务自己的（SYSDBA/OMNI/…），猜一个不存在的 public
   // 只会在界面上挂个假模式名；留空表示「不限定模式」，用户选中哪个才按哪个执行。
   useEffect(() => {
@@ -645,7 +649,8 @@ export default function SqlWorkbenchPage() {
 
   // 仅数据库类连接显示对象导航（Redis/Mongo/ES 等无此概念）
   const isDbMode =
-    conn?.category === "database" || ["mysql", "postgresql", "dm"].includes(conn?.type ?? "");
+    conn?.category === "database" ||
+    ["mysql", "postgresql", "clickhouse", "dm"].includes(conn?.type ?? "");
 
   // 对象导航（参考 Navicat 的图标工具栏）
   // 导入/导出是全局入口（向导内再选表），紧跟在「备份」后面。
@@ -658,6 +663,7 @@ export default function SqlWorkbenchPage() {
     { key: "query", label: "查询", icon: FileSearch, ready: true },
     { key: "backup", label: "备份", icon: Archive, ready: false },
     { key: "transfer", label: "导入/导出", icon: ArrowLeftRight, ready: true },
+    { key: "runSql", label: "运行 SQL", icon: UploadCloud, ready: true },
     { key: "doc", label: "设计文档", icon: FileDown, ready: true },
     { key: "sync", label: "同步", icon: ArrowLeftRight, ready: true },
     { key: "auto", label: "自动运行", icon: Clock, ready: false },
@@ -674,6 +680,11 @@ export default function SqlWorkbenchPage() {
         setTimeout(() => editorRef.current?.focus(), 50);
         return;
       case "transfer":
+        setTransferMode("dump");
+        setTransferOpen(true);
+        return;
+      case "runSql":
+        setTransferMode("runSql");
         setTransferOpen(true);
         return;
       case "user":
@@ -746,6 +757,11 @@ export default function SqlWorkbenchPage() {
             onSyncTable={(schema, table) => {
               setSyncSource({ schema, table });
               setSyncOpen(true);
+            }}
+            onTransfer={(mode, db) => {
+              if (db && db !== currentDb) switchDb(db);
+              setTransferMode(mode);
+              setTransferOpen(true);
             }}
           />
         </ResizableAside>
@@ -1254,8 +1270,10 @@ export default function SqlWorkbenchPage() {
         open={transferOpen}
         onClose={() => setTransferOpen(false)}
         connId={connId}
+        dbType={conn?.type}
         db={currentDb ?? ""}
         defaultSchema={selectedSchema ?? undefined}
+        initialMode={transferMode}
       />
 
       <PrivilegePanel

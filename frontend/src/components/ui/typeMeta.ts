@@ -2,9 +2,11 @@ import type { LucideIcon } from "lucide-react";
 import { Database, MessageSquare, FolderTree, Terminal } from "lucide-react";
 import mysqlSvg from "../../assets/brands/mysql.svg";
 import postgresqlSvg from "../../assets/brands/postgresql.svg";
+import clickhouseSvg from "../../assets/brands/clickhouse.svg";
 import redisSvg from "../../assets/brands/redis.svg";
 import mongodbSvg from "../../assets/brands/mongodb.svg";
 import elasticsearchSvg from "../../assets/brands/elasticsearch.svg";
+import influxdbSvg from "../../assets/brands/influxdb.svg";
 import kafkaSvg from "../../assets/brands/apachekafka.svg";
 import rabbitmqSvg from "../../assets/brands/rabbitmq.svg";
 import rocketmqSvg from "../../assets/brands/rocketmq.svg";
@@ -46,6 +48,14 @@ export const TYPE_META: Record<string, TypeMeta> = {
     brand: postgresqlSvg,
     route: "sql",
   },
+  clickhouse: {
+    icon: Database,
+    label: "ClickHouse",
+    color: "#D4A800",
+    colorDark: "#FFCC01",
+    brand: clickhouseSvg,
+    route: "sql",
+  },
   dm: {
     icon: Database,
     label: "达梦",
@@ -83,6 +93,22 @@ export const TYPE_META: Record<string, TypeMeta> = {
     colorDark: "#2CA9CF",
     brand: elasticsearchSvg,
     route: "es",
+  },
+  influxdb: {
+    icon: Database,
+    label: "InfluxDB",
+    color: "#22ADF6",
+    colorDark: "#5BC4FA",
+    brand: influxdbSvg,
+    route: "influxdb",
+  },
+  timeseries: {
+    icon: Database,
+    label: "时序数据库",
+    color: "#22ADF6",
+    colorDark: "#5BC4FA",
+    brand: influxdbSvg,
+    route: "influxdb",
   },
   kafka: {
     icon: MessageSquare,
@@ -157,6 +183,7 @@ export function connIconType(conn: { type?: string; category?: string }): string
 /** 新建连接时可选的大类（顺序即展示顺序，与侧栏分组一致） */
 export const CATEGORY_OPTIONS: { value: string; label: string }[] = [
   { value: "database", label: "数据库" },
+  { value: "timeseries", label: "时序数据库" },
   { value: "redis", label: "Redis" },
   { value: "mongodb", label: "MongoDB" },
   { value: "elasticsearch", label: "Elasticsearch" },
@@ -179,6 +206,7 @@ export const ROUTE_LABEL: Record<string, string> = {
   redis: "Redis",
   mongo: "MongoDB",
   es: "Elasticsearch",
+  influxdb: "InfluxDB",
   kafka: "Kafka",
   rabbitmq: "RabbitMQ",
   rocketmq: "RocketMQ",

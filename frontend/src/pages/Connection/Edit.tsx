@@ -44,10 +44,12 @@ import type {
 const DEFAULT_PORT: Record<string, number> = {
   mysql: 3306,
   postgresql: 5432,
+  clickhouse: 8123,
   dm: 5236,
   redis: 6379,
   mongodb: 27017,
   elasticsearch: 9200,
+  influxdb: 8086,
   kafka: 9092,
   rabbitmq: 5672,
   rocketmq: 8081,
@@ -57,7 +59,7 @@ const DEFAULT_PORT: Record<string, number> = {
 };
 
 // 数据库类：使用「常规 / 选项 / 高级」三组配置 + 独立表 db_connection
-const DB_TYPES: ConnType[] = ["mysql", "postgresql", "dm"];
+const DB_TYPES: ConnType[] = ["mysql", "postgresql", "clickhouse", "dm"];
 
 // 消息队列大类下的子类（与 typeMeta 的 MQ_SUBTYPES 对应）
 const MQ_TYPES: ConnType[] = ["kafka", "rabbitmq", "rocketmq", "mqtt"];
@@ -78,6 +80,7 @@ const CATEGORY_DEFAULT_TYPE: Record<string, ConnType> = {
   redis: "redis",
   mongodb: "mongodb",
   elasticsearch: "elasticsearch",
+  timeseries: "influxdb",
   mq: "kafka",
   zookeeper: "zookeeper",
   ssh: "ssh",
@@ -87,6 +90,7 @@ const CATEGORY_DEFAULT_TYPE: Record<string, ConnType> = {
 function categoryOf(t: ConnType): string {
   if (DB_TYPES.includes(t)) return "database";
   if (MQ_TYPES.includes(t)) return "mq";
+  if (t === "influxdb") return "timeseries";
   return t;
 }
 
@@ -164,7 +168,73 @@ const emptyForm = (type: ConnType = "mysql"): ConnConfig => ({
   ssl: emptySSL(),
   http: emptyHTTP(),
   advanced: emptyAdvanced(),
+  clearSecrets: [],
 });
+
+/** 服务端已保存密钥时输入框的统一提示：不回填明文/占位符，留空即保持不变。 */
+const SECRET_HINT = "已设置，留空保持不变";
+
+/** 请求中是否已标记清除某个敏感字段（password / sshPass / sslKey / httpPassword / extra:<key>）。 */
+const isMarkedClear = (form: ConnConfig, name: string) => (form.clearSecrets ?? []).includes(name);
+
+/** 服务端响应是否表明 extra 中的某个敏感键已保存。 */
+const hasSavedExtra = (form: ConnConfig, key: string) =>
+  !!form.secretsSet?.extra?.includes(key);
+
+/** 在 clearSecrets 中增删一个清除标记，保留其它字段的标记。 */
+function toggleClearSecret(
+  setForm: React.Dispatch<React.SetStateAction<ConnConfig>>,
+  name: string,
+  clear: boolean
+) {
+  setForm((f) => {
+    const rest = (f.clearSecrets ?? []).filter((k) => k !== name);
+    return { ...f, clearSecrets: clear ? [...rest, name] : rest };
+  });
+}
+
+/** 更新密码类输入框：输入了新值就撤销该字段的「清除已保存密钥」标记，避免界面自相矛盾。 */
+function setSecretField(
+  setForm: React.Dispatch<React.SetStateAction<ConnConfig>>,
+  key: "password" | "sshPass",
+  value: string
+) {
+  setForm((f) => ({
+    ...f,
+    [key]: value,
+    clearSecrets: value ? (f.clearSecrets ?? []).filter((k) => k !== key) : f.clearSecrets,
+  }));
+}
+
+/** 已保存密钥的提示行：告诉用户留空保持不变，并提供显式清除入口。 */
+function SecretHint({
+  saved,
+  clear,
+  clearLabel,
+  disabled,
+  onClearChange,
+}: {
+  saved?: boolean;
+  clear: boolean;
+  clearLabel: string;
+  disabled?: boolean;
+  onClearChange: (v: boolean) => void;
+}) {
+  if (!saved) return null;
+  return (
+    <div className="mt-1 flex items-center justify-between gap-2 text-[11px] leading-4 text-content-faint">
+      <span>{SECRET_HINT}</span>
+      <Checkbox
+        checked={clear}
+        disabled={disabled}
+        onChange={(e) => onClearChange(e.target.checked)}
+        className="text-xs"
+      >
+        {clearLabel}
+      </Checkbox>
+    </div>
+  );
+}
 
 type TestState = { ok: boolean; text: string; ms: number };
 
@@ -215,6 +285,8 @@ export default function ConnectionEditPage() {
         ssl: existing.ssl ?? emptySSL(),
         http: existing.http ?? emptyHTTP(),
         advanced: existing.advanced ?? emptyAdvanced(),
+        // 每次进入编辑页都从「保留已存密钥」开始；响应中的 secretsSet 随之保留。
+        clearSecrets: [],
       });
     }
   }, [existing]);
@@ -260,7 +332,15 @@ export default function ConnectionEditPage() {
   };
 
   const setExtra = (key: string, value: string) =>
-    setForm((f) => ({ ...f, extra: { ...(f.extra ?? {}), [key]: value } }));
+    setForm((f) => {
+      const clear = f.clearSecrets ?? [];
+      return {
+        ...f,
+        extra: { ...(f.extra ?? {}), [key]: value },
+        // 输入了新值就以新值优先；否则仍可在下方单独勾选「清除已保存密钥」。
+        clearSecrets: value ? clear.filter((k) => k !== `extra:${key}`) : clear,
+      };
+    });
 
   /** 测试失败文案统一为「连接失败：原因」；原因里已有的“连接 XX 失败：”前缀先去掉，避免重复。 */
   const failText = (detail?: string) => {
@@ -283,6 +363,12 @@ export default function ConnectionEditPage() {
       : "";
   };
 
+  /** InfluxDB 的 Bucket 访问范围由组织决定；未填 org 时请求无法定位到具体组织。 */
+  const influxOrgError = () => {
+    if (form.type !== "influxdb") return "";
+    return (form.extra?.org ?? "").trim() ? "" : "请填写组织 (org)";
+  };
+
   /** 测试连接：直接用当前表单（未保存也能测），失败原因原样展示 */
   const runTest = () => {
     if (!form.host.trim()) {
@@ -292,6 +378,11 @@ export default function ConnectionEditPage() {
     const kerr = kafkaHostError();
     if (kerr) {
       message.warning(kerr);
+      return;
+    }
+    const oerr = influxOrgError();
+    if (oerr) {
+      message.warning(oerr);
       return;
     }
     setTesting(true);
@@ -326,6 +417,11 @@ export default function ConnectionEditPage() {
       message.warning(kerr);
       return;
     }
+    const oerr = influxOrgError();
+    if (oerr) {
+      message.warning(oerr);
+      return;
+    }
     const isNew = !form.id;
     const payload: ConnConfig = {
       ...form,
@@ -339,6 +435,10 @@ export default function ConnectionEditPage() {
       payload.sshPort = 0;
       payload.sshUser = "";
       payload.sshPass = "";
+      // 空值默认表示「保留已存密钥」；关闭 SSH 时必须显式要求服务端清除已保存的隧道密码
+      if (!(payload.clearSecrets ?? []).includes("sshPass")) {
+        payload.clearSecrets = [...(payload.clearSecrets ?? []), "sshPass"];
+      }
     }
 
     setSaving(true);
@@ -625,6 +725,7 @@ function GeneralTab({
             options={[
               { label: <TypeOptionLabel type="mysql" label="MySQL" />, value: "mysql" },
               { label: <TypeOptionLabel type="postgresql" label="PostgreSQL" />, value: "postgresql" },
+              { label: <TypeOptionLabel type="clickhouse" label="ClickHouse" />, value: "clickhouse" },
               { label: <TypeOptionLabel type="dm" label="达梦 DM" />, value: "dm" },
             ]}
             onChange={(v) => onTypeChange(v as string)}
@@ -662,7 +763,14 @@ function GeneralTab({
         <Field label="密码">
           <Input.Password
             value={form.password}
-            onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
+            placeholder={form.secretsSet?.password ? SECRET_HINT : undefined}
+            onChange={(e) => setSecretField(setForm, "password", e.target.value)}
+          />
+          <SecretHint
+            saved={form.secretsSet?.password}
+            clear={isMarkedClear(form, "password")}
+            clearLabel="清除已保存的密码"
+            onClearChange={(v) => toggleClearSecret(setForm, "password", v)}
           />
         </Field>
       </div>
@@ -806,7 +914,14 @@ function SSLTab({
           value={ssl.key}
           fileName={ssl.keyName}
           disabled={disabled}
-          onChange={(content, name) => patch({ key: content, keyName: name })}
+          secretSaved={form.secretsSet?.sslKey}
+          secretClear={isMarkedClear(form, "sslKey")}
+          onClearSecret={(v) => toggleClearSecret(setForm, "sslKey", v)}
+          onChange={(content, name) => {
+            patch({ key: content, keyName: name });
+            // 选了新私钥后以新值优先，撤销「清除已保存私钥」标记
+            if (content) toggleClearSecret(setForm, "sslKey", false);
+          }}
         />
       </div>
     </div>
@@ -865,8 +980,16 @@ function SSHTab({
         <Field label="跳板机密码">
           <Input.Password
             value={form.sshPass}
-            onChange={(e) => setForm((f) => ({ ...f, sshPass: e.target.value }))}
+            placeholder={form.secretsSet?.sshPass ? SECRET_HINT : undefined}
+            onChange={(e) => setSecretField(setForm, "sshPass", e.target.value)}
             disabled={disabled}
+          />
+          <SecretHint
+            saved={form.secretsSet?.sshPass}
+            clear={isMarkedClear(form, "sshPass")}
+            clearLabel="清除已保存的密码"
+            disabled={disabled}
+            onClearChange={(v) => toggleClearSecret(setForm, "sshPass", v)}
           />
         </Field>
       </div>
@@ -926,8 +1049,21 @@ function HTTPTab({
         <Field label="HTTP 密码">
           <Input.Password
             value={http.password}
-            onChange={(e) => patch({ password: e.target.value })}
+            placeholder={form.secretsSet?.httpPassword ? SECRET_HINT : undefined}
+            onChange={(e) => {
+              const v = e.target.value;
+              patch({ password: v });
+              // 输入了新密码就以新值优先，撤销「清除已保存密码」标记
+              if (v) toggleClearSecret(setForm, "httpPassword", false);
+            }}
             disabled={disabled}
+          />
+          <SecretHint
+            saved={form.secretsSet?.httpPassword}
+            clear={isMarkedClear(form, "httpPassword")}
+            clearLabel="清除已保存的密码"
+            disabled={disabled}
+            onClearChange={(v) => toggleClearSecret(setForm, "httpPassword", v)}
           />
         </Field>
       </div>
@@ -1028,6 +1164,7 @@ function StandardForm({
   const scope = DATA_SCOPE[form.type];
   const isKafka = form.type === "kafka";
   const isMq = MQ_TYPES.includes(form.type);
+  const isInflux = form.type === "influxdb";
 
   return (
     <div className="space-y-5">
@@ -1086,17 +1223,34 @@ function StandardForm({
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Field label={isKafka ? "SASL 用户名" : "用户名"}>
-          <Input
-            value={form.user}
-            placeholder={isKafka ? "留空表示免认证集群" : undefined}
-            onChange={(e) => setForm((f) => ({ ...f, user: e.target.value }))}
-          />
-        </Field>
-        <Field label={isKafka ? "SASL 密码" : "密码"}>
+        {isInflux ? (
+          <Field label="组织 (org)" help="InfluxDB 组织名称或 ID，必填">
+            <Input
+              value={form.extra?.org ?? ""}
+              placeholder="例如：my-org"
+              onChange={(e) => setExtra("org", e.target.value)}
+            />
+          </Field>
+        ) : (
+          <Field label={isKafka ? "SASL 用户名" : "用户名"}>
+            <Input
+              value={form.user}
+              placeholder={isKafka ? "留空表示免认证集群" : undefined}
+              onChange={(e) => setForm((f) => ({ ...f, user: e.target.value }))}
+            />
+          </Field>
+        )}
+        <Field label={isInflux ? "API Token" : isKafka ? "SASL 密码" : "密码"}>
           <Input.Password
             value={form.password}
-            onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
+            placeholder={form.secretsSet?.password ? SECRET_HINT : undefined}
+            onChange={(e) => setSecretField(setForm, "password", e.target.value)}
+          />
+          <SecretHint
+            saved={form.secretsSet?.password}
+            clear={isMarkedClear(form, "password")}
+            clearLabel={isInflux ? "清除已保存的 API Token" : "清除已保存的密码"}
+            onClearChange={(v) => toggleClearSecret(setForm, "password", v)}
           />
         </Field>
       </div>
@@ -1131,8 +1285,15 @@ function StandardForm({
                 <Field label="静态 Token" help="从 OIDC 平台拿到的 access_token，可留空">
                   <Input.Password
                     value={form.extra?.oauthToken ?? ""}
+                    placeholder={hasSavedExtra(form, "oauthToken") ? SECRET_HINT : undefined}
                     onChange={(e) => setExtra("oauthToken", e.target.value)}
                     className="font-mono"
+                  />
+                  <SecretHint
+                    saved={hasSavedExtra(form, "oauthToken")}
+                    clear={isMarkedClear(form, "extra:oauthToken")}
+                    clearLabel="清除已保存的 Token"
+                    onClearChange={(v) => toggleClearSecret(setForm, "extra:oauthToken", v)}
                   />
                 </Field>
                 <Field label="Token 端点" help="例如 https://idp/realms/x/protocol/openid-connect/token">
@@ -1150,7 +1311,14 @@ function StandardForm({
                 <Field label="Client Secret">
                   <Input.Password
                     value={form.extra?.oauthClientSecret ?? ""}
+                    placeholder={hasSavedExtra(form, "oauthClientSecret") ? SECRET_HINT : undefined}
                     onChange={(e) => setExtra("oauthClientSecret", e.target.value)}
+                  />
+                  <SecretHint
+                    saved={hasSavedExtra(form, "oauthClientSecret")}
+                    clear={isMarkedClear(form, "extra:oauthClientSecret")}
+                    clearLabel="清除已保存的 Secret"
+                    onClearChange={(v) => toggleClearSecret(setForm, "extra:oauthClientSecret", v)}
                   />
                 </Field>
                 <Field label="Scope（可选）">
@@ -1226,7 +1394,14 @@ function StandardForm({
             <Field label="SR 密码（可选）">
               <Input.Password
                 value={form.extra?.schemaRegistryPass ?? ""}
+                placeholder={hasSavedExtra(form, "schemaRegistryPass") ? SECRET_HINT : undefined}
                 onChange={(e) => setExtra("schemaRegistryPass", e.target.value)}
+              />
+              <SecretHint
+                saved={hasSavedExtra(form, "schemaRegistryPass")}
+                clear={isMarkedClear(form, "extra:schemaRegistryPass")}
+                clearLabel="清除已保存的密码"
+                onClearChange={(v) => toggleClearSecret(setForm, "extra:schemaRegistryPass", v)}
               />
             </Field>
           </div>
@@ -1292,12 +1467,19 @@ function CertUpload({
   fileName,
   onChange,
   disabled,
+  secretSaved,
+  secretClear,
+  onClearSecret,
 }: {
   label: string;
   value?: string;
   fileName?: string;
   onChange: (content: string, name: string) => void;
   disabled?: boolean;
+  /** 服务端已保存该私钥（响应只给标记，不回传内容）。 */
+  secretSaved?: boolean;
+  secretClear?: boolean;
+  onClearSecret?: (v: boolean) => void;
 }) {
   const ref = useRef<HTMLInputElement>(null);
 
@@ -1336,14 +1518,24 @@ function CertUpload({
           </Button>
         )}
       </div>
-      <div
-        className="mt-1 truncate text-xs text-content-muted"
-        title={fileName || undefined}
-      >
-        {value
-          ? `${fileName || "已加载"}（${value.length} 字符）`
-          : "未选择文件"}
-      </div>
+      {secretSaved && !value ? (
+        <SecretHint
+          saved={secretSaved}
+          clear={!!secretClear}
+          clearLabel="清除已保存的私钥"
+          disabled={disabled}
+          onClearChange={(v) => onClearSecret?.(v)}
+        />
+      ) : (
+        <div
+          className="mt-1 truncate text-xs text-content-muted"
+          title={fileName || undefined}
+        >
+          {value
+            ? `${fileName || "已加载"}（${value.length} 字符）`
+            : "未选择文件"}
+        </div>
+      )}
     </div>
   );
 }

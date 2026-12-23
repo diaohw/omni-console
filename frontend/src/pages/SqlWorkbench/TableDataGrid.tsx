@@ -39,6 +39,7 @@ import {
   formatDisplay,
   isNumericType,
   parseValue,
+  quoteIdent,
   sqlVal,
 } from "./exportFormats";
 
@@ -50,7 +51,7 @@ interface RowData {
 
 interface Props {
   connId: string;
-  /** 连接类型：mysql 用反引号，其余用双引号 */
+  /** 连接类型：mysql / clickhouse 用反引号，其余用双引号 */
   connType?: string;
   schema: string;
   table: string;
@@ -239,8 +240,10 @@ export default function TableDataGrid({
 
   const doInsert = () => {
     if (!data) return;
+    // MySQL / PG 的主键通常是自增列，插入时隐藏；ClickHouse 的排序键没有自增，
+    // 省略会写入类型默认值（如 0 / 1970-01-01），必须让用户填写。
     const cols = data.columns
-      .filter((c) => !c.primaryKey)
+      .filter((c) => connType === "clickhouse" || !c.primaryKey)
       .map((c) => c.name);
     const values = cols.map((c) => parseValue(insertValues[c] ?? ""));
     insertRow(connId, schema, table, cols, values)
@@ -268,13 +271,15 @@ export default function TableDataGrid({
       message.warning("请先勾选行");
       return;
     }
-    // 标识符引用按方言：MySQL 反引号，PG / 达梦 双引号
-    const qi = (n: string) => (connType === "mysql" ? `\`${n}\`` : `"${n}"`);
+    // 标识符引用按方言：MySQL / ClickHouse 反引号，PG / 达梦 双引号
+    const qi = (n: string) => quoteIdent(n, connType);
     const target = schema ? `${qi(schema)}.${qi(table)}` : qi(table);
     const cols = data.columns.map((c) => qi(c.name)).join(", ");
     const lines = Array.from(selectedRows).map((idx) => {
       const row = data.rows[idx];
-      const vals = row.map(sqlVal).join(", ");
+      const vals = row
+        .map((v, i) => sqlVal(v, connType, data.columns[i]?.dataType ?? ""))
+        .join(", ");
       return `INSERT INTO ${target} (${cols}) VALUES (${vals});`;
     });
     navigator.clipboard
@@ -632,7 +637,7 @@ export default function TableDataGrid({
       >
         <div className="max-h-96 space-y-2 overflow-auto">
           {data?.columns
-            .filter((c) => !c.primaryKey)
+            .filter((c) => connType === "clickhouse" || !c.primaryKey)
             .map((c) => (
               <div key={c.name} className="flex items-center gap-2">
                 <label className="w-32 shrink-0 text-right font-mono text-sm text-content-secondary">

@@ -1,10 +1,12 @@
 export type ConnType =
   | "mysql"
   | "postgresql"
+  | "clickhouse"
   | "dm"
   | "redis"
   | "mongodb"
   | "elasticsearch"
+  | "influxdb"
   | "kafka"
   | "rabbitmq"
   | "rocketmq"
@@ -48,11 +50,20 @@ export interface GroupInfo {
   updatedAt?: string;
 }
 
+/** 服务端只告知敏感字段「是否已保存」，不回传明文（连接响应脱敏契约）。 */
+export interface SecretPresence {
+  password?: boolean;
+  sshPass?: boolean;
+  sslKey?: boolean;
+  httpPassword?: boolean;
+  extra?: string[];
+}
+
 export interface ConnConfig {
   id: string;
   name: string;
   groupId?: string; // 分组 ID（关联 connection_group）
-  // 大类型：database / redis / mongodb / elasticsearch / mq / zookeeper / ssh（mq 下细分 kafka / rabbitmq）
+  // 大类型：database / timeseries / redis / mongodb / elasticsearch / mq / zookeeper / ssh（mq 下细分 kafka / rabbitmq）
   category?: string;
   type: ConnType;
   host: string;
@@ -75,6 +86,13 @@ export interface ConnConfig {
   ssl?: SSLConfig;
   http?: HTTPConfig;
   advanced?: AdvancedConfig;
+  /** 仅响应：各敏感字段是否已保存（值不会回传）。 */
+  secretsSet?: SecretPresence;
+  /**
+   * 仅请求：显式清除已保存的敏感字段，避免「留空」被误解为删除。
+   * 取值：password / sshPass / sslKey / httpPassword / extra:<key>。
+   */
+  clearSecrets?: string[];
   createdAt?: string;
   updatedAt?: string;
 }

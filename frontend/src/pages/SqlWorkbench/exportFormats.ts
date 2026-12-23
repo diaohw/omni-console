@@ -1,4 +1,9 @@
-/** 表格数据的导出格式与值处理：数据页和导入/导出向导共用。 */
+/** 表格数据的取值/转义工具：数据页、SQL 编辑器与导入/导出向导共用。
+ *
+ * 注意：CSV / Excel / JSON / XML / HTML / SQL 的「文件生成」已经全部移到引擎侧
+ * （`POST /api/database/{id}/export/data`，游标逐行边读边写），前端不再拼整份文件，
+ * 这里只保留单元格级的格式化与字面量工具。
+ */
 
 export function formatDisplay(v: unknown): string {
   if (v === null || v === undefined) return "NULL";
@@ -17,145 +22,112 @@ export function parseValue(v: string): unknown {
   return v;
 }
 
-export function csvCell(v: unknown): string {
-  const s = formatDisplay(v);
-  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
+/**
+ * CSV 单元格序列化。与 dataImport.parseCsv 的约定互逆：
+ * - NULL 写成不带引号的 NULL
+ * - 空字符串、字面量 "NULL"、首尾有空白的文本加引号，避免读回时被误认成 null
+ * - 含逗号 / 双引号 / 换行 / 回车的文本按 RFC 4180 加引号并双写引号
+ */
+export function csvField(v: unknown): string {
+  if (v === null || v === undefined) return "NULL";
+  let s: string;
+  if (typeof v === "object") s = JSON.stringify(v) ?? "";
+  else s = String(v);
+  const ambiguous =
+    s === "" || s.toLowerCase() === "null" || /^\s/.test(s) || /\s$/.test(s);
+  if (ambiguous || /[",\r\n]/.test(s)) {
     return '"' + s.replace(/"/g, '""') + '"';
   }
   return s;
 }
 
-export function sqlVal(v: unknown): string {
-  if (v === null || v === undefined) return "NULL";
-  if (typeof v === "number" || typeof v === "boolean") return String(v);
-  return "'" + String(v).replace(/'/g, "''") + "'";
+/** 兼容旧名：导出 CSV 的单元格序列化。 */
+export const csvCell = csvField;
+
+function isBacktickDialect(dbType?: string): boolean {
+  return dbType === "mysql" || dbType === "clickhouse";
 }
 
-export function escapeXml(s: string): string {
+/** 按方言引用标识符：MySQL / ClickHouse 用反引号，PG / 达梦 用双引号。 */
+export function quoteIdent(name: string, dbType?: string): string {
+  if (isBacktickDialect(dbType)) return "`" + name.replace(/`/g, "``") + "`";
+  return '"' + name.replace(/"/g, '""') + '"';
+}
+
+/** MySQL / ClickHouse 字符串字面量转义（反斜杠是转义符）。 */
+function mysqlStringBody(s: string): string {
   return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "''")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t")
+    .replace(/\0/g, "\\0")
+    .replace(/\x1a/g, "\\Z");
 }
 
-export function buildHtmlTable(headers: string[], rows: unknown[][], title: string): string {
-  const esc = (v: unknown) =>
-    formatDisplay(v)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-  const head = headers.map((h) => `<th>${esc(h)}</th>`).join("");
-  const body = rows
-    .map((r) => `<tr>${r.map((v) => `<td>${esc(v)}</td>`).join("")}</tr>`)
-    .join("\n");
-  return `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<title>${esc(title)}</title>
-<style>
-  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;padding:24px;color:#1e293b}
-  h1{font-size:18px;margin:0 0 16px}
-  table{border-collapse:collapse;width:100%;font-size:13px}
-  th,td{border:1px solid #e2e8f0;padding:6px 10px;text-align:left;white-space:nowrap}
-  th{background:#f1f5f9;font-weight:600}
-  tr:nth-child(even){background:#f8fafc}
-</style>
-</head>
-<body>
-<h1>${esc(title)}</h1>
-<table>
-<thead><tr>${head}</tr></thead>
-<tbody>
-${body}
-</tbody>
-</table>
-</body>
-</html>`;
+/**
+ * SQL 字面量。dbType 决定字符串转义和时间的写法。
+ * columnType 可选：MySQL 的 DATETIME 不接受导出的 RFC3339（带 T/Z）文本，
+ * 拿到列类型后把它归一成 "YYYY-MM-DD HH:mm:ss[.fff]"。
+ */
+export function sqlVal(v: unknown, dbType?: string, columnType = ""): string {
+  if (v === null || v === undefined) return "NULL";
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "NULL";
+  if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
+  if (Array.isArray(v)) {
+    // ClickHouse 的 Array/Tuple 值导出为数组字面量；其它方言仍按 JSON 文本处理
+    if (dbType === "clickhouse") {
+      return "[" + v.map((x) => sqlVal(x, dbType)).join(", ") + "]";
+    }
+    const s = JSON.stringify(v) ?? "";
+    if (isBacktickDialect(dbType)) return "'" + mysqlStringBody(s) + "'";
+    return "'" + s.replace(/'/g, "''") + "'";
+  }
+  if (v instanceof Date) {
+    if (isNaN(v.getTime())) return "NULL";
+    const s = v.toISOString().replace("T", " ").replace(/\.\d+Z$|Z$/, "");
+    return "'" + s + "'";
+  }
+  if (typeof v === "object" && dbType === "clickhouse") {
+    // ClickHouse Map / Tuple 字面量：{'k': v}
+    const entries = Object.entries(v as Record<string, unknown>)
+      .map(([k, val]) => `${sqlVal(k, dbType)}: ${sqlVal(val, dbType)}`)
+      .join(", ");
+    return `{${entries}}`;
+  }
+  let s: string;
+  if (typeof v === "object") s = JSON.stringify(v) ?? "";
+  else s = String(v);
+
+  if (columnType) {
+    const t = columnType.toLowerCase();
+    if (/timestamp|datetime/.test(t)) {
+      const withZone = /with time zone|timestamptz/.test(t);
+      if (!withZone) {
+        const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:Z|[+-]\d{2}:?\d{2})?$/.exec(
+          s.trim()
+        );
+        if (m) s = `${m[1]} ${m[2]}${m[3] ? "." + m[3] : ""}`;
+      }
+    } else if (t === "date") {
+      const m = /^(\d{4}-\d{2}-\d{2})/.exec(s.trim());
+      if (m) s = m[1];
+    }
+  }
+
+  if (isBacktickDialect(dbType)) return "'" + mysqlStringBody(s) + "'";
+  return "'" + s.replace(/'/g, "''") + "'";
 }
 
-export function downloadFile(filename: string, content: string) {
-  const blob = new Blob(["\ufeff" + content], { type: "text/plain;charset=utf-8" });
+/** 直接保存二进制 Blob（库级 .sql 转储等后端生成的内容用，不再加 BOM）。 */
+export function saveBlob(filename: string, blob: Blob) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 export type ExportFormat = "csv" | "json" | "xml" | "html" | "sql" | "xlsx";
-
-/**
- * 把「列名 + 行数据」按指定格式落成文件。
- * 数据页与导入/导出向导共用同一套格式，保证两处导出一致。
- */
-export async function exportRows(
-  table: string,
-  columns: string[],
-  rows: unknown[][],
-  format: ExportFormat
-) {
-  const base = `table_${table}`;
-  const objects = rows.map((row) => {
-    const obj: Record<string, unknown> = {};
-    columns.forEach((c, ci) => {
-      obj[c] = row[ci];
-    });
-    return obj;
-  });
-  switch (format) {
-    case "csv":
-      downloadFile(
-        `${base}.csv`,
-        [columns.join(","), ...rows.map((r) => r.map(csvCell).join(","))].join("\n")
-      );
-      break;
-    case "json":
-      downloadFile(`${base}.json`, JSON.stringify(objects, null, 2));
-      break;
-    case "sql": {
-      const cols = columns.join(", ");
-      const lines = rows.map(
-        (r) => `INSERT INTO \`${table}\` (${cols}) VALUES (${r.map(sqlVal).join(", ")});`
-      );
-      downloadFile(`${base}.sql`, lines.join("\n"));
-      break;
-    }
-    case "xml": {
-      const body = objects
-        .map(
-          (o) =>
-            "  <row>\n" +
-            Object.entries(o)
-              .map(([k, v]) => `    <${k}>${escapeXml(formatDisplay(v))}</${k}>`)
-              .join("\n") +
-            "\n  </row>"
-        )
-        .join("\n");
-      downloadFile(
-        `${base}.xml`,
-        `<?xml version="1.0" encoding="UTF-8"?>\n<rows>\n${body}\n</rows>`
-      );
-      break;
-    }
-    case "html":
-      downloadFile(`${base}.html`, buildHtmlTable(columns, rows, table));
-      break;
-    case "xlsx": {
-      const XLSX = await import("xlsx");
-      const ws = XLSX.utils.aoa_to_sheet([
-        columns,
-        ...rows.map((r) =>
-          r.map((v) => (v === null || v === undefined ? "" : formatDisplay(v)))
-        ),
-      ]);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, table.slice(0, 31));
-      XLSX.writeFile(wb, `${base}.xlsx`);
-      break;
-    }
-  }
-}

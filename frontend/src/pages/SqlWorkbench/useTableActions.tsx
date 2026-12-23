@@ -28,6 +28,7 @@ import {
 } from "../../api/database";
 import { MI } from "../../components/ui/menuIcons";
 import type { ConnConfig } from "../../types";
+import { csvField, sqlVal } from "./exportFormats";
 
 /** 维护操作按连接缓存：右键菜单每次渲染都要用，避免重复请求。 */
 const opsCache = new Map<string, MaintenanceOp[]>();
@@ -99,7 +100,9 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
     };
   }, [connId]);
 
-  const isMySQL = conn?.type === "mysql";
+  // ClickHouse 与 MySQL 一样是无 schema 的平面库：反引号标识符、RENAME TABLE 改名
+  const isClickHouse = conn?.type === "clickhouse";
+  const isMySQL = conn?.type === "mysql" || isClickHouse;
   const isPg = conn?.type === "postgresql";
   const qi = (name: string) => (isMySQL ? `\`${name}\`` : `"${name}"`);
   const qn = (schema: string, table: string) => `${qi(schema)}.${qi(table)}`;
@@ -125,13 +128,14 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
         return;
       }
       const cols = res.columns.map((c) => qi(c.name)).join(", ");
-      const quote = (v: unknown): string => {
-        if (v === null || v === undefined) return "NULL";
-        if (typeof v === "number" || typeof v === "bigint") return String(v);
-        if (typeof v === "boolean") return v ? "1" : "0";
-        return `'${String(v).replace(/'/g, "''")}'`;
-      };
-      const values = res.rows.map((row) => `(${row.map(quote).join(", ")})`).join(",\n");
+      const values = res.rows
+        .map(
+          (row) =>
+            `(${row
+              .map((v, i) => sqlVal(v, conn?.type, res.columns[i]?.type ?? ""))
+              .join(", ")})`
+        )
+        .join(",\n");
       const sql = `INSERT INTO ${qn(schema, table)} (${cols}) VALUES\n${values};`;
       await navigator.clipboard.writeText(sql);
       message.success(`已复制 ${res.rows.length} 行 INSERT 语句`);
@@ -159,12 +163,6 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const csvCell = (v: unknown) => {
-    if (v === null || v === undefined) return "";
-    const s = String(v);
-    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-
   /** 导出整表数据为 CSV（最多 5000 行） */
   const exportCsv = async (schema: string, table: string) => {
     try {
@@ -173,8 +171,8 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
         message.warning("该表暂无数据");
         return;
       }
-      const head = res.columns.map((c) => csvCell(c.name)).join(",");
-      const body = res.rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+      const head = res.columns.map((c) => csvField(c.name)).join(",");
+      const body = res.rows.map((r) => r.map(csvField).join(",")).join("\r\n");
       downloadText(`${table}.csv`, `\uFEFF${head}\r\n${body}`, "text/csv;charset=utf-8");
       message.success(`已导出 ${res.rows.length} 行到 ${table}.csv`);
     } catch {
@@ -196,12 +194,22 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
         .map((c) => `  ${qi(c.name)} = ?`)
         .join(",\n");
       const where = pk.map((c) => `  ${qi(c.name)} = ?`).join("\n  AND ");
-      const text = pk.length
-        ? `UPDATE ${qn(schema, table)}\nSET\n${sets || "  -- 除主键外无其他列"}\nWHERE\n  ${where};`
-        : `-- ${schema}.${table} 没有主键，请自行补 WHERE 条件，避免全表更新\nUPDATE ${qn(
-            schema,
-            table
-          )}\nSET\n${sets}\nWHERE\n  1 = 0;`;
+      let text: string;
+      if (isClickHouse) {
+        text = pk.length
+          ? `ALTER TABLE ${qn(schema, table)}\nUPDATE\n${sets || "  -- 除排序键外无其他列"}\nWHERE\n  ${where}\nSETTINGS mutations_sync = 1;`
+          : `-- ${schema}.${table} 没有排序键，请自行补 WHERE 条件，避免全表更新\nALTER TABLE ${qn(
+              schema,
+              table
+            )}\nUPDATE\n${sets}\nWHERE\n  1 = 0\nSETTINGS mutations_sync = 1;`;
+      } else {
+        text = pk.length
+          ? `UPDATE ${qn(schema, table)}\nSET\n${sets || "  -- 除主键外无其他列"}\nWHERE\n  ${where};`
+          : `-- ${schema}.${table} 没有主键，请自行补 WHERE 条件，避免全表更新\nUPDATE ${qn(
+              schema,
+              table
+            )}\nSET\n${sets}\nWHERE\n  1 = 0;`;
+      }
       try {
         await navigator.clipboard.writeText(text);
         message.success(
@@ -292,13 +300,20 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
   const confirmClear = (schema: string, table: string) => {
     modal.confirm({
       title: `清空表「${table}」`,
-      content: "将删除所有数据行（保留表结构、自增计数器与触发器，事务内可回滚）。",
+      content: isClickHouse
+        ? "将通过 TRUNCATE TABLE 清空所有数据（保留表结构），此操作不可恢复。"
+        : "将删除所有数据行（保留表结构、自增计数器与触发器，事务内可回滚）。",
       okText: "清空",
       okButtonProps: { danger: true },
       onOk: async () => {
         try {
-          const res = await execDatabase(connId, `DELETE FROM ${qn(schema, table)}`);
-          message.success(`已清空 ${res.affected} 行`);
+          if (isClickHouse) {
+            await execDatabase(connId, `TRUNCATE TABLE ${qn(schema, table)}`);
+            message.success("已清空");
+          } else {
+            const res = await execDatabase(connId, `DELETE FROM ${qn(schema, table)}`);
+            message.success(`已清空 ${res.affected} 行`);
+          }
           onChanged?.(refreshScope());
         } catch {
           message.error("清空失败");
@@ -371,7 +386,13 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
     }
     const { schema, table } = copyDlg;
     try {
-      if (isMySQL) {
+      if (isClickHouse) {
+        await execDatabase(connId, `CREATE TABLE ${qn(schema, name)} AS ${qn(schema, table)}`);
+        await execDatabase(
+          connId,
+          `INSERT INTO ${qn(schema, name)} SELECT * FROM ${qn(schema, table)}`
+        );
+      } else if (isMySQL) {
         await execDatabase(connId, `CREATE TABLE ${qn(schema, name)} LIKE ${qn(schema, table)}`);
         await execDatabase(
           connId,
@@ -536,9 +557,11 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
             onPressEnter={doDuplicate}
           />
           <p className="text-xs text-content-faint">
-            {isMySQL
-              ? "将复制表结构与数据（索引、外键等随 LIKE 一同复制）"
-              : "将复制表结构与数据（不含索引与约束）"}
+            {isClickHouse
+              ? "将复制表结构与数据（引擎、排序键等随 LIKE 一同复制）"
+              : isMySQL
+                ? "将复制表结构与数据（索引、外键等随 LIKE 一同复制）"
+                : "将复制表结构与数据（不含索引与约束）"}
           </p>
         </div>
       </Modal>
