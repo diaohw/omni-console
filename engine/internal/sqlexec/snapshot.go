@@ -75,6 +75,12 @@ func (e *Executor) SnapshotTable(
 		colCollation := c.Collation
 		colCharset := c.Charset
 
+		// ClickHouse 的 default_expression 本身已是可直接内联的 SQL 表达式（字符串带引号、函数带括号），
+		// 不能再按 MySQL/PG 的规则二次加引号或按数值类型判断。
+		defVal := normalizeDefault(c.DataType, c.Default)
+		if cfg.Type == conn.TypeClickHouse {
+			defVal = nilIfEmpty(c.Default)
+		}
 		def.Columns = append(def.Columns, ColumnChange{
 			Index:         i,
 			Action:        ActionAdd,
@@ -84,7 +90,7 @@ func (e *Executor) SnapshotTable(
 			Scale:         spec.Scale,
 			Nullable:      c.Nullable,
 			PrimaryKey:    c.PrimaryKey,
-			Default:       normalizeDefault(c.DataType, c.Default),
+			Default:       defVal,
 			Comment:       c.Comment,
 			RawType:       c.RawType,
 			Collation:     colCollation,
@@ -257,7 +263,7 @@ var timeTypes = map[string]bool{
 // normalizeDefault 把 information_schema 返回的默认值还原成可直接内联到 DDL 的形式。
 //   - 数值列：原样（0、1、1.5）
 //   - 时间列且为函数：原样（CURRENT_TIMESTAMP / now()）
-//   - 其它：加单引号并转义（'RUNNING'、''）
+//   - 其它：加单引号并转义（'RUNNING'、”）
 func normalizeDefault(dataType, raw string) *string {
 	if strings.TrimSpace(raw) == "" {
 		return nil

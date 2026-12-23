@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,7 +104,7 @@ func (s *streamSession) read(max int) (*StreamChunk, error) {
 		s.fetched++
 	}
 	if s.done {
-		if err := s.rows.Err(); err != nil && s.err == nil {
+		if err := endOfRows(s.rows.Err()); err != nil && s.err == nil {
 			s.err = err
 		}
 		s.closeLocked()
@@ -252,6 +253,19 @@ func (e *Executor) StreamStart(ctx context.Context, cfg *conn.ConnConfig, owner,
 	start := time.Now()
 	rows, err := q.QueryContext(sctx, query)
 	if err != nil {
+		// ClickHouse 的 DDL / INSERT 在 QueryContext 上直接返回 io.EOF：语句**已经执行成功**，
+		// 只是不产生数据块。这里只回一个空且已完成的块，绝不能再跑一遍。
+		if errors.Is(err, io.EOF) {
+			release()
+			return &StreamChunk{
+				Columns:   []Column{},
+				Rows:      [][]any{},
+				RowCount:  0,
+				Fetched:   0,
+				Done:      true,
+				ElapsedMs: time.Since(start).Milliseconds(),
+			}, nil
+		}
 		release()
 		return nil, err
 	}

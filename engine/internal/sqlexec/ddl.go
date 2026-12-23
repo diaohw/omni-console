@@ -142,7 +142,7 @@ func checkDefault(v string) error {
 }
 
 func quote(typ conn.ConnType, name string) string {
-	if typ == conn.TypeMySQL {
+	if typ == conn.TypeMySQL || typ == conn.TypeClickHouse {
 		// 反引号内用双反引号转义，避免拼接注入
 		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 	}

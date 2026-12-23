@@ -22,11 +22,11 @@ type DiffItem struct {
 
 // DiffResult 结构对比结果。
 type DiffResult struct {
-	Source  TableRef      `json:"source"`
-	Target  TableRef      `json:"target"`
-	Items   []DiffItem    `json:"items"`
+	Source  TableRef       `json:"source"`
+	Target  TableRef       `json:"target"`
+	Items   []DiffItem     `json:"items"`
 	Alter   *TableAlterReq `json:"alter"`
-	Preview []string      `json:"preview"`
+	Preview []string       `json:"preview"`
 }
 
 // TableRef 表引用。
@@ -66,8 +66,8 @@ func DiffDefinitions(src, dst *TableDefinition, dropExtra bool) *DiffResult {
 	}
 
 	req := &TableAlterReq{
-		Schema: dst.Schema,
-		Table:  dst.Table,
+		Schema:      dst.Schema,
+		Table:       dst.Table,
 		Columns:     []ColumnChange{},
 		Indexes:     []IndexChange{},
 		ForeignKeys: []ForeignKeyChange{},
@@ -272,13 +272,13 @@ func columnTypeText(c ColumnChange) string {
 
 // SyncDataReq 数据同步请求。
 type SyncDataReq struct {
-	Source      TableRef `json:"source"`
-	Target      TableRef `json:"target"`
-	Mode        string   `json:"mode"` // upsert（默认） / insert
-	KeyColumns  []string `json:"keyColumns"`
-	BatchSize   int      `json:"batchSize"`
-	MaxRows     int      `json:"maxRows"`
-	DryRun      bool     `json:"dryRun"`
+	Source     TableRef `json:"source"`
+	Target     TableRef `json:"target"`
+	Mode       string   `json:"mode"` // upsert（默认） / insert
+	KeyColumns []string `json:"keyColumns"`
+	BatchSize  int      `json:"batchSize"`
+	MaxRows    int      `json:"maxRows"`
+	DryRun     bool     `json:"dryRun"`
 }
 
 // SyncDataResult 数据同步结果。
@@ -344,6 +344,33 @@ func (e *Executor) SyncData(ctx context.Context, cfg *conn.ConnConfig, req *Sync
 	if req.Mode == "upsert" && len(key) == 0 {
 		return nil, fmt.Errorf("目标表没有主键，请指定键列后再做 upsert（或改用 insert 方式）")
 	}
+	// 键列必须出现在「两边同名、可同步」的字段里：按实际列名归一化（大小写不敏感），
+	// 避免把不存在的列静默拼进 DELETE / WHERE 条件，或直到逐行执行时才报 SQL 错误。
+	colNameByLower := make(map[string]string, len(cols))
+	for _, c := range cols {
+		colNameByLower[strings.ToLower(c)] = c
+	}
+	normKey := make([]string, 0, len(key))
+	seenKey := map[string]bool{}
+	for _, k := range key {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		actual, ok := colNameByLower[strings.ToLower(k)]
+		if !ok {
+			return nil, fmt.Errorf("同步键列 %q 不在可同步的同名字段中（可用字段：%s）", k, strings.Join(cols, ", "))
+		}
+		if seenKey[strings.ToLower(actual)] {
+			continue
+		}
+		seenKey[strings.ToLower(actual)] = true
+		normKey = append(normKey, actual)
+	}
+	key = normKey
+	if req.Mode == "upsert" && len(key) == 0 {
+		return nil, fmt.Errorf("请指定有效的同步键列后再做 upsert（或改用 insert 方式）")
+	}
 
 	result := &SyncDataResult{
 		DryRun: req.DryRun, KeyColumn: key, Columns: cols,
@@ -366,7 +393,7 @@ func (e *Executor) SyncData(ctx context.Context, cfg *conn.ConnConfig, req *Sync
 		}
 		for _, row := range rs.Rows {
 			result.Read++
-			stmt, berr := BuildSyncStatement(cfg.Type, dstTable, cols, key, row, req.Mode)
+			stmts, berr := buildSyncRowStatements(cfg.Type, dstTable, cols, key, row, req.Mode)
 			if berr != nil {
 				result.Failed++
 				if len(result.Errors) < 20 {
@@ -375,20 +402,36 @@ func (e *Executor) SyncData(ctx context.Context, cfg *conn.ConnConfig, req *Sync
 				continue
 			}
 			if req.DryRun {
-				if len(result.Preview) < 20 {
-					result.Preview = append(result.Preview, stmt)
+				for _, stmt := range stmts {
+					if len(result.Preview) < 20 {
+						result.Preview = append(result.Preview, stmt)
+					}
 				}
 				result.Applied++
 				continue
 			}
-			if _, eerr := e.Exec(ctx, cfg, stmt); eerr != nil {
-				result.Failed++
-				if len(result.Errors) < 20 {
-					result.Errors = append(result.Errors, eerr.Error())
+			failed := false
+			for si, stmt := range stmts {
+				if _, eerr := e.Exec(ctx, cfg, stmt); eerr != nil {
+					result.Failed++
+					if len(result.Errors) < 20 {
+						msg := eerr.Error()
+						if cfg.Type == conn.TypeClickHouse && req.Mode != "insert" && len(key) > 0 {
+							if si == 0 {
+								msg = "ClickHouse upsert 按主键删除旧行失败（未写入新行）：" + msg
+							} else {
+								msg = "ClickHouse upsert 已按主键删除旧行，但写入新行失败（ClickHouse 不支持事务回滚）：" + msg
+							}
+						}
+						result.Errors = append(result.Errors, msg)
+					}
+					failed = true
+					break
 				}
-				continue
 			}
-			result.Applied++
+			if !failed {
+				result.Applied++
+			}
 		}
 		if len(rs.Rows) < req.BatchSize {
 			break
@@ -399,6 +442,70 @@ func (e *Executor) SyncData(ctx context.Context, cfg *conn.ConnConfig, req *Sync
 	return result, nil
 }
 
+// buildSyncRowStatements 生成一行数据同步要执行的语句序列：
+// 普通方言是一条 INSERT / upsert；ClickHouse 的 upsert 需要先按主键删除旧行，再普通 INSERT。
+func buildSyncRowStatements(typ conn.ConnType, dstTable string, cols, keys []string, row []any, mode string) ([]string, error) {
+	if typ == conn.TypeClickHouse && mode != "insert" && len(keys) > 0 {
+		del, err := BuildSyncDeleteStatement(dstTable, cols, keys, row)
+		if err != nil {
+			return nil, err
+		}
+		ins, err := BuildSyncStatement(typ, dstTable, cols, keys, row, "insert")
+		if err != nil {
+			return nil, err
+		}
+		return []string{del, ins}, nil
+	}
+	stmt, err := BuildSyncStatement(typ, dstTable, cols, keys, row, mode)
+	if err != nil {
+		return nil, err
+	}
+	return []string{stmt}, nil
+}
+
+// BuildSyncDeleteStatement 生成 ClickHouse upsert 的删除阶段：
+//
+//	ALTER TABLE t DELETE WHERE `k1` = v1 AND `k2` = v2 SETTINGS mutations_sync = 1
+//
+// keys 必须都能在 cols 中找到（按名称精确匹配，失败再大小写不敏感匹配）；NULL 用 IS NULL。
+func BuildSyncDeleteStatement(dstTable string, cols, keys []string, row []any) (string, error) {
+	if len(cols) != len(row) {
+		return "", fmt.Errorf("字段数与数据列数不一致（%d vs %d）", len(cols), len(row))
+	}
+	if len(keys) == 0 {
+		return "", fmt.Errorf("ClickHouse upsert 需要主键或指定键列")
+	}
+	conds := make([]string, 0, len(keys))
+	for _, k := range keys {
+		idx := -1
+		for i, c := range cols {
+			if c == k {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			for i, c := range cols {
+				if strings.EqualFold(c, k) {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 {
+			return "", fmt.Errorf("同步键列 %q 不在源/目标同名字段中，无法按主键删除旧行", k)
+		}
+		q := joinQuoted(conn.TypeClickHouse, []string{k})
+		if row[idx] == nil {
+			conds = append(conds, q+" IS NULL")
+		} else {
+			conds = append(conds, q+" = "+literalForCH(row[idx]))
+		}
+	}
+	return fmt.Sprintf("ALTER TABLE %s DELETE WHERE %s SETTINGS mutations_sync = 1",
+		dstTable, strings.Join(conds, " AND ")), nil
+}
+
 // BuildSyncStatement 生成一行数据的写入语句（upsert / insert）。
 func BuildSyncStatement(typ conn.ConnType, table string, cols, keys []string, row []any, mode string) (string, error) {
 	if len(cols) != len(row) {
@@ -406,11 +513,23 @@ func BuildSyncStatement(typ conn.ConnType, table string, cols, keys []string, ro
 	}
 	vals := make([]string, len(row))
 	for i, v := range row {
-		vals[i] = literalFor(v)
+		if typ == conn.TypeClickHouse {
+			vals[i] = literalForCH(v)
+		} else {
+			vals[i] = literalFor(v)
+		}
 	}
 	quoted := joinQuoted(typ, cols)
 
 	switch typ {
+	case conn.TypeClickHouse:
+		// 普通 INSERT ... VALUES。ClickHouse 不支持 MySQL 的 ON DUPLICATE KEY / PG 的 ON CONFLICT，
+		// upsert 由 buildSyncRowStatements 拆成「ALTER TABLE ... DELETE WHERE 主键 + INSERT」两步。
+		if mode != "insert" && len(keys) > 0 {
+			return "", fmt.Errorf("ClickHouse 的 upsert 需分两步执行（按主键删除旧行 + 插入新行），单条语句模式仅支持 insert")
+		}
+		return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", table, quoted, strings.Join(vals, ", ")), nil
+
 	case conn.TypeMySQL:
 		sqlText := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", table, quoted, strings.Join(vals, ", "))
 		if mode != "insert" {
@@ -502,7 +621,7 @@ func BuildSyncStatement(typ conn.ConnType, table string, cols, keys []string, ro
 func joinQuoted(typ conn.ConnType, names []string) string {
 	out := make([]string, len(names))
 	for i, n := range names {
-		if typ == conn.TypeMySQL {
+		if typ == conn.TypeMySQL || typ == conn.TypeClickHouse {
 			out[i] = "`" + strings.ReplaceAll(n, "`", "``") + "`"
 		} else {
 			out[i] = `"` + strings.ReplaceAll(n, `"`, `""`) + `"`
@@ -530,7 +649,27 @@ func literalFor(v any) string {
 		return "0"
 	case float64:
 		return fmt.Sprintf("%v", x)
+	case float32:
+		return fmt.Sprintf("%v", x)
+	case int:
+		return fmt.Sprintf("%d", x)
+	case int8:
+		return fmt.Sprintf("%d", x)
+	case int16:
+		return fmt.Sprintf("%d", x)
+	case int32:
+		return fmt.Sprintf("%d", x)
 	case int64:
+		return fmt.Sprintf("%d", x)
+	case uint:
+		return fmt.Sprintf("%d", x)
+	case uint8:
+		return fmt.Sprintf("%d", x)
+	case uint16:
+		return fmt.Sprintf("%d", x)
+	case uint32:
+		return fmt.Sprintf("%d", x)
+	case uint64:
 		return fmt.Sprintf("%d", x)
 	case time.Time:
 		return "'" + x.Format("2006-01-02 15:04:05") + "'"
@@ -542,6 +681,70 @@ func literalFor(v any) string {
 		return "'" + t + "'"
 	}
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// chStringLiteral 按 ClickHouse 规则转义字符串字面量：反斜杠本身是转义符，必须先加倍；
+// 单引号用双写（ClickHouse 同时支持 \' 写法），控制字符转成转义序列避免截断语句。
+func chStringLiteral(s string) string {
+	return "'" + strings.NewReplacer(
+		`\`, `\\`,
+		`'`, `''`,
+		"\n", `\n`,
+		"\r", `\r`,
+		"\t", `\t`,
+		"\x00", `\0`,
+	).Replace(s) + "'"
+}
+
+// literalForCH ClickHouse 版字面量：语义同 literalFor（时间串归一、数值/布尔/NULL 原样），
+// 但字符串按 ClickHouse 转义规则处理反斜杠与控制字符。
+func literalForCH(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "NULL"
+	case bool:
+		if x {
+			return "1"
+		}
+		return "0"
+	case float64:
+		return fmt.Sprintf("%v", x)
+	case float32:
+		return fmt.Sprintf("%v", x)
+	case int:
+		return fmt.Sprintf("%d", x)
+	case int8:
+		return fmt.Sprintf("%d", x)
+	case int16:
+		return fmt.Sprintf("%d", x)
+	case int32:
+		return fmt.Sprintf("%d", x)
+	case int64:
+		return fmt.Sprintf("%d", x)
+	case uint:
+		return fmt.Sprintf("%d", x)
+	case uint8:
+		return fmt.Sprintf("%d", x)
+	case uint16:
+		return fmt.Sprintf("%d", x)
+	case uint32:
+		return fmt.Sprintf("%d", x)
+	case uint64:
+		return fmt.Sprintf("%d", x)
+	case time.Time:
+		return "'" + x.Format("2006-01-02 15:04:05") + "'"
+	case string:
+		if t, ok := parseTimeLiteral(x); ok {
+			return "'" + t + "'"
+		}
+		return chStringLiteral(x)
+	default:
+		s := fmt.Sprint(x)
+		if t, ok := parseTimeLiteral(s); ok {
+			return "'" + t + "'"
+		}
+		return chStringLiteral(s)
+	}
 }
 
 // parseTimeLiteral 识别 RFC3339 / ISO8601 时间串，返回 "2006-01-02 15:04:05[.fff]"。

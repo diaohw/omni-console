@@ -4,6 +4,9 @@ package sqlexec
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -14,6 +17,30 @@ import (
 	"omni-console/engine/internal/dialect"
 	"omni-console/engine/internal/idle"
 )
+
+// endOfRows 把「语句本来就不返回结果集」时驱动给出的 io.EOF 视为正常结束，
+// 其它错误照旧上抛。
+func endOfRows(err error) error {
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+// execWithoutResult 处理 clickhouse-go 的一个坑：对 DDL / INSERT 这类不产生数据块的语句，
+// QueryContext 会直接返回 io.EOF —— 语句其实**已经在服务端执行成功**，但接口却回 500 {"error":"EOF"}。
+//
+// 关键：不能退回 ExecContext 再跑一遍，那会把 DDL/INSERT 执行两次
+// （表现为「Table already exists」或数据写重）。这里只把 EOF 解释成「没有结果集」，
+// 返回 0 行结果；其它错误照旧上抛。
+func execWithoutResult(start time.Time) (*ResultSet, error) {
+	return &ResultSet{
+		Columns:   []Column{},
+		Rows:      [][]any{},
+		RowCount:  0,
+		ElapsedMs: time.Since(start).Milliseconds(),
+	}, nil
+}
 
 // Column 结果集列信息。
 type Column struct {
@@ -65,6 +92,9 @@ func (e *Executor) GetDB(cfg *conn.ConnConfig) (*sql.DB, error) {
 		e.mu.RUnlock()
 		if ok {
 			idle.Touch(idleKey(cfg.ID))
+			if cfg.SSHHost != "" && e.tunnel != nil {
+				_, _ = e.resolveConfig(cfg)
+			}
 			return db, nil
 		}
 	}
@@ -89,6 +119,9 @@ func (e *Executor) GetDB(cfg *conn.ConnConfig) (*sql.DB, error) {
 	if cached, ok := e.dbs[cfg.ID]; ok {
 		_ = db.Close()
 		idle.Touch(idleKey(cfg.ID))
+		if cfg.SSHHost != "" && e.tunnel != nil {
+			_, _ = e.resolveConfig(cfg)
+		}
 		return cached, nil
 	}
 	e.dbs[cfg.ID] = db
@@ -140,6 +173,58 @@ func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database [
 		return nil, nil, err
 	}
 
+	want := ""
+	if len(database) > 0 {
+		want = database[0]
+	}
+
+	// 需要「换库」的方言：PostgreSQL 与 ClickHouse 都无法在会话里切换数据库
+	// （PG 的连接与库绑定；CH 的 HTTP 协议无会话状态、原生协议也无法保证下一条语句
+	// 落回同一条连接），因此为目标库建立带默认库（Auth.Database）的独立连接句柄。
+	// 达梦的 database 位传的是模式名（走下面的 SET SCHEMA），MySQL 用 USE，都不进这里。
+	if want != "" && want != cfg.Database && cfg.Category == conn.CategoryDatabase {
+		switch cfg.Type {
+		case conn.TypePostgres:
+			// 独立缓存键，跨库查询复用同一个池（与 Tables/ListSchemas 走的 dialectDBFor 一致）
+			cp := *cfg
+			cp.Database = want
+			cp.ID = cfg.ID + "#" + want
+			pdb, perr := e.GetDB(&cp)
+			if perr != nil {
+				return nil, nil, perr
+			}
+			// 新连接用的是服务端默认 search_path（"$user", public）：连接配置指定了模式就切过去，
+			// 否则保持默认，裸表名才会命中 public。
+			if cfg.Schema != "" {
+				if c, cerr := pdb.Conn(ctx); cerr == nil {
+					sp := `SET search_path TO "` + strings.ReplaceAll(cfg.Schema, `"`, `""`) + `"`
+					if _, uerr := c.ExecContext(ctx, sp); uerr == nil {
+						return c, func() { _ = c.Close() }, nil
+					}
+					_ = c.Close()
+				}
+			}
+			return pdb, func() {}, nil
+		case conn.TypeClickHouse:
+			cp := *cfg
+			cp.ID = ""
+			cp.Database = want
+			openCfg, rerr := e.resolveConfig(&cp)
+			if rerr != nil {
+				return nil, nil, rerr
+			}
+			d, derr := dialect.MustGet(cfg.Type)
+			if derr != nil {
+				return nil, nil, derr
+			}
+			tdb, oerr := d.Open(openCfg)
+			if oerr != nil {
+				return nil, nil, fmt.Errorf("连接数据库 %q 失败：%w", want, oerr)
+			}
+			return tdb, func() { _ = tdb.Close() }, nil
+		}
+	}
+
 	// 模式（PostgreSQL schema / 达梦模式）：绑定单连接后切默认模式，
 	// 这样 SQL 里的裸表名（无模式前缀）也能命中目标模式。
 	if cfg.Schema != "" && (cfg.Type == conn.TypePostgres || cfg.Type == conn.TypeDM) {
@@ -157,10 +242,6 @@ func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database [
 		}
 	}
 
-	want := ""
-	if len(database) > 0 {
-		want = database[0]
-	}
 	if want == "" || want == cfg.Database || cfg.Category != conn.CategoryDatabase {
 		return db, func() {}, nil
 	}
@@ -170,12 +251,12 @@ func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database [
 	}
 	var use string
 	switch cfg.Type {
-	case conn.TypePostgres:
-		use = `SET search_path TO "` + strings.ReplaceAll(want, `"`, `""`) + `"`
 	case conn.TypeDM:
 		// 达梦没有「切库」，database 位传过来的是模式名
 		use = `SET SCHEMA "` + strings.ReplaceAll(want, `"`, `""`) + `"`
 	default:
+		// MySQL 系：独占一条连接后 USE，使未限定库名的 SQL 生效。
+		// PostgreSQL 不会走到这里（上面已按目标库新开连接，绝不能用库名去 SET search_path）。
 		use = "USE `" + strings.ReplaceAll(want, "`", "``") + "`"
 	}
 	if _, err := c.ExecContext(ctx, use); err != nil {
@@ -186,7 +267,7 @@ func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database [
 }
 
 // Query 执行查询并返回结果集，limit>0 时限制返回行数。
-// database 为可选的目标库（连接未设默认库时用于 USE / search_path）。
+// database 为可选的目标库（用于切换到该库执行：PG/ClickHouse 新开连接、MySQL USE、达梦 SET SCHEMA）。
 func (e *Executor) Query(ctx context.Context, cfg *conn.ConnConfig, query string, limit int, database ...string) (*ResultSet, error) {
 	q, cleanup, err := e.session(ctx, cfg, database)
 	if err != nil {
@@ -196,6 +277,11 @@ func (e *Executor) Query(ctx context.Context, cfg *conn.ConnConfig, query string
 	start := time.Now()
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
+		// ClickHouse 对 DDL / INSERT 会以 io.EOF 结束 QueryContext（语句已生效，不产生数据块），
+		// 这里直接按 0 行结果返回，绝不重跑；其它驱动的错误照旧上抛。
+		if errors.Is(err, io.EOF) {
+			return execWithoutResult(start)
+		}
 		return nil, err
 	}
 	defer rows.Close()
@@ -227,7 +313,66 @@ func (e *Executor) Query(ctx context.Context, cfg *conn.ConnConfig, query string
 	}
 	result.RowCount = len(result.Rows)
 	result.ElapsedMs = time.Since(start).Milliseconds()
-	return result, rows.Err()
+	return result, endOfRows(rows.Err())
+}
+
+// QueryStream 以游标方式逐行回调，不把结果集整体放在内存里（大表导出用）。
+// limit>0 时最多回调 limit 行。fn 返回错误会中断并原样返回。
+// 返回实际回调行数。
+func (e *Executor) QueryStream(
+	ctx context.Context,
+	cfg *conn.ConnConfig,
+	query string,
+	limit int,
+	fn func(cols []Column, row []any) error,
+	database ...string,
+) (int64, error) {
+	q, cleanup, err := e.session(ctx, cfg, database)
+	if err != nil {
+		return 0, err
+	}
+	defer cleanup()
+
+	rows, err := q.QueryContext(ctx, query)
+	if err != nil {
+		// 同 Query：ClickHouse 的 DDL / INSERT 走这里会拿到 io.EOF，语句已执行，
+		// 按 0 行结果结束，不能重跑。
+		if errors.Is(err, io.EOF) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	defer rows.Close()
+
+	names, err := rows.Columns()
+	if err != nil {
+		return 0, err
+	}
+	colTypes, _ := rows.ColumnTypes()
+	cols := make([]Column, len(names))
+	for i, c := range names {
+		typ := ""
+		if i < len(colTypes) {
+			typ = colTypes[i].DatabaseTypeName()
+		}
+		cols[i] = Column{Name: c, Type: typ}
+	}
+
+	var n int64
+	for rows.Next() {
+		if limit > 0 && n >= int64(limit) {
+			break
+		}
+		row, err := scanRow(rows, len(names))
+		if err != nil {
+			return n, err
+		}
+		if err := fn(cols, row); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, endOfRows(rows.Err())
 }
 
 // Exec 执行 DML/DDL，返回影响行数。
