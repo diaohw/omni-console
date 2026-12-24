@@ -8,7 +8,11 @@ $Engine = Join-Path $Root "engine"
 $Dist = Join-Path $Frontend "dist"
 $EmbedDir = Join-Path $Engine "internal\web\dist"
 
-Write-Host "[1/4] 构建前端..." -ForegroundColor Cyan
+Write-Host "[0/5] 同步版本号（VERSION → 各清单）..." -ForegroundColor Cyan
+& node (Join-Path $Root "scripts\sync-version.mjs")
+if ($LASTEXITCODE -ne 0) { throw "版本号同步失败（检查根目录 VERSION）" }
+
+Write-Host "[1/5] 构建前端..." -ForegroundColor Cyan
 Push-Location $Frontend
 try {
     npm run build
@@ -20,14 +24,14 @@ if (-not (Test-Path $Dist)) {
     throw "前端构建产物不存在：$Dist"
 }
 
-Write-Host "[2/4] 复制 dist 到 engine/internal/web/dist ..." -ForegroundColor Cyan
+Write-Host "[2/5] 复制 dist 到 engine/internal/web/dist ..." -ForegroundColor Cyan
 if (Test-Path $EmbedDir) {
     Remove-Item $EmbedDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $EmbedDir -Force | Out-Null
 Copy-Item (Join-Path $Dist "*") $EmbedDir -Recurse -Force
 
-Write-Host "[3/4] 编译后端..." -ForegroundColor Cyan
+Write-Host "[3/5] 编译后端..." -ForegroundColor Cyan
 Push-Location $Engine
 try {
     go build -trimpath -ldflags "-s -w" -o bin\omni-engine-server.exe ./cmd/server
@@ -35,6 +39,6 @@ try {
     Pop-Location
 }
 
-Write-Host "[4/4] 完成" -ForegroundColor Green
+Write-Host "[4/5] 完成" -ForegroundColor Green
 Write-Host "  二进制: $Engine\bin\omni-engine-server.exe"
 Write-Host "  启动后直接访问 http://127.0.0.1:18000/ 即可（前端与 API 同域）"

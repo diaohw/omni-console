@@ -7,7 +7,11 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "version:sync": "node ../scripts/sync-version.mjs",
+    "version:check": "node ../scripts/sync-version.mjs --check",
+    "predev": "npm run version:sync",
+    "prebuild": "npm run version:sync"
   },
   "dependencies": {
     "@codingame/monaco-vscode-json-default-extension": "41.0.0",

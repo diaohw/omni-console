@@ -266,6 +266,19 @@ omni-console/
 
 * 改动涉及接口时，请同步 `engine/docs/openapi.yaml` 与 `engine/docs/openapi.json`（两者内容保持一致），前后端契约以它们为准。
 
+### 版本号
+
+版本号只有一个事实来源：仓库根目录的 `VERSION`（一行，如 `0.8.0`）。发版只改它，然后执行一次同步：
+
+```bash
+node scripts/sync-version.mjs          # 把 VERSION 写进所有派生清单
+node scripts/sync-version.mjs --check  # 只校验是否漂移（不一致退出码 1，可挂 CI / 提交前钩子）
+```
+
+派生位置：`frontend/package.json`（vite 注入 `__APP_VERSION__`，侧栏显示的就是它）、`frontend/package-lock.json`、`desktop/package.json`、`desktop/package-lock.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/Cargo.lock`、`engine/docs/openapi.yaml|json` 的 `info.version`、`README.md` 里的 `vX.Y.Z`。
+
+日常不用记：`npm run dev` / `npm run build`（`predev` / `prebuild`）、`npm run tauri …`（`pretauri`）和 `scripts/build.ps1` 都会先自动同步，只有直接调用 `cargo tauri build` 这类绕过 npm 的入口才需要手动跑一次。
+
 ## 许可证
 
 [Apache License 2.0](LICENSE) © 2026 D-Hw
