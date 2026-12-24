@@ -502,8 +502,18 @@ function isOnlyComments(s: string): boolean {
 }
 
 /**
+ * 已累积的语句是否是「程序体」——CREATE PROCEDURE / FUNCTION / TRIGGER / EVENT。
+ * 只有这些语句的 BEGIN…END 内部才允许出现分号而不切分；
+ * 事务的 `BEGIN;` 不匹配，否则会把后面的语句全部粘成一条。
+ * 前导的空白 / 行注释 / 块注释要跳过：脚本里过程前面写一段说明很常见。
+ */
+const PROGRAM_HEAD =
+  /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*CREATE\s+(OR\s+REPLACE\s+)?(DEFINER\s*=\s*\S+\s*)?(PROCEDURE|FUNCTION|TRIGGER|EVENT)\b/i;
+
+/**
  * 按分号拆分 SQL 脚本：正确跳过字符串、带引号标识符、行/块注释和
  * PostgreSQL 的 $tag$…$tag$ 字符串。MySQL / ClickHouse 的字符串支持反斜杠转义。
+ * 另外保护存储过程 / 函数体的 BEGIN…END：体内的分号不能被切掉。
  */
 export function splitSqlStatements(text: string, dbType?: string): string[] {
   const src = stripBom(text);
@@ -512,6 +522,9 @@ export function splitSqlStatements(text: string, dbType?: string): string[] {
   const out: string[] = [];
   let cur = "";
   let i = 0;
+  // 程序体块状态：depth > 0 时遇到的分号留在语句里
+  let program = false;
+  let depth = 0;
 
   while (i < src.length) {
     const ch = src[i];
@@ -584,10 +597,54 @@ export function splitSqlStatements(text: string, dbType?: string): string[] {
         continue;
       }
     }
+    // 标识符按整词读取：BEGIN / END / IF / CASE / LOOP 要按词判断，
+    // 否则 begin_date、endif_flag 这类列名会被误当成块边界。
+    if (/[A-Za-z_]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(src[i - 1]))) {
+      let j = i;
+      while (j < src.length && /[A-Za-z0-9_$]/.test(src[j])) j++;
+      const word = src.slice(i, j);
+      const up = word.toUpperCase();
+      if (up === "BEGIN") {
+        if (depth === 0 && PROGRAM_HEAD.test(cur)) {
+          program = true;
+          depth = 1;
+        } else if (program) {
+          depth++;
+        }
+      } else if (up === "END") {
+        if (program && depth > 0) {
+          depth--;
+          // END IF / END LOOP / END CASE 共用同一个 END，后面的关键字不能再算一个开头
+          const paired = /^\s+(IF|CASE|LOOP|WHILE|REPEAT|FOR)\b/i.exec(src.slice(j));
+          if (paired) {
+            cur += word + src.slice(j, j + paired[0].length);
+            i = j + paired[0].length;
+            continue;
+          }
+        }
+      } else if (
+        program &&
+        depth > 0 &&
+        (up === "IF" || up === "CASE" || up === "LOOP" || up === "WHILE" || up === "REPEAT")
+      ) {
+        depth++;
+      }
+      cur += word;
+      i = j;
+      continue;
+    }
     if (ch === ";") {
+      if (program && depth > 0) {
+        // 块内分号：不能切
+        cur += ch;
+        i++;
+        continue;
+      }
       const stmt = cur.trim();
       if (stmt && !isOnlyComments(stmt)) out.push(stmt);
       cur = "";
+      program = false;
+      depth = 0;
       i++;
       continue;
     }

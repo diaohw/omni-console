@@ -186,6 +186,13 @@ export default function LineageModal({
     },
   ];
 
+  // open 为 false 时必须整块不渲染。
+  // 这里是自绘遮罩（fixed inset-0 z-50 bg-black/40），不是 antd Modal —— antd 的 Modal
+  // 自己认 open，而这个组件是被父级无条件挂载的（useTableActions / ErDiagram 都直接写
+  // <LineageModal open={...} />），漏掉这层判断就会在工作台一进来就盖一层半透明黑罩，
+  // 表现为"弹窗关不掉"：点关闭只是把本来就是 false 的 state 再设一次。
+  if (!open) return null;
+
   const summary = data?.summary;
 
   return (

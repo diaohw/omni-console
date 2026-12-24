@@ -174,6 +174,25 @@ export async function execDatabase(
   return data;
 }
 
+/**
+ * 已由界面统一确认框确认过的高危语句。
+ *
+ * 表右键里的删除/清空/截断都走这里：用户只看到一道确认（带后果说明），
+ * 服务端若按策略再要求 428 二次确认，由安全拦截器直接兑换令牌重放，不再问第二遍。
+ */
+export async function execPreConfirmed(
+  id: string,
+  sql: string,
+  database?: string
+): Promise<ExecResult> {
+  const { data } = await http.post<ExecResult>(
+    `/database/${id}/exec`,
+    { sql, database },
+    { omniPreConfirmed: true }
+  );
+  return data;
+}
+
 export interface DatabaseStat {
   name: string;
   tables: number;

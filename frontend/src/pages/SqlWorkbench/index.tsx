@@ -15,10 +15,11 @@ import {
   Home,
   X,
   Clock,
-  Download,
   Eye,
   FileSearch,
   FileDown,
+  FileInput,
+  FileOutput,
   FunctionSquare,
   History,
   Layers,
@@ -33,7 +34,6 @@ import {
   Square,
   Table,
   Trash2,
-  Upload,
   UploadCloud,
   Users,
   Wand2,
@@ -81,6 +81,8 @@ import {
   type SqlParam,
 } from "./sqlParams";
 import { buildDmlPreview, type DmlPreviewResult } from "./dmlPreview";
+import { splitSqlStatements } from "./dataImport";
+import { buildCreateTemplate } from "./ddlTemplates";
 
 const QUERY_PREFIX = /^\s*(select|show|explain|describe|desc|with)\b/i;
 
@@ -217,11 +219,13 @@ const SQL_SNIPPETS: { label: string; hint: string; text: string }[] = [
   },
 ];
 
-function splitSql(sql: string): string[] {
-  return sql
-    .split(/;\s*\n|;\s*$|;/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+/**
+ * 执行前把编辑器里的脚本拆成单条语句。
+ * 不能简单地按分号切：存储过程 / 函数体里的分号会把一条 CREATE 劈成几段，
+ * 所以复用脚本导入那套词法扫描规则（跳过字符串、注释、$tag$ 和 BEGIN…END 块内分号）。
+ */
+function splitSql(sql: string, dbType?: string): string[] {
+  return splitSqlStatements(sql, dbType);
 }
 
 const CUSTOM_SNIPPETS_KEY = "omni.sql.snippets";
@@ -536,8 +540,8 @@ export default function SqlWorkbenchPage() {
   const [dbTablesLoading, setDbTablesLoading] = useState(false);
   // 导入/导出向导（顶部对象导航的全局入口）
   const [transferOpen, setTransferOpen] = useState(false);
-  // 打开向导时预置的模式：转储 SQL / 运行 SQL / 导入数据（Navicat 式入口）
-  const [transferMode, setTransferMode] = useState<TransferMode>("dump");
+  // 打开向导时预置的模式：导出 / 导入（顶部导航），或由右键菜单指定 dump / runSql
+  const [transferMode, setTransferMode] = useState<TransferMode>("exportData");
   // 权限管理 / 同步（结构 + 数据）
   const [privilegeOpen, setPrivilegeOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
@@ -655,7 +659,7 @@ export default function SqlWorkbenchPage() {
     const targetDb = currentDb || conn?.database || undefined;
 
     if (mode === "explain") {
-      const first = splitSql(target)[0] ?? target;
+      const first = splitSql(target, conn?.type)[0] ?? target;
       const explainSql = /^\s*explain\b/i.test(first) ? first : `EXPLAIN ${first}`;
       startQueryStream(connId, explainSql, {
         limit: 0,
@@ -693,7 +697,7 @@ export default function SqlWorkbenchPage() {
       return;
     }
 
-    const stmts = mode === "preview" ? [target] : splitSql(target);
+    const stmts = mode === "preview" ? [target] : splitSql(target, conn?.type);
     if (stmts.length === 0) {
       setRunning(false);
       return;
@@ -754,7 +758,7 @@ export default function SqlWorkbenchPage() {
       message.warning(mode === "explain" ? "请输入要分析的 SQL" : "请输入 SQL");
       return;
     }
-    const sqlForParams = mode === "explain" ? splitSql(target)[0] ?? target : target;
+    const sqlForParams = mode === "explain" ? splitSql(target, conn?.type)[0] ?? target : target;
     const params = extractSqlParams(sqlForParams);
     if (params.length > 0) {
       setParamDialog({
@@ -785,7 +789,7 @@ export default function SqlWorkbenchPage() {
   const runExplain = () => {
     if (running) return;
     const target = getSelectedSql().trim();
-    const first = splitSql(target)[0];
+    const first = splitSql(target, conn?.type)[0];
     if (!first) {
       message.warning("请输入要分析的 SQL");
       return;
@@ -795,7 +799,7 @@ export default function SqlWorkbenchPage() {
 
   /** DML 只读预览：把选中/当前 INSERT/UPDATE/DELETE 改写为等价 SELECT 展示 */
   const openDmlPreviewFor = (sourceSql: string) => {
-    const first = splitSql(sourceSql)[0] ?? sourceSql;
+    const first = splitSql(sourceSql, conn?.type)[0] ?? sourceSql;
     const result = buildDmlPreview(first, conn?.type);
     setDmlPreview({ result, sourceSql: first });
   };
@@ -806,7 +810,7 @@ export default function SqlWorkbenchPage() {
       message.warning("请输入要预览的 DML 语句");
       return;
     }
-    const first = splitSql(target)[0] ?? target;
+    const first = splitSql(target, conn?.type)[0] ?? target;
     const params = extractSqlParams(first);
     if (params.length > 0) {
       setParamDialog({
@@ -1309,17 +1313,44 @@ export default function SqlWorkbenchPage() {
   // 仅数据库类连接显示对象导航（Redis/Mongo/ES 等无此概念）
   const isDbMode = dbCap.category === "database";
 
+  /** 新建视图 / 存储过程：把模板落进一个新的查询标签，不打断当前正在写的 SQL */
+  const openCreateTemplate = (kind: "view" | "procedure") => {
+    const id = `q${Date.now()}`;
+    setTabs((ts) => [
+      ...ts,
+      {
+        id,
+        title: kind === "view" ? "新建视图" : "新建存储过程",
+        sql: buildCreateTemplate(kind, {
+          type: conn?.type,
+          db: currentDb || selectedDb || conn?.database || "",
+          schema: currentSchema,
+        }),
+        runs: [],
+        activeRunId: null,
+      },
+    ]);
+    setActiveTabId(id);
+    setSelectedDb(null);
+    setActiveObjId(null);
+    setShowEditor(true);
+    setTimeout(() => editorRef.current?.focus(), 120);
+  };
+
   // 对象导航（参考 Navicat 的图标工具栏）
   // 导入/导出是全局入口（向导内再选表），紧跟在「备份」后面。
   // ready=false 的项要么未实现（计划中），要么当前连接能力不支持。
   const navItems = [
     { key: "newTable", label: "新建表", icon: Table, ready: capDDL },
-    { key: "view", label: "视图", icon: Eye, ready: false },
-    { key: "function", label: "函数", icon: FunctionSquare, ready: false },
+    { key: "view", label: "视图", icon: Eye, ready: capDDL },
+    { key: "function", label: "存储过程", icon: FunctionSquare, ready: capDDL && dbCap.supports.procedure },
     { key: "user", label: "用户", icon: Users, ready: capUserMgr },
     { key: "query", label: "查询", icon: FileSearch, ready: capQuery },
     { key: "backup", label: "备份", icon: Archive, ready: capTransfer },
-    { key: "transfer", label: "导入/导出", icon: ArrowLeftRight, ready: capTransfer },
+    // 导入导出用「文件进出」图标而不是上下箭头：Download/Upload 以本地为主角，
+    // 在这里容易读成反向（从库出去到底是↓还是↑），文件图标没有这层歧义
+    { key: "exportData", label: "导出", icon: FileOutput, ready: capTransfer },
+    { key: "importData", label: "导入", icon: FileInput, ready: capTransfer },
     { key: "runSql", label: "运行 SQL", icon: UploadCloud, ready: capTransfer },
     { key: "doc", label: "设计文档", icon: FileDown, ready: capSchemaDoc },
     { key: "sync", label: "同步", icon: ArrowLeftRight, ready: capTransfer && capDDL },
@@ -1336,8 +1367,18 @@ export default function SqlWorkbenchPage() {
         newQueryTab();
         setTimeout(() => editorRef.current?.focus(), 50);
         return;
-      case "transfer":
-        setTransferMode("dump");
+      case "view":
+        openCreateTemplate("view");
+        return;
+      case "function":
+        openCreateTemplate("procedure");
+        return;
+      case "exportData":
+        setTransferMode("exportData");
+        setTransferOpen(true);
+        return;
+      case "importData":
+        setTransferMode("importData");
         setTransferOpen(true);
         return;
       case "backup":

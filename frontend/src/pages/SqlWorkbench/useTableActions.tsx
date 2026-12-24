@@ -4,7 +4,6 @@ import { App, Dropdown, Input, Modal, Spin } from "antd";
 import { useSettingsStore } from "../../stores/settingsStore";
 import {
   ArrowLeftRight,
-  ClipboardPaste,
   Copy,
   CopyPlus,
   Download,
@@ -21,6 +20,7 @@ import {
 } from "lucide-react";
 import {
   execDatabase,
+  execPreConfirmed,
   listColumns,
   listMaintenanceOps,
   maintainTable,
@@ -28,6 +28,8 @@ import {
   tableDDL,
   type MaintenanceOp,
 } from "../../api/database";
+import { askSafetyConfirm } from "../../lib/safetyConfirm";
+import { toastError } from "../../lib/toast";
 import { MI } from "../../components/ui/menuIcons";
 import { useCapability } from "../../api/dialects";
 import type { ConnConfig } from "../../types";
@@ -289,9 +291,10 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
         }));
         const failed = res.statements.filter((st) => st.error).length;
         if (failed) message.warning(`${op.label}完成，但有 ${failed} 条语句失败`);
-      } catch {
+      } catch (e: any) {
         setMaint((s) => ({ ...s, loading: false }));
-        message.error(`${op.label}失败`);
+        const detail = e?.response?.data?.error;
+        message.error(detail ? `${op.label}失败：${detail}` : `${op.label}失败`);
       }
     };
 
@@ -308,65 +311,90 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
     void exec();
   };
 
-  const confirmClear = (schema: string, table: string) => {
-    modal.confirm({
+  /**
+   * 高危表操作统一走一道确认：确认框就是安全网关那个（带风险徽标、连接、执行语句），
+   * 后果说明放在 note 里，不再叠加一层 antd 业务确认。
+   */
+  const confirmDangerous = async (opts: {
+    title: string;
+    actionLabel: string;
+    sql: string;
+    note: string;
+    okText: string;
+  }): Promise<boolean> =>
+    askSafetyConfirm({
+      kind: "confirm",
+      title: opts.title,
+      actionLabel: opts.actionLabel,
+      risk: "high",
+      connId,
+      connName: conn?.name,
+      detail: opts.sql,
+      detailLabel: "执行语句",
+      note: opts.note,
+      danger: true,
+      okText: opts.okText,
+    });
+
+  const confirmClear = async (schema: string, table: string) => {
+    const sql = isClickHouse
+      ? `TRUNCATE TABLE ${qn(schema, table)}`
+      : `DELETE FROM ${qn(schema, table)}`;
+    const ok = await confirmDangerous({
       title: `清空表「${table}」`,
-      content: isClickHouse
+      actionLabel: "清空表",
+      sql,
+      note: isClickHouse
         ? "将通过 TRUNCATE TABLE 清空所有数据（保留表结构），此操作不可恢复。"
         : "将删除所有数据行（保留表结构、自增计数器与触发器，事务内可回滚）。",
       okText: "清空",
-      okButtonProps: { danger: true },
-      onOk: async () => {
-        try {
-          if (isClickHouse) {
-            await execDatabase(connId, `TRUNCATE TABLE ${qn(schema, table)}`);
-            message.success("已清空");
-          } else {
-            const res = await execDatabase(connId, `DELETE FROM ${qn(schema, table)}`);
-            message.success(`已清空 ${res.affected} 行`);
-          }
-          onChanged?.(refreshScope());
-        } catch {
-          message.error("清空失败");
-        }
-      },
     });
+    if (!ok) return;
+    try {
+      const res = await execPreConfirmed(connId, sql, conn?.database);
+      message.success(res.affected ? `已清空 ${res.affected} 行` : "已清空");
+      onChanged?.(refreshScope());
+    } catch (e) {
+      toastError("清空失败", e);
+    }
   };
 
-  const confirmTruncate = (schema: string, table: string) => {
-    modal.confirm({
+  const confirmTruncate = async (schema: string, table: string) => {
+    const sql = `TRUNCATE TABLE ${qn(schema, table)}`;
+    const ok = await confirmDangerous({
       title: `截断表「${table}」`,
-      content: "将清空所有数据并重置自增，此操作不可恢复。",
+      actionLabel: "截断表",
+      sql,
+      note: "将清空所有数据并重置自增，此操作不可恢复。",
       okText: "截断",
-      okButtonProps: { danger: true },
-      onOk: async () => {
-        try {
-          await execDatabase(connId, `TRUNCATE TABLE ${qn(schema, table)}`);
-          message.success("已截断");
-          onChanged?.(refreshScope());
-        } catch {
-          message.error("截断失败");
-        }
-      },
     });
+    if (!ok) return;
+    try {
+      await execPreConfirmed(connId, sql, conn?.database);
+      message.success("已截断");
+      onChanged?.(refreshScope());
+    } catch (e) {
+      toastError("截断失败", e);
+    }
   };
 
-  const confirmDrop = (schema: string, table: string) => {
-    modal.confirm({
+  const confirmDrop = async (schema: string, table: string) => {
+    const sql = `DROP TABLE ${qn(schema, table)}`;
+    const ok = await confirmDangerous({
       title: `删除表「${table}」`,
-      content: "表结构和数据都将被删除，此操作不可恢复。",
+      actionLabel: "删除表",
+      sql,
+      note: "表结构和数据都将被删除，此操作不可恢复。",
       okText: "删除",
-      okButtonProps: { danger: true },
-      onOk: async () => {
-        try {
-          await execDatabase(connId, `DROP TABLE ${qn(schema, table)}`);
-          message.success("已删除");
-          onChanged?.(refreshScope());
-        } catch {
-          message.error("删除失败");
-        }
-      },
     });
+    if (!ok) return;
+    try {
+      await execPreConfirmed(connId, sql, conn?.database);
+      message.success("已删除");
+      onChanged?.(refreshScope());
+    } catch (e) {
+      toastError("删除失败", e);
+    }
   };
 
   const doRename = async () => {
@@ -435,12 +463,15 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
           { key: "ddl", label: "查看建表语句", icon: <FileCode className="h-3.5 w-3.5" /> },
           { type: "divider" as const },
           { key: "copyName", label: "复制表名", icon: <Copy className="h-3.5 w-3.5" /> },
-          { key: "copySelect", label: "复制为 SELECT", icon: <Copy className="h-3.5 w-3.5" /> },
           {
-            key: "copyInsert",
-            label: "复制为 INSERT",
-            icon: <ClipboardPaste className="h-3.5 w-3.5" />,
-            disabled: !capQuery,
+            key: "copyAs",
+            label: "复制为",
+            icon: <Copy className="h-3.5 w-3.5" />,
+            children: [
+              { key: "copySelect", label: "SELECT" },
+              { key: "copyInsert", label: "INSERT", disabled: !capQuery },
+              { key: "updateTpl", label: "UPDATE 模板" },
+            ],
           },
           { type: "divider" as const },
           { key: "rename", label: "重命名表", icon: <Pencil className="h-3.5 w-3.5" />, disabled: !capDDL },
@@ -469,11 +500,15 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
               ]
             : []),
           { type: "divider" as const },
-          { key: "exportCsv", label: "导出为 CSV", icon: <Download className="h-3.5 w-3.5" /> },
-          { key: "updateTpl", label: "生成 UPDATE 模板", icon: <FileCode className="h-3.5 w-3.5" /> },
           ...(isPg
             ? [{ key: "indexUsage", label: "索引使用情况", icon: <Zap className="h-3.5 w-3.5" /> }]
             : []),
+          {
+            key: "ioGroup",
+            label: "导入/导出",
+            icon: <Download className="h-3.5 w-3.5" />,
+            children: [{ key: "exportCsv", label: "导出为 CSV" }],
+          },
           ...(ops.length
             ? [
                 {

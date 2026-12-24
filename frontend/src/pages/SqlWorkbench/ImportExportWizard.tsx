@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { App, Modal, Input, InputNumber, Select, Button, Checkbox, Radio, Segmented, Alert, Tag, Progress } from "antd";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { App, Modal, Input, InputNumber, Select, Button, Checkbox, Radio, Segmented, Alert, Progress, Table } from "antd";
+import { FileCode, Search, Upload, X } from "lucide-react";
 import { toastError } from "../../lib/toast";
 import { revealFile, isDesktopShell } from "../../lib/nativeExport";
 import {
@@ -41,6 +42,187 @@ import type { ImportPlan, ParsedDataset } from "./dataImport";
 
 export type TransferMode = "dump" | "exportData" | "runSql" | "importData";
 
+function fmtFileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+/**
+ * 文件选择行。
+ *
+ * 原生 `<input type="file">` 那条「选择文件 未选择文件」是浏览器自带样式，
+ * 各平台都不一样，和弹窗里其它控件也不搭；选中后原来的药丸 Tag 加一串散文字
+ * 更容易挤成两行。这里统一成「按钮 + 已选文件卡片」：卡片里左侧图标、中间文件名
+ * （过长省略、悬停看全名）、右侧大小，下面一行说明，右上一个移除按钮。
+ */
+function FilePickField({
+  accept,
+  fileName,
+  fileMeta,
+  extra,
+  hint,
+  disabled,
+  onPick,
+  onClear,
+}: {
+  accept: string;
+  fileName?: string;
+  fileMeta?: string;
+  extra?: ReactNode;
+  hint?: string;
+  disabled?: boolean;
+  onPick: (f: File) => void;
+  onClear?: () => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  return (
+    <div className="space-y-2">
+      <input
+        ref={ref}
+        type="file"
+        accept={accept}
+        disabled={disabled}
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onPick(f);
+          // 清空 value，否则再次选同一个文件不触发 onChange
+          e.target.value = "";
+        }}
+      />
+      {fileName ? (
+        <div className="rounded-lg border border-line bg-surface-2 px-3 py-2">
+          <div className="flex items-center gap-2">
+            <FileCode className="h-4 w-4 shrink-0 text-primary" />
+            <span className="min-w-0 flex-1 truncate text-sm text-content" title={fileName}>
+              {fileName}
+            </span>
+            {fileMeta && (
+              <span className="shrink-0 text-xs tabular-nums text-content-faint">{fileMeta}</span>
+            )}
+            {onClear && (
+              <Button
+                type="text"
+                size="small"
+                title="移除该文件"
+                className="shrink-0"
+                icon={<X className="h-3.5 w-3.5" />}
+                disabled={disabled}
+                onClick={onClear}
+              />
+            )}
+          </div>
+          {extra && <div className="mt-0.5 pl-6 text-xs text-content-faint">{extra}</div>}
+        </div>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="small"
+          icon={<Upload className="h-3.5 w-3.5" />}
+          disabled={disabled}
+          onClick={() => ref.current?.click()}
+        >
+          {fileName ? "重新选择" : "选择文件"}
+        </Button>
+        {!fileName && hint && <span className="text-xs text-content-faint">{hint}</span>}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 「指定表」的挑表控件。
+ *
+ * 没用多选下拉：库里几十上百张表时，在下拉里翻找、确认已经选了哪些都要反复展开，
+ * 也看不到行数这种能帮忙判断导出量的信息。换成带勾选的表格，顶部搜索 + 已选计数 +
+ * 全选/清空，表多时一屏能扫完。
+ * 也没用穿梭框：左右两栏在表多时要滚两遍，找一张表反而更累。
+ */
+function TablePicker({
+  tables,
+  value,
+  onChange,
+  loading,
+}: {
+  tables: TableMeta[];
+  value: string[];
+  onChange: (v: string[]) => void;
+  loading?: boolean;
+}) {
+  const [kw, setKw] = useState("");
+  const filtered = useMemo(() => {
+    const q = kw.trim().toLowerCase();
+    if (!q) return tables;
+    return tables.filter(
+      (t) => t.name.toLowerCase().includes(q) || (t.schema ?? "").toLowerCase().includes(q)
+    );
+  }, [tables, kw]);
+  // 多模式（PG / 达梦）时模式名才有区分意义，单库就不占一列了
+  const multiSchema = useMemo(
+    () => new Set(tables.map((t) => t.schema).filter(Boolean)).size > 1,
+    [tables]
+  );
+
+  return (
+    <div className="rounded-lg border border-line bg-surface">
+      <div className="flex items-center gap-2 border-b border-line px-2 py-1.5">
+        <Input
+          size="small"
+          allowClear
+          value={kw}
+          onChange={(e) => setKw(e.target.value)}
+          placeholder="搜索表名 / 模式"
+          prefix={<Search className="h-3.5 w-3.5 text-content-faint" />}
+          className="flex-1"
+        />
+        <span className="shrink-0 text-xs text-content-faint">
+          已选 {value.length} / {tables.length}
+        </span>
+        <Button
+          size="small"
+          type="link"
+          disabled={!filtered.length}
+          onClick={() => onChange(Array.from(new Set([...value, ...filtered.map((t) => t.name)])))}
+        >
+          全选
+        </Button>
+        <Button size="small" type="link" disabled={!value.length} onClick={() => onChange([])}>
+          清空
+        </Button>
+      </div>
+      <Table<TableMeta>
+        size="small"
+        rowKey="name"
+        loading={loading}
+        dataSource={filtered}
+        pagination={false}
+        scroll={{ y: 208 }}
+        locale={{ emptyText: loading ? "加载中…" : "没有匹配的表" }}
+        rowSelection={{
+          selectedRowKeys: value,
+          onChange: (keys) => onChange(keys.map(String)),
+          // 搜索过滤后已选项不会从集合里掉出去
+          preserveSelectedRowKeys: true,
+        }}
+        columns={[
+          { title: "表名", dataIndex: "name", ellipsis: true },
+          ...(multiSchema
+            ? [{ title: "模式", dataIndex: "schema", width: 120, ellipsis: true }]
+            : []),
+          {
+            title: "行数",
+            dataIndex: "rows",
+            width: 88,
+            align: "right" as const,
+            render: (v?: number) => (typeof v === "number" ? v.toLocaleString() : "—"),
+          },
+        ]}
+      />
+    </div>
+  );
+}
+
 interface Props {
   open: boolean;
   onClose: () => void;
@@ -67,7 +249,10 @@ export default function ImportExportWizard({
 }: Props) {
   const { message } = App.useApp();
 
-  const [mode, setMode] = useState<TransferMode>(initialMode ?? "dump");
+  // 模式完全由入口决定：顶部导航的「导入 / 导出」、右键的「导入 ▸ / 导出 ▸」
+  // 各自带着 initialMode 进来。弹窗内不再提供跨类切换——
+  // 之前的 Segmented 会在「导入」弹窗里露出「导出表数据」，两个方向混在一个窗里。
+  const [mode, setMode] = useState<TransferMode>(initialMode ?? "exportData");
   const [dbs, setDbs] = useState<string[]>([]);
   const [database, setDatabase] = useState(db);
   const [schema, setSchema] = useState(defaultSchema ?? "");
@@ -137,7 +322,7 @@ export default function ImportExportWizard({
   /* ---------------- 打开时初始化 ---------------- */
   useEffect(() => {
     if (!open) return;
-    setMode(initialMode ?? "dump");
+    setMode(initialMode ?? "exportData");
     setDatabase(db || "");
     setSchema(defaultSchema ?? "");
     setSelected(defaultTable ? [defaultTable] : []);
@@ -551,27 +736,25 @@ export default function ImportExportWizard({
       "CSV / zip / JSON / XML / Excel 导入：一个文件里的多张表会逐个列出来，各自的 sheet 名或清单表名自动匹配目标表，列名自动映射。",
   };
 
+  const modalTitle =
+    mode === "dump"
+      ? "转储 SQL 文件"
+      : mode === "runSql"
+        ? "运行 SQL 文件"
+        : mode === "importData"
+          ? "导入数据"
+          : "导出数据";
+
   return (
     <Modal
       open={open}
-      title="导入 / 导出"
+      title={modalTitle}
       onCancel={onClose}
       footer={null}
       destroyOnHidden
       width={720}
     >
       <div className="space-y-3 pt-1">
-        <Segmented<TransferMode>
-          block
-          value={mode}
-          onChange={(v) => setMode(v)}
-          options={[
-            { label: "转储 SQL 文件", value: "dump" },
-            { label: "导出表数据", value: "exportData" },
-            { label: "运行 SQL 文件", value: "runSql" },
-            { label: "导入表数据", value: "importData" },
-          ]}
-        />
         <p className="text-xs text-content-faint">{modeHint[mode]}</p>
 
         {/* 库 / 模式：所有模式共用 */}
@@ -624,17 +807,11 @@ export default function ImportExportWizard({
                   <Radio value="pick">指定表</Radio>
                 </Radio.Group>
                 {scope === "pick" && (
-                  <Select
-                    mode="multiple"
-                    showSearch
-                    loading={loading}
+                  <TablePicker
+                    tables={schemaTables}
                     value={selected}
                     onChange={setSelected}
-                    placeholder="选择要导出的表（可多选）"
-                    style={{ width: "100%" }}
-                    optionFilterProp="label"
-                    maxTagCount="responsive"
-                    options={targetTableList}
+                    loading={loading}
                   />
                 )}
               </div>
@@ -737,17 +914,11 @@ export default function ImportExportWizard({
                   <Radio value="pick">指定表</Radio>
                 </Radio.Group>
                 {scope === "pick" && (
-                  <Select
-                    mode="multiple"
-                    showSearch
-                    loading={loading}
+                  <TablePicker
+                    tables={schemaTables}
                     value={selected}
                     onChange={setSelected}
-                    placeholder="选择要导出的表（可多选）"
-                    style={{ width: "100%" }}
-                    optionFilterProp="label"
-                    maxTagCount="responsive"
-                    options={targetTableList}
+                    loading={loading}
                   />
                 )}
               </div>
@@ -825,36 +996,31 @@ export default function ImportExportWizard({
         {/* 3. 运行 SQL 文件 */}
         {mode === "runSql" && (
           <>
-            <div className="flex items-center gap-2">
-              <span className="w-14 shrink-0 whitespace-nowrap text-sm text-content-secondary">脚本</span>
-              <input
-                type="file"
-                accept=".sql,.txt"
-                disabled={busy}
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void pickSqlFile(f);
-                  e.target.value = "";
-                }}
-                className="block w-full cursor-pointer rounded-lg border border-line bg-surface px-3 py-2 text-sm text-content file:mr-3 file:cursor-pointer file:rounded file:border-0 file:bg-primary file:px-3 file:py-1 file:text-white"
-              />
-            </div>
-            {sqlFile && (
-              <div className="flex flex-wrap items-center gap-2 text-xs text-content-secondary">
-                <Tag color="blue">{sqlFile.name}</Tag>
-                <span>
-                  {sqlFile.size > 1024 * 1024
-                    ? `${(sqlFile.size / 1024 / 1024).toFixed(1)} MB`
-                    : `${(sqlFile.size / 1024).toFixed(1)} KB`}
-                </span>
-                <span>·</span>
-                {sqlFile.stmts ? (
-                  <span>切分出 {sqlFile.stmts.length} 条语句</span>
-                ) : (
-                  <span>大文件流式上传，由引擎边收边执行</span>
-                )}
+            <div className="flex items-start gap-2">
+              <span className="mt-1.5 w-14 shrink-0 whitespace-nowrap text-sm text-content-secondary">脚本</span>
+              <div className="min-w-0 flex-1">
+                <FilePickField
+                  accept=".sql,.txt"
+                  disabled={busy}
+                  fileName={sqlFile?.name}
+                  fileMeta={sqlFile ? fmtFileSize(sqlFile.size) : undefined}
+                  extra={
+                    sqlFile
+                      ? sqlFile.stmts
+                        ? `已切分出 ${sqlFile.stmts.length} 条语句，可在下方按需合并`
+                        : "文件较大，改为流式上传，由引擎边收边执行"
+                      : undefined
+                  }
+                  hint="支持 .sql / .txt；超过 8 MB 会自动改为流式上传"
+                  onPick={(f) => void pickSqlFile(f)}
+                  onClear={() => {
+                    setSqlFile(null);
+                    setSqlResult(null);
+                    setSentPct(0);
+                  }}
+                />
               </div>
-            )}
+            </div>
             <div className="flex items-center gap-2">
               <span className="w-14 shrink-0 whitespace-nowrap text-sm text-content-secondary">合并</span>
               <InputNumber
@@ -938,36 +1104,33 @@ export default function ImportExportWizard({
         {/* 4. 导入表数据 */}
         {mode === "importData" && (
           <>
-            <div className="flex items-center gap-2">
-              <span className="w-14 shrink-0 whitespace-nowrap text-sm text-content-secondary">文件</span>
-              <input
-                type="file"
-                accept=".csv,.json,.xml,.xlsx,.xls,.zip"
-                disabled={busy}
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void pickDataFile(f);
-                  e.target.value = "";
-                }}
-                className="block w-full cursor-pointer rounded-lg border border-line bg-surface px-3 py-2 text-sm text-content file:mr-3 file:cursor-pointer file:rounded file:border-0 file:bg-primary file:px-3 file:py-1 file:text-white"
-              />
-            </div>
-            {datasets && datasets.length > 0 && (
-              <div className="rounded-lg border border-line bg-surface-2 p-3 text-xs text-content-secondary">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Tag color="blue">{fileName}</Tag>
-                  <span>
-                    {datasets.length > 1 ? `${datasets.length} 张表 · ` : ""}共{" "}
-                    {datasets.reduce((s, d) => s + d.rows.rows.length, 0).toLocaleString()} 行
-                  </span>
-                </div>
-                {datasets.length > 1 && (
-                  <p className="mt-1 text-content-faint">
-                    多表文件已按清单 / sheet 名自动匹配目标表，可逐个改成别的表再导入。
-                  </p>
-                )}
+            <div className="flex items-start gap-2">
+              <span className="mt-1.5 w-14 shrink-0 whitespace-nowrap text-sm text-content-secondary">文件</span>
+              <div className="min-w-0 flex-1">
+                <FilePickField
+                  accept=".csv,.json,.xml,.xlsx,.xls,.zip"
+                  disabled={busy}
+                  fileName={fileName || undefined}
+                  extra={
+                    datasets && datasets.length > 0
+                      ? `${datasets.length > 1 ? `${datasets.length} 张表 · ` : ""}共 ${datasets
+                          .reduce((s, d) => s + d.rows.rows.length, 0)
+                          .toLocaleString()} 行${
+                          datasets.length > 1 ? "，已按清单 / sheet 名匹配目标表" : ""
+                        }`
+                      : undefined
+                  }
+                  hint="支持 CSV / JSON / XML / Excel / zip，多表文件按 sheet 或清单拆表"
+                  onPick={(f) => void pickDataFile(f)}
+                  onClear={() => {
+                    setDatasets(null);
+                    setFileName("");
+                    setTargets([]);
+                    setImportResult(null);
+                  }}
+                />
               </div>
-            )}
+            </div>
             {datasets && datasets.length > 0 && (
               <div className="max-h-64 overflow-auto rounded-lg border border-line">
                 <table className="w-full text-xs">

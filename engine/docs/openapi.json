@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Omni Console 引擎 API",
-    "version": "0.8.0",
+    "version": "0.9.0",
     "description": "统一数据库与中间件运维控制台的 Go 核心引擎接口契约。\n部署模式只有两种：单机（standalone，桌面端与 Web 自托管都在此列）与集群（cluster），\n两者共用同一套路由，形态差异只在「是否需要登录」：cluster 模式所有 /api 路由需要\nBearer Token，standalone 模式不鉴权（本机或单用户信任）。\n\n## 结果集协议\nSQL 查询有两种取数方式：\n\n1. 一次性取回：`POST /api/database/{id}/query`，适合小结果集与元数据浏览。\n2. 流式取数（推荐）：`POST /api/database/{id}/query/stream` 开局拿到 `queryId` + 首块，\n   再用 `GET /api/database/{id}/query/{queryId}?max=500` 增量拉取，直到 `done=true`；\n   不再需要剩余数据时调用 `DELETE` 主动释放连接。\n\n流式会话由引擎持有游标，空闲超过 3 分钟自动回收，单会话累计行数上限 50 万行。\n\n## 鉴权与权限\n`standalone` 模式不校验登录；`cluster` 模式除 `GET /healthz`、`POST /api/auth/login`、\n`GET /api/auth/mode` 外均要求 `Authorization: Bearer <token>`，未登录返回 401。token 为服务端\n随机会话令牌（不是 JWT），默认 30 天有效并在临近过期时滑动续期，落库后重启仍有效；登出或改密后失效。\n\n`cluster` 模式按当前会话用户在服务端记录的角色鉴权：`admin` 可访问全部管理与数据 API；`user` 仅可\n`GET /api/auth/me`、`POST /api/auth/logout`、`POST /api/auth/password` 以及自己的\n`GET/PUT/DELETE /api/preferences`，其余接口返回 403。WebSocket 与下载等无法设置请求头的客户端\n也可用 `?token=` 传递同一个会话令牌（注意避免把带 token 的 URL 写入日志）。\n\n## 密钥与凭据\n集群模式必须在首次启动前显式配置 `OMNI_MASTER_KEY`（至少 32 字节、至少 8 种不同字符的高熵文本，\n例如 `openssl rand -base64 32`），未配置或过弱将拒绝启动；`standalone` 未配置时告警并沿用兼容密钥。\n连接密码、SSH 密码、SSL 私钥、HTTP 隧道密码及敏感 `extra` 键由 AES-256-GCM 加密落库，读取接口\n不回传明文，仅通过 `secretsSet` 提示已保存的字段；写入时留空或掩码占位符表示沿用，显式清除使用\n`clearSecrets`。\n",
     "contact": {
       "name": "Omni Console"

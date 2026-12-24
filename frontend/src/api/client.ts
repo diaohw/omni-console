@@ -9,6 +9,11 @@ declare module "axios" {
      * 置为 true 时，失败/超时不会计入全局引擎可用性判定。
      */
     skipEngineFailure?: boolean;
+    /**
+     * 业务层已经用统一确认框问过用户了（高危表操作等）。
+     * 服务端若仍返回 428，直接兑换一次性令牌重放，不再弹第二道确认。
+     */
+    omniPreConfirmed?: boolean;
   }
 }
 

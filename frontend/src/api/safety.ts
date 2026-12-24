@@ -1,4 +1,6 @@
 import type { AxiosInstance, InternalAxiosRequestConfig } from "axios";
+import { askSafetyConfirm } from "../lib/safetyConfirm";
+import { useConnectionStore } from "../stores/connectionStore";
 
 /**
  * 写入安全网关的前端配合层：
@@ -67,13 +69,19 @@ export function listActiveUnlocks(): Array<{ connId: string; expiresAt: number }
   return out;
 }
 
-/** 从接口 URL 提取连接 ID：/api/{database|redis|mongo|es|influxdb|kafka|rabbitmq|rocketmq|mqtt|zk|ssh}/{id}/... */
+/**
+ * 从接口 URL 提取连接 ID。
+ *
+ * 要同时兼容两种形态，否则二次确认会失效：
+ *  - 网关绝对路径：http://127.0.0.1:18000/api/database/{id}/...
+ *  - axios 实例内的相对路径：/database/{id}/...（baseURL 单独配置，config.url 里没有 /api）
+ */
 export function extractConnId(url?: string): string | undefined {
   if (!url) return undefined;
+  const types = "(?:database|redis|mongo|es|influxdb|kafka|rabbitmq|rocketmq|mqtt|zk|ssh)";
   const m =
-    /\/api\/(?:database|redis|mongo|es|influxdb|kafka|rabbitmq|rocketmq|mqtt|zk|ssh)\/([^/?#]+)/.exec(
-      url
-    );
+    new RegExp(`(?:^|/)api/${types}/([^/?#]+)`).exec(url) ??
+    new RegExp(`^/${types}/([^/?#]+)`).exec(url);
   return m ? decodeURIComponent(m[1]) : undefined;
 }
 
@@ -126,10 +134,24 @@ function describeConfig(config: InternalAxiosRequestConfig): string {
     const obj = JSON.parse(raw);
     if (typeof obj?.sql === "string") return obj.sql.slice(0, 600);
     if (Array.isArray(obj?.statements)) return `DDL statements: ${obj.statements.length}`;
+    // 表级接口（维护 / 清空 / 截断 / 重命名等）参数是 {schema, table, op}
+    if (typeof obj?.table === "string") {
+      const target = obj.schema ? `${obj.schema}.${obj.table}` : obj.table;
+      return obj.op ? `目标表：${target}\n操作：${obj.op}` : `目标表：${target}`;
+    }
   } catch {
     /* keep raw */
   }
   return raw.slice(0, 600);
+}
+
+/** 连接名：确认框里显示名字比一串哈希 ID 好认，取不到时退回 ID。 */
+function connNameOf(connId: string): string | undefined {
+  try {
+    return useConnectionStore.getState().connections.find((c) => c.id === connId)?.name;
+  } catch {
+    return undefined;
+  }
 }
 
 export function setupSafetyInterceptor(http: AxiosInstance) {
@@ -162,12 +184,16 @@ export function setupSafetyInterceptor(http: AxiosInstance) {
       const connId = effectiveConnId(config, pathConnId);
 
       if (status === 403 && data.code === "READONLY_CONN") {
-        const ok =
-          typeof window !== "undefined" &&
-          window.confirm(
-            "当前连接处于只读模式，禁止执行写操作。\n\n" +
-              "是否临时解锁 60 秒以执行本次操作？解锁仅对当前连接生效，到期自动恢复，可在工具栏手动重新锁定。"
-          );
+        const ok = await askSafetyConfirm({
+          kind: "unlock",
+          title: "只读连接需要临时解锁",
+          connId,
+          connName: connNameOf(connId),
+          detail: describeConfig(config),
+          danger: false,
+          okText: "解锁 60 秒并执行",
+          note: "解锁仅对当前连接生效，60 秒后自动恢复，可在工具栏手动重新锁定。",
+        });
         if (!ok) {
           error.response.data = {
             ...data,
@@ -187,17 +213,25 @@ export function setupSafetyInterceptor(http: AxiosInstance) {
       }
 
       if (status === 428 && data.code === "CONFIRM_REQUIRED" && data.challengeId) {
-        const lines = [
-          data.production ? "【生产环境写操作确认】" : "【高危写操作确认】",
-          data.error ? String(data.error) : "",
-          `动作：${data.action ?? "-"}`,
-          `风险级别：${data.risk ?? "-"}${data.reason ? `（${data.reason}）` : ""}`,
-          `连接：${connId}`,
-          describeConfig(config) ? `内容：\n${describeConfig(config)}` : "",
-          "",
-          "本次确认仅对这一次操作有效，确认后立即执行。是否继续？",
-        ].filter(Boolean);
-        const ok = typeof window !== "undefined" && window.confirm(lines.join("\n"));
+        // 业务层（表右键的删除/清空/截断等）已经用同一个确认框问过了，
+        // 这里不再弹第二道，只把服务端要求的一次性令牌兑换掉。
+        const preConfirmed = config.omniPreConfirmed === true;
+        const ok = preConfirmed
+          ? true
+          : await askSafetyConfirm({
+              kind: "confirm",
+              title: data.production ? "生产环境写操作确认" : "确认执行写操作",
+              action: typeof data.action === "string" ? data.action : undefined,
+              risk: typeof data.risk === "string" ? data.risk : undefined,
+              reason: typeof data.reason === "string" ? data.reason : undefined,
+              production: !!data.production,
+              connId,
+              connName: connNameOf(connId),
+              detail: describeConfig(config),
+              danger: !!data.production || data.risk === "high",
+              okText: "确认执行",
+              note: "本次确认仅对这一次操作有效，确认后立即执行。",
+            });
         if (!ok) {
           error.response.data = { ...data, error: "已取消写操作（未通过二次确认）" };
           return Promise.reject(error);

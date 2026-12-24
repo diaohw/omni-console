@@ -39,7 +39,7 @@ func (h *DatabaseHandler) maintainTable(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if h.denyWriteAction(w, r, cfg, "maintain_table", "high") {
+	if h.denyWriteAction(w, r, cfg, "maintain_table", "medium") {
 		return
 	}
 	var req maintainReq

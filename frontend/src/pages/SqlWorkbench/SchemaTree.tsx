@@ -28,8 +28,7 @@ import {
   Terminal,
   RefreshCw,
   Info,
-  Download,
-  Upload,
+  FileInput,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { App, Dropdown, Input, Modal } from "antd";
@@ -792,11 +791,20 @@ export default function SchemaTree({
         : []),
       { type: "divider" as const },
       { key: "props", label: "库属性", icon: <Info className="h-3.5 w-3.5" /> },
-      // 与 Navicat 对齐：库级「转储 SQL 文件 / 运行 SQL 文件 / 导入数据」
-      { key: "dump", label: "转储 SQL 文件", icon: <Download className="h-3.5 w-3.5" /> },
-      { key: "runSql", label: "运行 SQL 文件", icon: <Upload className="h-3.5 w-3.5" /> },
-      { key: "importData", label: "导入数据…", icon: <Upload className="h-3.5 w-3.5" /> },
-      { key: "exportDdl", label: "导出库结构 SQL", icon: <Download className="h-3.5 w-3.5" /> },
+      // 导入 / 导出收进同一个二级菜单，避免主菜单里出现两组「数据进出」入口。
+      // 运行 SQL 文件在导入侧；转储、导出库结构在导出侧，中间用分隔线区分。
+      {
+        key: "importExport",
+        label: "导入/导出",
+        icon: <FileInput className="h-3.5 w-3.5" />,
+        children: [
+          { key: "importData", label: "导入数据…" },
+          { key: "runSql", label: "运行 SQL 文件…" },
+          { type: "divider" as const },
+          { key: "dump", label: "转储 SQL 文件…" },
+          { key: "exportDdl", label: "导出库结构 SQL…" },
+        ],
+      },
       { key: "refresh", label: "刷新", icon: <RefreshCw className="h-3.5 w-3.5" /> },
       { type: "divider" as const },
       { key: "copyName", label: "复制库名", icon: <Copy className="h-3.5 w-3.5" /> },

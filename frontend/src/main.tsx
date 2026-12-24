@@ -9,6 +9,7 @@ import App from "./App";
 import ErrorBoundary from "./components/ErrorBoundary";
 import EngineGate from "./components/layout/EngineGate";
 import ToastBridge from "./components/ToastBridge";
+import SafetyConfirmBridge from "./components/SafetyConfirmBridge";
 import { queryClient } from "./api/queryClient";
 import { useThemeStore } from "./stores/themeStore";
 import { ensureEditorKernel } from "./lib/editorKernel";
@@ -52,6 +53,7 @@ function Root() {
     <ConfigProvider locale={zhCN} theme={buildAntdTheme(active)}>
       <AntApp>
         <ToastBridge />
+        <SafetyConfirmBridge />
         <QueryClientProvider client={queryClient}>
           <ErrorBoundary>
             <BrowserRouter>
