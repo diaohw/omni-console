@@ -3,8 +3,12 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"reflect"
+	"strings"
+	"sync"
 
 	"omni-console/engine/internal/conn"
 )
@@ -12,16 +16,22 @@ import (
 // Handler 连接管理 HTTP API。
 type Handler struct {
 	conns *conn.Service
+
+	// 首页状态灯用的探测缓存，见 conn_health.go
+	healthMu sync.Mutex
+	health   map[string]connHealthEntry
 }
 
 // NewHandler 构造连接管理 Handler。
 func NewHandler(conns *conn.Service) *Handler {
-	return &Handler{conns: conns}
+	return &Handler{conns: conns, health: map[string]connHealthEntry{}}
 }
 
 // Register 注册连接管理相关路由（Go 1.22 方法+路径模式）。
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/connections", h.list)
+	// 注意顺序无关：Go 1.22 的路由里字面量段比 {id} 通配更具体，会优先匹配
+	mux.HandleFunc("GET /api/connections/health", h.connectionsHealth)
 	mux.HandleFunc("GET /api/connections/{id}", h.get)
 	mux.HandleFunc("POST /api/connections", h.create)
 	mux.HandleFunc("PUT /api/connections/{id}", h.update)
@@ -82,14 +92,17 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	h.forgetHealth(cfg.ID)
 	writeJSON(w, http.StatusOK, cfg.Masked())
 }
 
 func (h *Handler) delete(w http.ResponseWriter, r *http.Request) {
-	if err := h.conns.Delete(r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	if err := h.conns.Delete(id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	h.forgetHealth(id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -193,4 +206,41 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+// dbMetaErr 处理「按库抓元数据」时的失败。
+//
+// 库名来自请求参数，连不上多半是库不存在或账号没权限；驱动原文里带着
+// 用户名、主机端口和 FATAL 语句，不适合直接回给前端。这类错误统一转成
+// 400 + 可读提示，原始错误只进服务端日志。
+func dbMetaErr(w http.ResponseWriter, op, db string, err error) {
+	if db != "" && isDBConnectErr(err) {
+		log.Printf("[api] %s 连接库 %q 失败: %v", op, db, err)
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("无法连接到库 %q：库名可能不存在，或当前账号没有权限", db))
+		return
+	}
+	writeErr(w, http.StatusInternalServerError, err)
+}
+
+// isDBConnectErr 判断是否为「连不上目标库」类错误（各驱动措辞不同）。
+func isDBConnectErr(err error) bool {
+	s := strings.ToLower(err.Error())
+	for _, k := range []string{
+		"does not exist",        // PG / MySQL
+		"unknown database",      // MySQL
+		"invalid database",      // 通用
+		"invalid catalog",       // PG
+		"3d000",                 // PG SQLSTATE: invalid_catalog_name
+		"1049",                  // MySQL errno: unknown database
+		"failed to connect",     // 各驱动
+		"connection refused",    // 网络
+		"no such host",          // DNS
+		"database not found",    // 达梦 / ClickHouse
+		"unknown catalog",       // 通用
+	} {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
 }

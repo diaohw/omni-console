@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { App, Dropdown, Input, Modal, Spin } from "antd";
+import { getConnDb } from "../../lib/currentDb";
 import { useSettingsStore } from "../../stores/settingsStore";
 import {
   ArrowLeftRight,
@@ -68,7 +69,7 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
   const capDataTransfer = useCapability(conn?.type, "dataTransfer");
 
   // 操作后刷新：用「当前库」而不是 schema（PostgreSQL 的 schema 与库不同）
-  const refreshScope = () => localStorage.getItem("omni.currentDb") || "";
+  const refreshScope = () => getConnDb(connId || "") || conn?.database || "";
   const [ddl, setDdl] = useState({ open: false, label: "建表语句", title: "", content: "" });
   const [renameDlg, setRenameDlg] = useState(emptyDlg);
   const [copyDlg, setCopyDlg] = useState(emptyDlg);

@@ -78,7 +78,9 @@ export default function MongoPage() {
   const { message } = App.useApp();
   const editorDark = useThemeStore((s) => s.dark);
   const { connId } = useParams<{ connId: string }>();
-  const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
+  // 早退下沉到 hooks 之后后，此处不再有 TS 窄化；hook/函数区统一用非空别名，行为与原先 connId || "" 一致
+  const cid = connId ?? "";
+  const conn = useConnectionStore((s) => s.connections.find((c) => c.id === cid));
   const [databases, setDatabases] = useState<string[]>([]);
   const [collections, setCollections] = useState<string[]>([]);
   /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
@@ -118,19 +120,19 @@ export default function MongoPage() {
   };
 
   const loadDbs = useCallback(() => {
-    if (!connId) return;
-    listMongoDatabases(connId)
+    if (!cid) return;
+    listMongoDatabases(cid)
       .then(setDatabases)
       .catch((e) => {
         if (isOfflineError(e)) setOffline(true);
         else toastError("加载数据库失败", e);
       });
-  }, [connId]);
+  }, [cid]);
 
   useEffect(() => {
     setOffline(false);
     loadDbs();
-  }, [connId, loadDbs]);
+  }, [cid, loadDbs]);
 
   const condFilter = useMemo(() => buildMongoFilter(rows, logic), [rows, logic]);
   const condFilterText = useMemo(() => JSON.stringify(condFilter), [condFilter]);
@@ -149,8 +151,8 @@ export default function MongoPage() {
       setLoading(true);
       // count 与 find 并发：总数用于页码/末页，count 失败用 -1 表示“不知道”
       Promise.all([
-        findDocuments(connId!, db, coll, filterText, nextLimit, nextSkip, sortOpt),
-        countDocuments(connId!, db, coll, filterText).catch(() => -1),
+        findDocuments(cid!, db, coll, filterText, nextLimit, nextSkip, sortOpt),
+        countDocuments(cid!, db, coll, filterText).catch(() => -1),
       ])
         .then(([d, n]) => {
           setDocs(d);
@@ -169,7 +171,7 @@ export default function MongoPage() {
           });
           try {
             sessionStorage.setItem(
-              condKey(connId!, db, coll),
+              condKey(cid!, db, coll),
               JSON.stringify({ rows: rows.filter((r) => r.field.trim()), logic })
             );
           } catch {
@@ -179,7 +181,7 @@ export default function MongoPage() {
         .catch((e) => toastError("查询失败", e))
         .finally(() => setLoading(false));
     },
-    [connId, limit, selectedDb, selectedColl, mode, condFilterText, filter, sort, rows, logic]
+    [cid, limit, selectedDb, selectedColl, mode, condFilterText, filter, sort, rows, logic]
   );
 
   // 切集合时把条件还原成这个集合上次用的
@@ -188,7 +190,7 @@ export default function MongoPage() {
     const tag = selectedDb && selectedColl ? `${selectedDb}/${selectedColl}` : "";
     if (!tag || tag === lastColl.current) return;
     lastColl.current = tag;
-    const saved = readCond(connId ?? "", selectedDb, selectedColl);
+    const saved = readCond(cid ?? "", selectedDb, selectedColl);
     const nextRows = saved?.rows.length ? saved.rows : [emptyCondRow()];
     const nextLogic = saved?.logic ?? "and";
     setRows(nextRows);
@@ -207,20 +209,7 @@ export default function MongoPage() {
         ? filter
         : JSON.stringify(buildMongoFilter(nextRows, nextLogic))
     );
-  }, [connId, selectedDb, selectedColl, limit, mode, filter, runFind]);
-
-  if (!connId || !conn) {
-    return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
-  }
-
-  if (offline) {
-    return (
-      <div className="flex h-full flex-col">
-        <ConnBar conn={conn} />
-        <ConnOffline onRetry={loadDbs} />
-      </div>
-    );
-  }
+  }, [cid, selectedDb, selectedColl, limit, mode, filter, runFind]);
 
   const ready = Boolean(selectedDb && selectedColl);
 
@@ -234,8 +223,23 @@ export default function MongoPage() {
         ? page + 1
         : page;
   const allColumns = useMemo(() => docColumns(docs), [docs]);
-  const colPrefKey = selectedDb && selectedColl ? `mongo.${connId}.${selectedDb}.${selectedColl}` : "";
+  const colPrefKey = selectedDb && selectedColl ? `mongo.${cid}.${selectedDb}.${selectedColl}` : "";
   const colChoice = useColumnChoice(colPrefKey, allColumns);
+
+  // 空态/离线态放在全部 hook 之后：conn 从 undefined 变可用时 hook 数量不能变，
+  // 否则 React 抛 #310（Rendered more hooks than during the previous render）整页白屏。
+  if (!connId || !conn) {
+    return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={loadDbs} />
+      </div>
+    );
+  }
   const goPage = (p: number) => {
     const target = Math.min(Math.max(1, p), pages);
     if (target === page) return;

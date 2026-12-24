@@ -5,8 +5,21 @@ import (
 	"log"
 	"net/http"
 
+	"omni-console/engine/internal/conn"
 	"omni-console/engine/internal/dialect"
 )
+
+// reqDB 返回本次请求实际要连的库名：显式 database 参数优先，其次连接配置里的库。
+// 只用于错误归因（判断是不是「连不上这个库」），不参与执行逻辑。
+func reqDB(r *http.Request, cfg *conn.ConnConfig) string {
+	if cfg == nil {
+		return r.URL.Query().Get("database")
+	}
+	if d := r.URL.Query().Get("database"); d != "" {
+		return d
+	}
+	return cfg.Database
+}
 
 func (h *DatabaseHandler) databases(w http.ResponseWriter, r *http.Request) {
 	cfg, err := h.conns.Get(r.PathValue("id"))
@@ -38,7 +51,7 @@ func (h *DatabaseHandler) schemas(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := h.exec.Schemas(r.Context(), cfg)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		dbMetaErr(w, "schemas", reqDB(r, cfg), err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -55,9 +68,16 @@ func (h *DatabaseHandler) tables(w http.ResponseWriter, r *http.Request) {
 		cfg.Schema = sc
 	}
 	schema := r.URL.Query().Get("schema")
-	list, err := h.exec.Tables(r.Context(), cfg, schema)
+	// 表清单的「库」有两个来源：SQL 工作台把库名放在 schema 里传（MySQL/达梦/
+	// ClickHouse 的库与模式同义），PostgreSQL 的库和模式是两层，显式给了 database
+	// 就以它为准。Executor.Tables 的第三个参数语义是「库」。
+	target := r.URL.Query().Get("database")
+	if target == "" {
+		target = schema
+	}
+	list, err := h.exec.Tables(r.Context(), cfg, target)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		dbMetaErr(w, "tables", target, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -81,7 +101,7 @@ func (h *DatabaseHandler) columns(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := h.exec.Columns(r.Context(), cfg, schema, table)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		dbMetaErr(w, "columns", reqDB(r, cfg), err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -99,7 +119,7 @@ func (h *DatabaseHandler) views(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := h.exec.Views(r.Context(), cfg, r.URL.Query().Get("schema"))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		dbMetaErr(w, "views", reqDB(r, cfg), err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -232,6 +252,10 @@ func (h *DatabaseHandler) tableDDL(w http.ResponseWriter, r *http.Request) {
 	}
 	schema := r.URL.Query().Get("schema")
 	table := r.URL.Query().Get("table")
+	if table == "" {
+		writeErr(w, http.StatusBadRequest, errMissingTable)
+		return
+	}
 	ddl, err := h.exec.TableDDL(r.Context(), cfg, schema, table)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)

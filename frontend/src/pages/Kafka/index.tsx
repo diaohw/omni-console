@@ -156,8 +156,10 @@ function fmtTime(ms: number): string {
 export default function KafkaPage() {
   const { message, modal } = App.useApp();
   const { connId } = useParams<{ connId: string }>();
+  // 早退下沉到 hooks 之后后，此处不再有 TS 窄化；hook/函数区统一用非空别名，行为与原先 connId || "" 一致
+  const cid = connId ?? "";
   const conn = useConnectionStore((s) =>
-    s.connections.find((c) => c.id === connId),
+    s.connections.find((c) => c.id === cid),
   );
   const [topics, setTopics] = useState<TopicInfo[]>([]);
   const [groups, setGroups] = useState<string[]>([]);
@@ -308,7 +310,7 @@ export default function KafkaPage() {
   const simLoopToken = useRef<{ stop: boolean } | null>(null);
 
   const load = () => {
-    if (!connId) return;
+    if (!cid) return;
     // 切换连接时先清空上一连接残留：只展示当前连接在册的活跃组/主题，
     // 不保留历史位点对应的 Dead 组或旧连接数据。
     setTopics([]);
@@ -329,10 +331,10 @@ export default function KafkaPage() {
     setMetaError("");
     setOffline(false);
     Promise.allSettled([
-      listTopics(connId),
-      listGroups(connId),
-      getCluster(connId),
-      listGroupMembers(connId),
+      listTopics(cid),
+      listGroups(cid),
+      getCluster(cid),
+      listGroupMembers(cid),
     ]).then(([t, g, c, m]) => {
       const errors: string[] = [];
       if (t.status === "fulfilled") {
@@ -368,7 +370,7 @@ export default function KafkaPage() {
         toastError("读取 Kafka 元数据失败", first?.reason);
       }
     });
-    getTopicStats(connId)
+    getTopicStats(cid)
       .then(setStats)
       .catch(() => setStats([]));
   };
@@ -376,13 +378,13 @@ export default function KafkaPage() {
   // 集群运维数据：健康的失败要提示，配置/ACL/日志目录大多受 broker 权限或
   // authorizer 开关影响，失败了只做静默降级，避免页签被三条错误淹没。
   const loadOps = () => {
-    if (!connId) return;
+    if (!cid) return;
     setOpsLoading(true);
     Promise.allSettled([
-      getClusterHealth(connId),
-      getBrokerConfigs(connId, []),
-      getLogDirs(connId),
-      getACLs(connId),
+      getClusterHealth(cid),
+      getBrokerConfigs(cid, []),
+      getLogDirs(cid),
+      getACLs(cid),
     ]).then(([h, bc, ld, ac]) => {
       if (h.status === "fulfilled") setHealth(h.value);
       else {
@@ -397,9 +399,9 @@ export default function KafkaPage() {
   };
 
   const loadSchema = () => {
-    if (!connId) return;
+    if (!cid) return;
     setSrLoading(true);
-    getSubjects(connId)
+    getSubjects(cid)
       .then((list) => {
         setSubjects(list);
         setSrError("");
@@ -412,11 +414,11 @@ export default function KafkaPage() {
   };
 
   const openSchema = (subject: string, version: string) => {
-    if (!connId) return;
+    if (!cid) return;
     setSrPick(subject);
     setSrVersion(version);
     setSrSchema(null);
-    getSubjectSchema(connId, subject, version || "latest")
+    getSubjectSchema(cid, subject, version || "latest")
       .then(setSrSchema)
       .catch((e) => toastError("读取 schema 失败", e));
   };
@@ -444,8 +446,8 @@ export default function KafkaPage() {
 
   /** 投递结束后把左栏「N 条」和消息列表拉一次，否则看着像没投进去 */
   const refreshAfterSim = (topics: string[]) => {
-    if (!connId) return;
-    getTopicStats(connId)
+    if (!cid) return;
+    getTopicStats(cid)
       .then(setStats)
       .catch(() => {});
     // 实时 tail 开着时不要主动拉历史：tail 自己会把新消息追加进来，
@@ -454,14 +456,14 @@ export default function KafkaPage() {
   };
 
   const runSim = () => {
-    if (!connId) return;
+    if (!cid) return;
     if (prodTopics.length === 0) {
       message.warning("先选至少一个主题");
       return;
     }
     const targets = [...prodTopics];
     setSimStarting(true);
-    startSim(connId, buildSimRequest(simForm.count))
+    startSim(cid, buildSimRequest(simForm.count))
       .then((job) => {
         setSimJob(job);
         message.success(
@@ -480,7 +482,7 @@ export default function KafkaPage() {
   // 循环发送：每轮投一个后台任务、轮询到结束、按终止条件决定是否进入下一轮。
   // 定时器完全在前端，页面卸载/刷新即中止。
   const runSimLoop = async () => {
-    if (!connId) return;
+    if (!cid) return;
     if (prodTopics.length === 0) {
       message.warning("先选至少一个主题");
       return;
@@ -513,7 +515,7 @@ export default function KafkaPage() {
       );
       let cur: SimJob;
       try {
-        cur = await startSim(connId, buildSimRequest(countThisRound));
+        cur = await startSim(cid, buildSimRequest(countThisRound));
       } catch (e) {
         failStreak += 1;
         const msg = errText(e);
@@ -539,8 +541,8 @@ export default function KafkaPage() {
         continue;
       }
       setSimJob(cur);
-      cur = await awaitSimTerminal(connId, cur.id, setSimJob);
-      if (token.stop) await cancelSim(connId, cur.id).catch(() => undefined);
+      cur = await awaitSimTerminal(cid, cur.id, setSimJob);
+      if (token.stop) await cancelSim(cid, cur.id).catch(() => undefined);
 
       rounds += 1;
       sent += cur.sent;
@@ -591,15 +593,15 @@ export default function KafkaPage() {
 
   // 运行中经 SSE 推送进度；终态后流自动关闭
   useEffect(() => {
-    if (!connId || !simJob || simJob.status !== "running") return;
-    const close = openSimStream(connId, simJob.id, setSimJob);
+    if (!cid || !simJob || simJob.status !== "running") return;
+    const close = openSimStream(cid, simJob.id, setSimJob);
     return close;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId, simJob?.id, simJob?.status]);
+  }, [cid, simJob?.id, simJob?.status]);
 
   // 投递到终态后刷新一次左栏条数与消息列表
   useEffect(() => {
-    if (!simJob || simJob.status === "running" || !connId) return;
+    if (!simJob || simJob.status === "running" || !cid) return;
     refreshAfterSim(simTargets);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [simJob?.id, simJob?.status]);
@@ -607,11 +609,11 @@ export default function KafkaPage() {
   useEffect(() => {
     if (tab === "cluster") loadOps();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, connId]);
+  }, [tab, cid]);
 
   const saveBrokerCfg = (restore: boolean) => {
-    if (!brokerEdit || !connId) return;
-    alterBrokerConfigs(connId, brokerEdit.broker, [
+    if (!brokerEdit || !cid) return;
+    alterBrokerConfigs(cid, brokerEdit.broker, [
       { name: brokerEdit.key, value: restore ? null : brokerNewValue },
     ])
       .then(() => {
@@ -623,8 +625,8 @@ export default function KafkaPage() {
   };
 
   const submitACL = () => {
-    if (!connId) return;
-    createACL(connId, aclForm)
+    if (!cid) return;
+    createACL(cid, aclForm)
       .then(() => {
         message.success("ACL 已创建");
         setAclOpen(false);
@@ -634,8 +636,8 @@ export default function KafkaPage() {
   };
 
   const removeACL = (row: ACLRule) => {
-    if (!connId) return;
-    deleteACL(connId, {
+    if (!cid) return;
+    deleteACL(cid, {
       principal: row.principal,
       host: row.host,
       resourceType: row.resourceType.toLowerCase() as
@@ -654,12 +656,12 @@ export default function KafkaPage() {
       .catch((e) => toastError("删除 ACL 失败", e));
   };
 
-  useEffect(load, [connId]);
+  useEffect(load, [cid]);
 
   // tail：SSE 实时推送。后端从「当前末尾」起消费，只推这一刻之后写入的消息，
   // 不再由前端定时轮询；断线由浏览器自动重连，重连瞬间补拉一次末尾避免漏消息。
   useEffect(() => {
-    if (!tailOn || !selected || !connId || scanRes) return;
+    if (!tailOn || !selected || !cid || scanRes) return;
     const partition = partFilter === "all" ? undefined : Number(partFilter);
     const seen = new Set<string>();
     setMessages([]);
@@ -669,7 +671,7 @@ export default function KafkaPage() {
       add.forEach((m) => seen.add(`${m.partition}-${m.offset}`));
       setMessages((prev) => [...prev, ...add].slice(-500));
     };
-    const es = new EventSource(messagesStreamUrl(connId, selected, partition));
+    const es = new EventSource(messagesStreamUrl(cid, selected, partition));
     es.addEventListener("messages", (ev) => {
       try {
         push(JSON.parse((ev as MessageEvent).data) as KafkaMessage[]);
@@ -679,27 +681,12 @@ export default function KafkaPage() {
     });
     es.addEventListener("error", () => {
       // readyState=CONNECTING 表示浏览器正在自动重连；期间补拉末尾，填补断线窗口
-      listMessages(connId, selected, { offset: -1, limit: 100, partition })
+      listMessages(cid, selected, { offset: -1, limit: 100, partition })
         .then(push)
         .catch(() => undefined);
     });
     return () => es.close();
-  }, [tailOn, selected, partFilter, scanRes, connId]);
-
-  if (!connId || !conn) {
-    return (
-      <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>
-    );
-  }
-
-  if (offline) {
-    return (
-      <div className="flex h-full flex-col">
-        <ConnBar conn={conn} />
-        <ConnOffline onRetry={load} />
-      </div>
-    );
-  }
+  }, [tailOn, selected, partFilter, scanRes, cid]);
 
   const loadMessages = (
     topic: string,
@@ -722,7 +709,7 @@ export default function KafkaPage() {
     const before =
       extra.before ?? (order === "desc" ? descBefore : undefined);
     setScanRes(null);
-    listMessages(connId, topic, {
+    listMessages(cid, topic, {
       offset: off,
       limit: 50,
       timestamp: extra.timestamp,
@@ -789,7 +776,7 @@ export default function KafkaPage() {
       return;
     }
     setScanning(true);
-    searchMessages(connId, {
+    searchMessages(cid, {
       topic: selected,
       q: scanQ.trim(),
       field: scanField,
@@ -838,7 +825,7 @@ export default function KafkaPage() {
       message.warning("请选择目标主题");
       return;
     }
-    produceMessage(connId, fwdTopic.trim(), fwdKey, fwdValue)
+    produceMessage(cid, fwdTopic.trim(), fwdKey, fwdValue)
       .then(() => {
         message.success(`已转发到 ${fwdTopic}`);
         setFwd(null);
@@ -847,7 +834,7 @@ export default function KafkaPage() {
   };
 
   const loadConfigs = (topic: string) => {
-    getTopicConfigs(connId, topic)
+    getTopicConfigs(cid, topic)
       .then(setConfigs)
       .catch((e) => toastError("读取主题配置失败", e));
   };
@@ -864,7 +851,7 @@ export default function KafkaPage() {
     setToolsOpen(false);
     setTab("messages");
     loadMessages(t, 0);
-    listPartitions(connId, t)
+    listPartitions(cid, t)
       .then(setPartitions)
       .catch((e) => toastError(e));
     loadConfigs(t);
@@ -872,7 +859,7 @@ export default function KafkaPage() {
 
   const selectGroup = (g: string) => {
     setSelectedGroup(g);
-    listGroupLags(connId, g)
+    listGroupLags(cid, g)
       .then(setLags)
       .catch((e) => toastError(e));
   };
@@ -889,7 +876,7 @@ export default function KafkaPage() {
     setDetailMsg(null);
     if (!t) return;
     loadMessages(t, 0, { before: 0 });
-    listPartitions(connId, t)
+    listPartitions(cid, t)
       .then(setPartitions)
       .catch(() => {});
     loadConfigs(t);
@@ -918,7 +905,7 @@ export default function KafkaPage() {
       return;
     }
     Promise.all(
-      prodTopics.map((t) => produceMessage(connId, t, prodKey, prodValue)),
+      prodTopics.map((t) => produceMessage(cid, t, prodKey, prodValue)),
     )
       .then(() => {
         message.success(
@@ -930,7 +917,7 @@ export default function KafkaPage() {
         setProdValue("");
         loadMessages(prodTopics[0], 0);
         // 左栏的「N 条」也要跟着 +1，否则刚发完看着像没发出去
-        getTopicStats(connId)
+        getTopicStats(cid)
           .then(setStats)
           .catch(() => {});
       })
@@ -945,7 +932,7 @@ export default function KafkaPage() {
       message.warning("请输入主题名");
       return;
     }
-    createTopic(connId, name, newPartitions, newReplication)
+    createTopic(cid, name, newPartitions, newReplication)
       .then(() => {
         message.success(`主题 ${name} 已创建`);
         setCreateOpen(false);
@@ -995,7 +982,7 @@ export default function KafkaPage() {
   };
 
   const removeTopic = (name: string) => {
-    deleteTopic(connId, name)
+    deleteTopic(cid, name)
       .then(() => {
         message.success(`主题 ${name} 已删除`);
         if (selected === name) {
@@ -1010,7 +997,7 @@ export default function KafkaPage() {
   };
 
   const removeGroup = (g: string) => {
-    deleteGroup(connId, g)
+    deleteGroup(cid, g)
       .then(() => {
         message.success(`消费者组 ${g} 已删除`);
         if (selectedGroup === g) {
@@ -1030,7 +1017,7 @@ export default function KafkaPage() {
         message.warning("请选择时间点");
         return;
       }
-      resetGroupOffsets(connId, {
+      resetGroupOffsets(cid, {
         group: selectedGroup,
         topic: resetTopic || undefined,
         strategy: resetStrategy,
@@ -1041,7 +1028,7 @@ export default function KafkaPage() {
         .catch((e) => toastError(dryRun ? "预览失败" : "重置位点失败", e));
       return;
     }
-    resetGroupOffsets(connId, {
+    resetGroupOffsets(cid, {
       group: selectedGroup,
       topic: resetTopic || undefined,
       strategy: resetStrategy,
@@ -1061,7 +1048,7 @@ export default function KafkaPage() {
     message.success(`已重置 ${res.length} 个分区`);
     setResetOpen(false);
     setResetPreview(null);
-    listGroupLags(connId, selectedGroup)
+    listGroupLags(cid, selectedGroup)
       .then(setLags)
       .catch(() => undefined);
   };
@@ -1079,7 +1066,7 @@ export default function KafkaPage() {
 
   const runTrim = (dryRun: boolean) => {
     if (!selected) return;
-    deleteRecords(connId, {
+    deleteRecords(cid, {
       topic: selected,
       toEnd: trimMode === "end",
       upTo: trimMode === "offset" ? trimOffsets : undefined,
@@ -1095,7 +1082,7 @@ export default function KafkaPage() {
         setTrimOpen(false);
         setTrimPreview(null);
         loadMessages(selected, 0);
-        listPartitions(connId, selected)
+        listPartitions(cid, selected)
           .then(setPartitions)
           .catch(() => undefined);
       })
@@ -1104,7 +1091,7 @@ export default function KafkaPage() {
 
   const saveConfig = () => {
     if (!cfgEdit) return;
-    alterTopicConfigs(connId, selected, [
+    alterTopicConfigs(cid, selected, [
       { name: cfgEdit.key, value: cfgEdit.value === "" ? null : cfgEdit.value },
     ])
       .then(() => {
@@ -1121,11 +1108,11 @@ export default function KafkaPage() {
       message.warning(`当前已有 ${cur} 个分区，只能增加`);
       return;
     }
-    increasePartitions(connId, selected, partTotal)
+    increasePartitions(cid, selected, partTotal)
       .then(() => {
         message.success(`已扩到 ${partTotal} 个分区`);
         setPartOpen(false);
-        listPartitions(connId, selected)
+        listPartitions(cid, selected)
           .then(setPartitions)
           .catch(() => undefined);
         load();
@@ -1212,7 +1199,7 @@ export default function KafkaPage() {
       message.warning("没有可导入的行");
       return;
     }
-    importGroupOffsets(connId, { group: selectedGroup, rows, dryRun })
+    importGroupOffsets(cid, { group: selectedGroup, rows, dryRun })
       .then((res) => {
         setImportPreview(res);
         if (dryRun) {
@@ -1222,7 +1209,7 @@ export default function KafkaPage() {
         message.success(`已导入 ${res.length} 个分区位点`);
         setImportOpen(false);
         setImportPreview(null);
-        listGroupLags(connId, selectedGroup)
+        listGroupLags(cid, selectedGroup)
           .then(setLags)
           .catch(() => undefined);
       })
@@ -1230,7 +1217,7 @@ export default function KafkaPage() {
   };
 
   const runClean = () => {
-    cleanEmptyGroups(connId, false)
+    cleanEmptyGroups(cid, false)
       .then((res) => {
         const n = res.groups?.length ?? 0;
         if (res.error) {
@@ -1290,6 +1277,23 @@ export default function KafkaPage() {
     stats.forEach((s) => map.set(s.topic, s));
     return map;
   }, [stats]);
+
+  // 空态/离线态放在全部 hook 之后：conn 从 undefined 变可用时 hook 数量不能变，
+  // 否则 React 抛 #310（Rendered more hooks than during the previous render）整页白屏。
+  if (!connId || !conn) {
+    return (
+      <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>
+    );
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={load} />
+      </div>
+    );
+  }
 
   const showCluster = tab === "cluster";
   const showClients = tab === "clients";

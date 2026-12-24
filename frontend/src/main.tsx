@@ -13,7 +13,12 @@ import SafetyConfirmBridge from "./components/SafetyConfirmBridge";
 import { queryClient } from "./api/queryClient";
 import { useThemeStore } from "./stores/themeStore";
 import { ensureEditorKernel } from "./lib/editorKernel";
+import { dropLegacyCurrentDb } from "./lib/currentDb";
 import "./index.css";
+
+// 「当前库」已改为按连接分开存，旧版本留下的全局值属于哪个连接已不可考，
+// 启动时清掉，免得它继续被误用到别的连接上。
+dropLegacyCurrentDb();
 
 // 编辑器内核（monaco + vscode 服务层）minify 后占主 bundle 的 90%，这里只做后台预热：
 // 首屏渲染不再等它（原来 root.render 被 wrapper.start().finally() 挡住，白屏时间 = 内核下载时间），

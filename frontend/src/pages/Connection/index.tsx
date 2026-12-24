@@ -17,7 +17,7 @@ import { useConnectionStore } from "../../stores/connectionStore";
 import { useThemeStore } from "../../stores/themeStore";
 import { useDeleteConnection } from "../../hooks/useConnections";
 import { CONN_TYPE_OPTIONS } from "../../api/client";
-import { testConnection } from "../../api/connections";
+import { testConnection, listConnectionHealth, type ConnHealth } from "../../api/connections";
 import type { ConnConfig } from "../../types";
 import PageHeader from "../../components/ui/PageHeader";
 import StatTile from "../../components/ui/StatTile";
@@ -50,6 +50,8 @@ export default function ConnectionPage() {
   const deleteConn = useDeleteConnection();
   const navigate = useNavigate();
   const [testing, setTesting] = useState<string | null>(null);
+  // 每条连接的在线状态：值来自服务端探活（缓存 45s），未拿到的连接不显示状态灯
+  const [health, setHealth] = useState<Record<string, boolean>>({});
   // 磁贴（默认）：所有连接等权重的图标格子；卡片：按能力域分组的详情卡
   const [view, setView] = useState<"tile" | "card">(() =>
     prefGet(VIEW_KEY) === "card" ? "card" : "tile"
@@ -57,32 +59,56 @@ export default function ConnectionPage() {
   // 服务端偏好到达 / 换账号后同步视图
   useEffect(() => onPrefChange(VIEW_KEY, (v) => setView(v === "card" ? "card" : "tile")), []);
 
+  // 进首页探活一次：失败的连接只点「离线」，不解释原因（工作台里再看细节）
+  useEffect(() => {
+    let cancelled = false;
+    listConnectionHealth()
+      .then((list: ConnHealth[]) => {
+        if (cancelled) return;
+        const next: Record<string, boolean> = {};
+        list.forEach((h) => {
+          if (h.known) next[h.id] = h.online;
+        });
+        setHealth(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // 列表由 AppLayout 的 useConnectionsQuery 统一拉取并镜像进 store，这里不再单独取数
 
-  const groups = useMemo(
-    () =>
-      GROUP_ORDER.map((g) => ({
-        ...g,
-        items: connections.filter(
-          (c) => g.match.includes(c.category ?? "") || g.match.includes(c.type ?? "")
-        ),
-      })).filter((g) => g.items.length > 0),
-    [connections]
-  );
+  // 分组按 GROUP_ORDER 顺序「首个命中」分配：一个连接只出现在一个组里
+  // （InfluxDB 的 category 是 database、type 是 influxdb，逐个 filter 会让它在数据库和时序里各出现一次）
+  const groups = useMemo(() => {
+    type Item = (typeof connections)[number];
+    const buckets = new Map<string, Item[]>(GROUP_ORDER.map((g) => [g.key, []]));
+    connections.forEach((c) => {
+      const hit = GROUP_ORDER.find(
+        (g) => g.match.includes(c.category ?? "") || g.match.includes(c.type ?? "")
+      );
+      if (hit) buckets.get(hit.key)?.push(c);
+    });
+    return GROUP_ORDER.map((g) => ({ ...g, items: buckets.get(g.key) ?? [] })).filter(
+      (g) => g.items.length > 0
+    );
+  }, [connections]);
 
+  // 统计口径直接取分组结果，保证磁贴/卡片/统计三处数目永远一致
   const stats = useMemo(() => {
-    const count = (keys: string[]) =>
-      connections.filter(
-        (c) => keys.includes(c.category ?? "") || keys.includes(c.type ?? "")
-      ).length;
+    const n = (key: string) => groups.find((g) => g.key === key)?.items.length ?? 0;
     return {
       total: connections.length,
       domains: groups.length,
-      dbs: count(["database", "mysql", "postgresql", "clickhouse", "dm"]),
-      mid: count(["redis", "mongodb", "elasticsearch", "timeseries", "influxdb", "mq", "kafka", "rabbitmq", "rocketmq", "mqtt", "zookeeper"]),
-      remote: count(["ssh"]),
+      dbs: n("database"),
+      mid: ["cache", "doc", "search", "timeseries", "mq", "coord"].reduce(
+        (sum, key) => sum + n(key),
+        0
+      ),
+      remote: n("remote"),
     };
-  }, [connections, groups.length]);
+  }, [connections, groups]);
 
   // 磁贴视图不分组：全部连接同一层级，只按域顺序排，域名作角注
   const ordered = useMemo(() => {
@@ -117,6 +143,7 @@ export default function ConnectionPage() {
     setTesting(cfg.id);
     testConnection(cfg)
       .then((r) => {
+        setHealth((s) => ({ ...s, [cfg.id]: !!r.success }));
         if (r.success) message.success("连接成功");
         else message.error(r.message || "连接失败");
       })
@@ -230,8 +257,20 @@ export default function ConnectionPage() {
             <BrandIcon type={connIconType(c)} size={24} />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-medium leading-5 text-content" title={c.name}>
-              {c.name}
+            <div className="flex items-center gap-1.5">
+              {health[c.id] !== undefined && (
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    health[c.id] ? "bg-success" : "bg-danger"
+                  )}
+                  title={health[c.id] ? "在线" : "离线"}
+                  aria-label={health[c.id] ? "在线" : "离线"}
+                />
+              )}
+              <div className="truncate text-[13px] font-medium leading-5 text-content" title={c.name}>
+                {c.name}
+              </div>
             </div>
             <div
               className="mt-1 truncate font-mono text-[11px] leading-4 text-content-faint"
@@ -240,7 +279,8 @@ export default function ConnectionPage() {
               {connAddr(c)}
             </div>
           </div>
-          <div className="flex shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+          {/* 操作按钮绝对定位：不参与名字行布局，磁贴视图下名字才有完整宽度 */}
+          <div className="absolute right-2 top-2 flex gap-0.5 rounded-md bg-surface-panel/95 opacity-0 backdrop-blur-sm transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
             {iconAction(
               "测试连通性",
               testing === c.id ? (
@@ -308,7 +348,13 @@ export default function ConnectionPage() {
                 large
                 label="连接总数"
                 value={stats.total}
-                hint={`覆盖 ${stats.domains} 个能力域`}
+                hint={
+                  Object.keys(health).length > 0
+                    ? `在线 ${connections.filter((c) => health[c.id] === true).length} / 离线 ${
+                        connections.filter((c) => health[c.id] === false).length
+                      }`
+                    : `覆盖 ${stats.domains} 个能力域`
+                }
               />
               <StatTile large label="数据库" value={stats.dbs} hint="MySQL / PostgreSQL / 达梦 / ClickHouse" />
               <StatTile large label="缓存与消息" value={stats.mid} hint="Redis / Mongo / ES / 时序 / MQ / ZK" />
@@ -316,7 +362,7 @@ export default function ConnectionPage() {
             </div>
 
             {view === "tile" ? (
-              <div className="mt-5 grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(220px,1fr))]">
+              <div className="mt-5 grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(240px,1fr))]">
                 {ordered.map(card)}
               </div>
             ) : (

@@ -1,5 +1,6 @@
 import { errText, toastError } from "../../lib/toast";
 import { isOfflineError } from "../../lib/offline";
+import { getConnDb, setConnDb } from "../../lib/currentDb";
 import ConnOffline from "../../components/ui/ConnOffline";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -253,10 +254,12 @@ function persistCustomSnippets(list: CustomSnippet[]) {
 export default function SqlWorkbenchPage() {
   const { message, modal } = App.useApp();
   const { connId } = useParams<{ connId: string }>();
+  // 早退下沉到 hooks 之后后，此处不再有 TS 窄化；hook/函数区统一用非空别名，行为与原先 connId || "" 一致
+  const cid = connId ?? "";
   const navigate = useNavigate();
   const [sp] = useSearchParams();
   const editorDark = useThemeStore((s) => s.dark);
-  const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
+  const conn = useConnectionStore((s) => s.connections.find((c) => c.id === cid));
   // 页面动作统一由后端能力清单驱动，避免在组件里散落 conn.type 判断
   const dbCap = useDialectCaps(conn?.type);
   const capDDL = useCapability(conn?.type, "ddl");
@@ -358,7 +361,7 @@ export default function SqlWorkbenchPage() {
         const closing = t.runs.find((r) => r.id === runId);
         closing?.items.forEach((it) => {
           const rs = it.result as ResultSet;
-          if (rs?.queryId) void closeQueryStream(connId || "", rs.queryId);
+          if (rs?.queryId) void closeQueryStream(cid || "", rs.queryId);
         });
         const rest = t.runs.filter((r) => r.id !== runId);
         return {
@@ -440,9 +443,9 @@ export default function SqlWorkbenchPage() {
   const [compareA, setCompareA] = useState<string>("");
   const [compareB, setCompareB] = useState<string>("");
   // 只读连接临时解锁状态（60s 到期自动失效）
-  const [unlockInfo, setUnlockInfo] = useState(() => getUnlockInfo(connId));
+  const [unlockInfo, setUnlockInfo] = useState(() => getUnlockInfo(cid));
   useEffect(() => {
-    const sync = () => setUnlockInfo(getUnlockInfo(connId));
+    const sync = () => setUnlockInfo(getUnlockInfo(cid));
     sync();
     const unsub = subscribeUnlock(sync);
     const timer = setInterval(sync, 1000);
@@ -450,14 +453,13 @@ export default function SqlWorkbenchPage() {
       unsub();
       clearInterval(timer);
     };
-  }, [connId]);
+  }, [cid]);
 
   // 记住最近浏览的表，便于从 SQL 编辑器一键切回（须在下面的切换连接 effect 之前声明）
   const [lastTable, setLastTable] = useState<{ schema: string; table: string } | null>(null);
-  // 当前库：连接未设默认库时，执行 SQL 需要它（后端 USE / search_path）
-  const [currentDb, setCurrentDb] = useState(
-    () => localStorage.getItem("omni.currentDb") || ""
-  );
+  // 当前库：连接未设默认库时，执行 SQL 需要它（后端 USE / search_path）。
+  // 按连接分开存：多标签/多连接共存时，A 连接的库名绝不能带到 B 连接上。
+  const [currentDb, setCurrentDb] = useState(() => getConnDb(cid || ""));
   // 当前模式（PG schema）：只影响补全与树过滤，不改连接 search_path
   const [currentSchema, setCurrentSchema] = useState("");
   const pendingSchemaRef = useRef<string | null>(null);
@@ -465,16 +467,16 @@ export default function SqlWorkbenchPage() {
   const [offline, setOffline] = useState(false);
 
   const probe = useCallback(() => {
-    if (!connId) return;
-    listDatabases(connId).catch((e) => {
+    if (!cid) return;
+    listDatabases(cid).catch((e) => {
       if (isOfflineError(e)) setOffline(true);
     });
-  }, [connId]);
+  }, [cid]);
 
   useEffect(() => {
     setOffline(false);
     probe();
-  }, [connId, probe]);
+  }, [cid, probe]);
 
   // ---- 对象 tab（浏览数据 / 设计表），与查询 tab 并列 ----
   interface ObjTab {
@@ -490,7 +492,7 @@ export default function SqlWorkbenchPage() {
 
   /** 打开（或激活）一个对象 tab */
   const openObjTab = (kind: "data" | "design", schema: string, table: string) => {
-    const db = selectedDb || currentDb || localStorage.getItem("omni.currentDb") || "";
+    const db = selectedDb || currentDb || getConnDb(cid || "") || "";
     const id = table ? `${kind}:${schema}.${table}` : `design:new:${Date.now()}`;
     setObjTabs((prev) =>
       prev.some((t) => t.id === id)
@@ -529,8 +531,8 @@ export default function SqlWorkbenchPage() {
 
   // 记录最近访问的连接（顶部「工作台」入口使用）
   useEffect(() => {
-    if (connId) localStorage.setItem("omni.lastConnId", connId);
-  }, [connId]);
+    if (cid) localStorage.setItem("omni.lastConnId", cid);
+  }, [cid]);
 
   // 左侧选中数据库 → 右侧显示表列表
   const [selectedDb, setSelectedDb] = useState<string | null>(null);
@@ -555,14 +557,14 @@ export default function SqlWorkbenchPage() {
     // 传下来的 db 其实是库名（DAMENG），当库用只会查出 0 张表，这里一律置空
     const useDb = conn?.type === "dm" ? "" : db;
     // 记录当前库：表级接口会自动带上它（PostgreSQL 跨库）
-    localStorage.setItem("omni.currentDb", useDb);
+    setConnDb(cid || "", useDb);
     setActiveObjId(null); // 回到该库的表列表
     setSelectedDb(db || useDb);
     setSelectedSchema(schema || null);
     if (useDb) setCurrentDb(useDb);
     setDbTablesLoading(true);
     // 表清单按整个库拉（切换模式只是前端过滤，不必重复请求）
-    listTables(connId || "", useDb)
+    listTables(cid || "", useDb)
       .then((d) => setDbTables(d ?? []))
       .catch(() => setDbTables([]))
       .finally(() => setDbTablesLoading(false));
@@ -570,7 +572,7 @@ export default function SqlWorkbenchPage() {
 
   /** 切换库（不离开编辑器，仅更新 currentDb + 重载补全） */
   const switchDb = (db: string) => {
-    localStorage.setItem("omni.currentDb", db);
+    setConnDb(cid || "", db);
     setCurrentDb(db);
     setSelectedDb(null);
     // 模式由下方 effect 按数据库类型自动设置（PG 默认 public）
@@ -578,7 +580,7 @@ export default function SqlWorkbenchPage() {
 
   /** 切换连接：带上当前 SQL 跳到新连接工作台 */
   const switchConn = (nextId: string) => {
-    if (!nextId || nextId === connId) return;
+    if (!nextId || nextId === cid) return;
     sessionStorage.setItem("omni.pendingSql", sql);
     navigate(`/sql/${nextId}`);
   };
@@ -586,29 +588,13 @@ export default function SqlWorkbenchPage() {
   // 从表设计页返回时带 ?db=xxx：直接定位到该库的表列表
   useEffect(() => {
     const db = sp.get("db");
-    if (!db || !connId) return;
+    if (!db || !cid) return;
     handleSelectDb(db);
     // 清理参数，避免刷新后又被强制拉回表列表
-    navigate(`/sql/${connId}`, { replace: true });
+    navigate(`/sql/${cid}`, { replace: true });
     // 仅在进入页面时执行一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId]);
-
-  if (!connId || !conn) {
-    return (
-      <div className="p-8 text-sm text-content-muted">
-        连接不存在或未配置，请先在「连接管理」中创建连接
-      </div>
-    );
-  }
-
-  if (offline) {
-    return (
-      <div className="flex h-full flex-col">
-        <ConnOffline onRetry={probe} />
-      </div>
-    );
-  }
+  }, [cid]);
 
   const getSelectedSql = (): string => {
     const editor = editorRef.current;
@@ -661,7 +647,7 @@ export default function SqlWorkbenchPage() {
     if (mode === "explain") {
       const first = splitSql(target, conn?.type)[0] ?? target;
       const explainSql = /^\s*explain\b/i.test(first) ? first : `EXPLAIN ${first}`;
-      startQueryStream(connId, explainSql, {
+      startQueryStream(cid, explainSql, {
         limit: 0,
         chunk: STREAM_CHUNK,
         database: targetDb,
@@ -717,14 +703,14 @@ export default function SqlWorkbenchPage() {
       const stmt = stmts[i];
       const isQuery = mode === "preview" || QUERY_PREFIX.test(stmt);
       const call: Promise<ResultSet | ExecResult> = isQuery
-        ? startQueryStream(connId, stmt, {
+        ? startQueryStream(cid, stmt, {
             limit: 0,
             chunk: STREAM_CHUNK,
             database: targetDb,
             schema: currentSchema || undefined,
             signal: controller.signal,
           }).then(chunkToResult)
-        : execDatabase(connId, stmt, targetDb, currentSchema || undefined, controller.signal);
+        : execDatabase(cid, stmt, targetDb, currentSchema || undefined, controller.signal);
       call
         .then((r) => {
           if (controller.signal.aborted) return;
@@ -853,7 +839,7 @@ export default function SqlWorkbenchPage() {
       id: `s_${Date.now()}`,
       title,
       sql,
-      connId,
+      connId: cid,
       database: currentDb || conn?.database || undefined,
       schema: currentSchema || undefined,
       folder: saveFolder.trim() || undefined,
@@ -906,11 +892,11 @@ export default function SqlWorkbenchPage() {
       // 恢复保存时的连接/库/Schema 绑定；跨连接时在当前连接载入并提示
       pendingSchemaRef.current = q.schema || null;
       if (q.database) {
-        localStorage.setItem("omni.currentDb", q.database);
+        setConnDb(cid || "", q.database);
         setCurrentDb(q.database);
       }
       if (q.schema) setCurrentSchema(q.schema);
-      if (q.connId && q.connId !== connId) {
+      if (q.connId && q.connId !== cid) {
         message.info("该 SQL 保存于其它连接，已载入当前连接");
       }
     }
@@ -1008,7 +994,7 @@ export default function SqlWorkbenchPage() {
     if (!rs.queryId || rs.done !== false || loadingMore) return;
     setLoadingMore(true);
     try {
-      const chunk = await fetchQueryStream(connId, rs.queryId, STREAM_CHUNK);
+      const chunk = await fetchQueryStream(cid, rs.queryId, STREAM_CHUNK);
       const rows = [...rs.rows, ...chunk.rows];
       setResults(
         results.map((it, i) =>
@@ -1051,7 +1037,7 @@ export default function SqlWorkbenchPage() {
   const openQueryOn = (opts?: { db?: string; schema?: string }) => {
     newQueryTab();
     if (opts?.db) {
-      localStorage.setItem("omni.currentDb", opts.db);
+      setConnDb(cid || "", opts.db);
       setCurrentDb(opts.db);
     }
     if (opts?.schema) setCurrentSchema(opts.schema);
@@ -1067,7 +1053,7 @@ export default function SqlWorkbenchPage() {
   const [statsError, setStatsError] = useState<string | null>(null);
 
   // 切换连接：清空所有与「上个连接」绑定的视图状态
-  // 路由是 /sql/:connId，组件不会重新挂载，必须手动重置。
+  // 路由是 /sql/:cid，组件不会重新挂载，必须手动重置。
   // 必须放在全部相关 state 声明之后，否则会因 const 的 TDZ 在 effect 里取到未初始化的 setter。
   useEffect(() => {
     abortRef.current?.abort();
@@ -1082,10 +1068,10 @@ export default function SqlWorkbenchPage() {
     setTabs((ts) => ts.map((t) => ({ ...t, runs: [], activeRunId: null })));
     setServerInfo(null);
     // currentDb / currentSchema 由下方「按连接类型」的 effect 重新推导
-    setCurrentDb(localStorage.getItem("omni.currentDb") || "");
+    setCurrentDb(getConnDb(cid || ""));
     // 查询 tab 保留（用户可能想在新连接跑同一句 SQL）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId]);
+     
+  }, [cid]);
 
   // 从其它连接切过来时恢复未提交的 SQL
   useEffect(() => {
@@ -1096,7 +1082,7 @@ export default function SqlWorkbenchPage() {
     setShowEditor(true);
     // 仅在切换连接时执行一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId]);
+  }, [cid]);
 
   // 全局快速打开（Ctrl+K）选中保存的 SQL / 历史时，若当前已在该工作台则直接载入编辑器
   useEffect(() => {
@@ -1120,14 +1106,14 @@ export default function SqlWorkbenchPage() {
   // 延到下一个 tick 再启动，避开 React StrictMode 的「挂载 → 卸载 → 再挂载」，
   // 否则一次会起两个客户端，补全候选成对重复。
   useEffect(() => {
-    if (!connId) return;
+    if (!cid) return;
     const db = currentDb || conn?.database || "";
     let cancelled = false;
     let handle: SqlLanguageClientHandle | null = null;
     const timer = setTimeout(() => {
       if (cancelled) return;
       handle = startSqlLanguageClient({
-        connId,
+        connId: cid,
         db,
         onError: (err) => console.warn("[lsp] SQL 语言服务不可用", err),
       });
@@ -1137,31 +1123,31 @@ export default function SqlWorkbenchPage() {
       clearTimeout(timer);
       void handle?.dispose();
     };
-  }, [connId, currentDb, conn?.database]);
+  }, [cid, currentDb, conn?.database]);
 
   // 连接下拉（同类连接，便于切换）：直接复用查询层镜像进 store 的列表，不再单独请求
   useEffect(() => {
     if (!conn?.type) return;
     setConnOptions(
       allConnections
-        .filter((c) => c.category === "database" && c.type === conn.type)
+        .filter((c) => c.category === "database" && c.type === conn?.type)
         .map((c) => ({ id: c.id, name: c.name, type: c.type }))
     );
   }, [conn?.type, allConnections]);
 
   // 库下拉
   useEffect(() => {
-    if (!connId) return;
-    listDatabases(connId)
+    if (!cid) return;
+    listDatabases(cid)
       .then((dbs) => {
         const list = dbs ?? [];
         setDbOptions(list);
-        // 校验 localStorage 里的库是否属于当前连接，否则回退
-        const saved = localStorage.getItem("omni.currentDb") || "";
+        // 校验已存的库是否属于当前连接，否则回退
+        const saved = getConnDb(cid || "");
         if (list.length && !list.includes(saved)) {
           const fallback = list.includes(conn?.database ?? "") ? conn!.database! : list[0];
           setCurrentDb(fallback);
-          localStorage.setItem("omni.currentDb", fallback);
+          setConnDb(cid || "", fallback);
         } else if (!saved && list.length) {
           setCurrentDb(conn?.database || list[0]);
         }
@@ -1169,7 +1155,7 @@ export default function SqlWorkbenchPage() {
       .catch(() => setDbOptions([]));
     // conn?.database 作为回退依据
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId]);
+  }, [cid]);
 
   // 切库 / 切连接后重置默认模式：PostgreSQL 用 public，MySQL / ClickHouse 无模式概念。
   // 达梦不预设：它的模式是业务自己的（SYSDBA/OMNI/…），猜一个不存在的 public
@@ -1184,26 +1170,26 @@ export default function SqlWorkbenchPage() {
       return;
     }
     setCurrentSchema(t === "postgresql" ? "public" : "");
-  }, [conn?.type, currentDb, connId]);
+  }, [conn?.type, currentDb, cid]);
 
   // 模式下拉（PG 才有；MySQL 返回空）
   useEffect(() => {
-    if (!connId) return;
-    listSchemas(connId, currentDb || undefined)
+    if (!cid) return;
+    listSchemas(cid, currentDb || undefined)
       .then((ss) => setSchemaOptions(ss ?? []))
       .catch(() => setSchemaOptions([]));
-  }, [connId, currentDb]);
+  }, [cid, currentDb]);
 
   // 服务端统计属于「锦上添花」的信息：拿不到不影响查询，
   // 因此失败时降级成概览里的一行提示 + 重试，不弹红色 toast。
   const reloadStats = useCallback(() => {
-    if (!connId) {
+    if (!cid) {
       setServerInfo(null);
       setStatsError(null);
       return;
     }
     setStatsError(null);
-    getDatabaseStats(connId)
+    getDatabaseStats(cid)
       .then((info) => {
         setServerInfo(info);
         setStatsError(null);
@@ -1213,11 +1199,29 @@ export default function SqlWorkbenchPage() {
         setStatsError(errText(e));
         console.warn("[stats] 服务端统计不可用", e);
       });
-  }, [connId]);
+  }, [cid]);
 
   useEffect(() => {
     reloadStats();
   }, [reloadStats]);
+
+  // 空态/离线态必须放在全部 hook 之后：conn 由 undefined 变为可用时 hook 数量不能变化，
+  // 否则 React 抛 "Rendered more hooks than during the previous render"（#310）整页白屏。
+  if (!connId || !conn) {
+    return (
+      <div className="p-8 text-sm text-content-muted">
+        连接不存在或未配置，请先在「连接管理」中创建连接
+      </div>
+    );
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnOffline onRetry={probe} />
+      </div>
+    );
+  }
 
   const handleSelectTable = (schema: string, table: string) => {
     setLastTable({ schema, table });

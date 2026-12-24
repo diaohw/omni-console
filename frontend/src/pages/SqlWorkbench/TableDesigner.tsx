@@ -1,4 +1,5 @@
 import { toastError } from "../../lib/toast";
+import { getConnDb } from "../../lib/currentDb";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Plus, Minus, Save, KeyRound, Eye, ListOrdered, Link2, ShieldCheck } from "lucide-react";
 import { App, Button, Input, Select } from "antd";
@@ -600,7 +601,7 @@ export default function TableDesigner({
         const res = await alterTable(
           connId,
           payload,
-          localStorage.getItem("omni.currentDb") || undefined
+          getConnDb(connId) || undefined
         );
 
         if (isEdit && editTable) {

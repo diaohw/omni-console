@@ -178,7 +178,9 @@ const MSG_SCALAR_PROPS: { key: string; label: string; format?: (v: unknown) => s
 export default function RabbitMQPage() {
   const { message } = App.useApp();
   const { connId } = useParams<{ connId: string }>();
-  const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
+  // 早退下沉到 hooks 之后后，此处不再有 TS 窄化；hook/函数区统一用非空别名，行为与原先 connId || "" 一致
+  const cid = connId ?? "";
+  const conn = useConnectionStore((s) => s.connections.find((c) => c.id === cid));
 
   const [overview, setOverview] = useState<Record<string, unknown>>({});
   const [connections, setConnections] = useState<Row[]>([]);
@@ -293,27 +295,27 @@ export default function RabbitMQPage() {
   const defaultVhost = (conn?.database ?? "").trim();
 
   const loadAll = useCallback(async () => {
-    if (!connId) return;
+    if (!cid) return;
     setOffline(false);
     setLoading(true);
     try {
       const [ov, conns, chans, vhs, exs, qs, bds, usrs, perms, pols, prms, gprms, tps, ops, uls, vls] = await Promise.all([
-        rmq.overview(connId),
-        rmq.connections(connId),
-        rmq.channels(connId),
-        rmq.vhosts(connId),
-        rmq.exchanges(connId),
-        rmq.queues(connId),
-        rmq.bindings(connId),
-        rmq.users(connId),
-        rmq.permissions(connId),
-        rmq.policies(connId),
-        rmq.parameters(connId),
-        rmq.globalParameters(connId),
-        rmq.topicPermissions(connId),
-        rmq.operatorPolicies(connId),
-        rmq.userLimits(connId),
-        rmq.vhostLimits(connId),
+        rmq.overview(cid),
+        rmq.connections(cid),
+        rmq.channels(cid),
+        rmq.vhosts(cid),
+        rmq.exchanges(cid),
+        rmq.queues(cid),
+        rmq.bindings(cid),
+        rmq.users(cid),
+        rmq.permissions(cid),
+        rmq.policies(cid),
+        rmq.parameters(cid),
+        rmq.globalParameters(cid),
+        rmq.topicPermissions(cid),
+        rmq.operatorPolicies(cid),
+        rmq.userLimits(cid),
+        rmq.vhostLimits(cid),
       ]);
       setOverview(ov);
       setConnections(conns);
@@ -337,7 +339,7 @@ export default function RabbitMQPage() {
     } finally {
       setLoading(false);
     }
-  }, [connId]);
+  }, [cid]);
 
   useEffect(() => {
     loadAll();
@@ -347,7 +349,7 @@ export default function RabbitMQPage() {
   useEffect(() => {
     setVhostFilter(defaultVhost);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId]);
+  }, [cid]);
 
   // 页面卸载时停掉前端循环并中止等待（只关闭前端 SSE/定时器，后端正在跑的那一轮仍会自然结束）
   useEffect(() => {
@@ -358,13 +360,13 @@ export default function RabbitMQPage() {
       t.stop = true;
       t.ac.abort();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, []);
 
   // 批量任务运行中经 SSE 推送进度；断线自动重连，终态后流自动关闭
   useEffect(() => {
-    if (!connId || !batchJob || batchJob.status !== "running") return;
-    const close = openBatchStream("rabbitmq", connId, batchJob.id, setBatchJob, {
+    if (!cid || !batchJob || batchJob.status !== "running") return;
+    const close = openBatchStream("rabbitmq", cid, batchJob.id, setBatchJob, {
       reconnectGraceMs: BATCH_STREAM_RECONNECT_GRACE_MS,
       onError: (info) => {
         if (!info.willRetry) {
@@ -376,7 +378,7 @@ export default function RabbitMQPage() {
     });
     return close;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connId, batchJob?.id, batchJob?.status]);
+  }, [cid, batchJob?.id, batchJob?.status]);
 
   const vhostOptions = useMemo(() => {
     const set = new Set<string>();
@@ -394,19 +396,6 @@ export default function RabbitMQPage() {
 
   const matchVhost = (r: Row) => !vhostFilter || rowStr(r, "vhost") === vhostFilter;
   const scoped = (rows: Row[]) => rows.filter(matchVhost);
-
-  if (!connId || !conn) {
-    return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
-  }
-
-  if (offline) {
-    return (
-      <div className="flex h-full flex-col">
-        <ConnBar conn={conn} />
-        <ConnOffline onRetry={loadAll} />
-      </div>
-    );
-  }
 
   // ---------- 概览统计 ----------
 
@@ -458,7 +447,7 @@ export default function RabbitMQPage() {
       return;
     }
     try {
-      await rmq.createExchange(connId, {
+      await rmq.createExchange(cid, {
         vhost: vhostFilter,
         name: exForm.name.trim(),
         type: exForm.type,
@@ -476,7 +465,7 @@ export default function RabbitMQPage() {
   };
   const deleteExchange = async (r: Row) => {
     try {
-      await rmq.deleteExchange(connId, rowStr(r, "vhost"), rowStr(r, "name"), true);
+      await rmq.deleteExchange(cid, rowStr(r, "vhost"), rowStr(r, "name"), true);
       message.success("交换机已删除");
       loadAll();
     } catch (e) {
@@ -503,7 +492,7 @@ export default function RabbitMQPage() {
       return;
     }
     try {
-      await rmq.createQueue(connId, {
+      await rmq.createQueue(cid, {
         vhost: vhostFilter,
         name: qForm.name.trim(),
         durable: qForm.durable,
@@ -520,7 +509,7 @@ export default function RabbitMQPage() {
   };
   const deleteQueue = async (r: Row) => {
     try {
-      await rmq.deleteQueue(connId, rowStr(r, "vhost"), rowStr(r, "name"), true, true);
+      await rmq.deleteQueue(cid, rowStr(r, "vhost"), rowStr(r, "name"), true, true);
       message.success("队列已删除");
       loadAll();
     } catch (e) {
@@ -529,7 +518,7 @@ export default function RabbitMQPage() {
   };
   const purgeQueue = async (r: Row) => {
     try {
-      await rmq.purgeQueue(connId, rowStr(r, "vhost"), rowStr(r, "name"));
+      await rmq.purgeQueue(cid, rowStr(r, "vhost"), rowStr(r, "name"));
       message.success("队列已清空");
       loadAll();
     } catch (e) {
@@ -561,7 +550,7 @@ export default function RabbitMQPage() {
       return;
     }
     try {
-      await rmq.createBinding(connId, {
+      await rmq.createBinding(cid, {
         vhost: vhostFilter,
         source: bindForm.source.trim(),
         destType: bindForm.destType,
@@ -579,7 +568,7 @@ export default function RabbitMQPage() {
   const deleteBinding = async (r: Row) => {
     try {
       await rmq.deleteBinding(
-        connId,
+        cid,
         rowStr(r, "vhost"),
         rowStr(r, "source"),
         rowStr(r, "destination_type") || "q",
@@ -597,7 +586,7 @@ export default function RabbitMQPage() {
 
   const closeConnection = async (r: Row) => {
     try {
-      await rmq.closeConnection(connId, rowStr(r, "name"));
+      await rmq.closeConnection(cid, rowStr(r, "name"));
       message.success("连接已关闭");
       loadAll();
     } catch (e) {
@@ -606,7 +595,7 @@ export default function RabbitMQPage() {
   };
   const closeChannel = async (r: Row) => {
     try {
-      await rmq.closeChannel(connId, rowStr(r, "name"));
+      await rmq.closeChannel(cid, rowStr(r, "name"));
       message.success("通道已关闭");
       loadAll();
     } catch (e) {
@@ -663,7 +652,7 @@ export default function RabbitMQPage() {
     }
     setMsgLoading(true);
     try {
-      const list = await rmq.getMessages(connId, vhostFilter, msgQueue, msgAckmode, msgCount);
+      const list = await rmq.getMessages(cid, vhostFilter, msgQueue, msgAckmode, msgCount);
       setMsgList(list);
       setMsgOrder("asc");
       setMsgPage(1);
@@ -703,7 +692,7 @@ export default function RabbitMQPage() {
   // 当前选中消息的详情条目（随 detailMsg 派生）
   const detailScalarEntries = useMemo(
     () => (detailMsg ? msgScalarEntries(detailMsg) : []),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
     [detailMsg]
   );
   const detailHeaderEntries = useMemo(
@@ -784,7 +773,7 @@ export default function RabbitMQPage() {
     }
     const props = { ...((detailMsg.properties ?? {}) as Record<string, unknown>), headers };
     try {
-      await rmq.publish(connId, vhostFilter, fwdExchange.trim(), fwdRouting.trim(), fwdPayload, props);
+      await rmq.publish(cid, vhostFilter, fwdExchange.trim(), fwdRouting.trim(), fwdPayload, props);
       message.success("消息已转发");
       setFwdOpen(false);
     } catch (e) {
@@ -798,6 +787,21 @@ export default function RabbitMQPage() {
     () => scoped(exchanges).map((r) => rowStr(r, "name")).filter(Boolean),
     [exchanges, vhostFilter]
   );
+
+  // 空态/离线态放在全部 hook 之后：conn 从 undefined 变可用时 hook 数量不能变，
+  // 否则 React 抛 #310（Rendered more hooks than during the previous render）整页白屏。
+  if (!connId || !conn) {
+    return <div className="p-8 text-sm text-content-muted">连接不存在或未配置</div>;
+  }
+
+  if (offline) {
+    return (
+      <div className="flex h-full flex-col">
+        <ConnBar conn={conn} />
+        <ConnOffline onRetry={loadAll} />
+      </div>
+    );
+  }
 
   // 可中止的延时：取消/卸载时立即醒来，不把定时器留在后台
   const sleep = (ms: number, signal?: AbortSignal) =>
@@ -1925,7 +1929,7 @@ export default function RabbitMQPage() {
                           {rowStr(m, "routing_key") || "—"}
                         </td>
                         <td className="px-2 py-1 text-center">
-                          {Boolean(m.redelivered) ? <Tag color="orange">redelivered</Tag> : <span className="text-content-faint">—</span>}
+                          {m.redelivered ? <Tag color="orange">redelivered</Tag> : <span className="text-content-faint">—</span>}
                         </td>
                         <td className="max-w-[240px] truncate px-2 py-1 font-mono text-content" title={pretty}>
                           {pretty}

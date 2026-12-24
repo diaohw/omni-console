@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getConnDb, setConnDb } from "../../lib/currentDb";
 import {
   Layers,
   Database,
@@ -267,8 +268,8 @@ export default function SchemaTree({
 
   const toggleDb = (db: string) => {
     const willOpen = !expandedDb[db];
-    // 记录当前库：表级接口自动带上（PostgreSQL 跨库）
-    localStorage.setItem("omni.currentDb", db);
+    // 记录当前库：表级接口自动带上（PostgreSQL 跨库），按连接分开存
+    setConnDb(connId, db);
     if (willOpen) {
       // 切换库：先清空列表再加载，避免短暂显示上一个库的表
       setDbState({});
@@ -579,7 +580,7 @@ export default function SchemaTree({
     conn,
     onOpen: onSelectTable,
     onDesign: onDesignTable,
-    onChanged: () => void reloadDb(curDb() || localStorage.getItem("omni.currentDb") || ""),
+    onChanged: () => void reloadDb(curDb() || getConnDb(connId) || ""),
     onSync: onSyncTable,
   });
 
@@ -1001,7 +1002,7 @@ export default function SchemaTree({
     }
   };
 
-  const curDb = () => localStorage.getItem("omni.currentDb") || conn?.database || undefined;
+  const curDb = () => getConnDb(connId) || conn?.database || undefined;
 
   /** 渲染某个库下的模式列表（DM 顶层、PG 库下一层都用它） */
   const renderSchemaList = (db: string, st: DbState) =>

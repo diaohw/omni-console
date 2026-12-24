@@ -10,6 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { useConnectionStore } from "../../stores/connectionStore";
+import { setConnDb } from "../../lib/currentDb";
 import { listDatabases, listSchemas } from "../../api/database";
 import type { ConnConfig } from "../../types";
 
@@ -264,8 +265,8 @@ export default function GlobalSearch({ compact = false }: { compact?: boolean })
     }
     const route = CONN_ROUTE[hit.conn.category || hit.conn.type] ?? "connections";
     if (hit.kind === "db" && route === "sql") {
-      // 打开该连接并定位到对应库
-      localStorage.setItem("omni.currentDb", hit.db);
+      // 打开该连接并定位到对应库（按连接写，避免影响其它连接）
+      setConnDb(hit.conn.id, hit.db);
     }
     navigate(`/${route}/${hit.conn.id}`);
   };

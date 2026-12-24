@@ -1,5 +1,6 @@
 import axios from "axios";
 import { useEngineStore } from "../stores/engineStore";
+import { getConnDb } from "../lib/currentDb";
 import { setupSafetyInterceptor } from "./safety";
 
 declare module "axios" {
@@ -39,15 +40,18 @@ http.interceptors.request.use((config) => {
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
-  // 表级接口自动带上当前库（PostgreSQL 跨库需要）
-  const db = localStorage.getItem("omni.currentDb");
+  // 表级接口自动带上「这个连接自己的」当前库（PostgreSQL 跨库需要）。
+  // 必须按 URL 里的连接 ID 取，不能读全局值：多连接/多标签共存时全局值会串台，
+  // 把 A 连接的库名发给 B 连接，后端只会回 500（库不存在）。
   const url = config.url ?? "";
+  const connMatch = /^\/database\/([^/?#]+)/.exec(url);
   const globalScoped =
     url.includes("/databases") || url.includes("/schemas") || url.includes("/stats");
   // 调用方显式传了 database（例如导出弹窗里选了另一个连接/库）就不要再覆盖
   const hasDbParam = config.params && Object.prototype.hasOwnProperty.call(config.params, "database");
-  if (db && url.startsWith("/database/") && !globalScoped && !hasDbParam) {
-    config.params = { ...(config.params ?? {}), database: db };
+  if (connMatch && !globalScoped && !hasDbParam) {
+    const db = getConnDb(decodeURIComponent(connMatch[1]));
+    if (db) config.params = { ...(config.params ?? {}), database: db };
   }
   return config;
 });

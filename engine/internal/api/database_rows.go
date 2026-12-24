@@ -22,6 +22,10 @@ func (h *DatabaseHandler) tableData(w http.ResponseWriter, r *http.Request) {
 	}
 	schema := r.URL.Query().Get("schema")
 	table := r.URL.Query().Get("table")
+	if table == "" {
+		writeErr(w, http.StatusBadRequest, errMissingTable)
+		return
+	}
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 {
