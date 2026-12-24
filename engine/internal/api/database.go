@@ -2,13 +2,13 @@ package api
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"omni-console/engine/internal/conn"
+	"omni-console/engine/internal/policy"
 	"omni-console/engine/internal/sqlexec"
 	"omni-console/engine/internal/store"
 )
@@ -26,26 +26,107 @@ func NewDatabaseHandler(exec *sqlexec.Executor, conns *conn.Service, st store.St
 	return &DatabaseHandler{exec: exec, conns: conns, store: st}
 }
 
-// isReadStatement 判断是否只读语句（只读连接下放行）。
-func isReadStatement(sql string) bool {
-	s := strings.ToUpper(strings.TrimSpace(sql))
-	for _, p := range []string{"SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE "} {
-		if strings.HasPrefix(s, p) {
-			return true
-		}
+// denyWriteSQL 统一写入安全网关（SQL 入口）：
+//  1. 使用 policy 分析器判断是否只读/风险级别（覆盖注释开头、多语句、CTE 写、EXPLAIN ANALYZE 等）
+//  2. 只读连接：默认 403，需携带有效的临时解锁令牌 X-Omni-Unlock
+//  3. 生产环境（extra.environment=production）或高危 SQL：要求一次性二次确认令牌 X-Omni-Confirm
+//  4. 所有放行/拒绝的写入尝试写审计日志（不记录任何密码/密钥）
+//
+// 返回 true 表示请求已被拦截（响应已写出），调用方应立即 return。
+func (h *DatabaseHandler) denyWriteSQL(w http.ResponseWriter, r *http.Request, cfg *conn.ConnConfig, action, sql string) bool {
+	if cfg == nil {
+		return false
 	}
-	return false
+	risk, reason := "medium", ""
+	if sql != "" {
+		a := policy.Analyze(sql, string(cfg.Type))
+		if a.ReadOnly {
+			return false
+		}
+		risk = a.Risk
+		reason = a.Reason
+	}
+	return enforceWriteGate(w, r, cfg, h.store, action, risk, reason, sql, sql)
 }
 
-// isDDL 判断首条语句是否为结构变更（用于审计）。
-func isDDL(sql string) bool {
-	s := strings.ToUpper(strings.TrimSpace(sql))
-	for _, p := range []string{"CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "COMMENT", "GRANT", "REVOKE"} {
-		if strings.HasPrefix(s, p) {
-			return true
-		}
+// denyWriteAction 非 SQL 写入入口（行编辑、DDL 设计器、维护、权限、导入、同步等）统一守卫。
+// risk 由入口自行标注（DDL/TRUNCATE 等传 high，其余 medium）。
+func (h *DatabaseHandler) denyWriteAction(w http.ResponseWriter, r *http.Request, cfg *conn.ConnConfig, action, risk string) bool {
+	if cfg == nil {
+		return false
 	}
-	return false
+	if risk == "" {
+		risk = "medium"
+	}
+	return enforceWriteGate(w, r, cfg, h.store, action, risk, "非查询写入操作", "", "")
+}
+
+// issueUnlock 为只读连接签发短时解锁令牌（60s 或 300s），仅允许数据库类连接。
+func (h *DatabaseHandler) issueUnlock(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cfg, err := h.conns.Get(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if !cfg.ReadOnly {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("该连接未开启只读模式，无需解锁"))
+		return
+	}
+	var req struct {
+		TTLSeconds int `json:"ttlSeconds"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	ttl := 60 * time.Second
+	if req.TTLSeconds == 300 {
+		ttl = 300 * time.Second
+	}
+	token, exp := policy.IssueUnlock(id, ttl)
+	auditWriteGuardWithStore(r, cfg, h.store, "unlock", "issued", "medium", fmt.Sprintf("ttl=%ds", int(ttl.Seconds())), "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":     token,
+		"expiresAt": exp.Unix(),
+		"ttl":       int(ttl.Seconds()),
+	})
+}
+
+// lockConn 提前锁定只读连接：撤销该连接全部临时解锁令牌。
+func (h *DatabaseHandler) lockConn(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cfg, err := h.conns.Get(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	policy.LockConnection(id, req.Token)
+	auditWriteGuardWithStore(r, cfg, h.store, "lock", "locked", "low", "", "")
+	writeJSON(w, http.StatusOK, map[string]any{"locked": true})
+}
+
+// approveConfirm 把二次确认挑战兑换为一次性写入令牌；只有用户显式确认后前端才会调用。
+func (h *DatabaseHandler) approveConfirm(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := h.conns.Get(id); err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	var req struct {
+		ChallengeID string `json:"challengeId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	token, ok := policy.ApproveChallenge(id, req.ChallengeID)
+	if !ok {
+		writeErr(w, http.StatusGone, fmt.Errorf("确认已过期或无效，请重新发起操作"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": token})
 }
 
 func truncate(s string, n int) string {
@@ -58,6 +139,9 @@ func truncate(s string, n int) string {
 // Register 注册数据库操作路由。
 func (h *DatabaseHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/database/{id}/query", h.query)
+	mux.HandleFunc("POST /api/database/{id}/safety/unlock", h.issueUnlock)
+	mux.HandleFunc("POST /api/database/{id}/safety/lock", h.lockConn)
+	mux.HandleFunc("POST /api/database/{id}/safety/confirm", h.approveConfirm)
 	h.registerStream(mux)
 	mux.HandleFunc("POST /api/database/{id}/exec", h.execSQL)
 	mux.HandleFunc("GET /api/dialects", h.dialects)
@@ -96,10 +180,20 @@ func (h *DatabaseHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/database/{id}/schema-doc", h.schemaDoc)
 	mux.HandleFunc("POST /api/database/{id}/table/compare", h.compareTable)
 	mux.HandleFunc("POST /api/database/{id}/table/sync-data", h.syncTableData)
+	// 跨连接/全对象结构对比与数据差异对比
+	mux.HandleFunc("POST /api/database/{id}/schema-compare", h.schemaCompare)
+	mux.HandleFunc("POST /api/database/{id}/schema-compare/apply", h.schemaCompareApply)
+	mux.HandleFunc("POST /api/database/{id}/data-compare", h.dataCompare)
+	mux.HandleFunc("POST /api/database/{id}/data-compare/apply", h.dataCompareApply)
+	// 字段血缘与测试数据生成
+	mux.HandleFunc("GET /api/database/{id}/lineage", h.columnLineage)
+	mux.HandleFunc("POST /api/database/{id}/table/generate-data", h.generateTableData)
 	mux.HandleFunc("POST /api/database/{id}/table/update", h.updateRow)
 	mux.HandleFunc("POST /api/database/{id}/table/insert", h.insertRow)
 	mux.HandleFunc("POST /api/database/{id}/table/insert-batch", h.insertBatch)
 	mux.HandleFunc("POST /api/database/{id}/table/delete", h.deleteRow)
+	mux.HandleFunc("POST /api/database/{id}/table/changes/preview", h.previewRowChanges)
+	mux.HandleFunc("POST /api/database/{id}/table/changes/apply", h.applyRowChanges)
 	// 库级导入 / 导出（Navicat 式「转储 SQL 文件」「运行 SQL 文件」）
 	mux.HandleFunc("POST /api/database/{id}/export/sql", h.exportSQL)
 	// 表数据导出（多表聚合 / 单表，引擎侧流式生成 csv、xlsx、json、xml、html、sql）
@@ -132,6 +226,17 @@ func cfgWithDatabase(r *http.Request, cfg *conn.ConnConfig) *conn.ConnConfig {
 	return &cp
 }
 
+// targetDatabase 返回用于生产库范围判断的目标库：优先显式 body db，其次连接默认库。
+func targetDatabase(cfg *conn.ConnConfig, db string) *conn.ConnConfig {
+	db = strings.TrimSpace(db)
+	if cfg == nil || db == "" || strings.EqualFold(db, strings.TrimSpace(cfg.Database)) {
+		return cfg
+	}
+	cp := *cfg
+	cp.Database = db
+	return &cp
+}
+
 func (h *DatabaseHandler) query(w http.ResponseWriter, r *http.Request) {
 	cfg, err := h.conns.Get(r.PathValue("id"))
 	if err != nil {
@@ -147,11 +252,7 @@ func (h *DatabaseHandler) query(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	// 只读连接：拒绝任何非查询语句（与 exec 入口保持同一套约束，
-	// 避免通过 query/stream 入口执行 ALTER/INSERT 等写语句绕过只读保护）
-	if cfg.ReadOnly && !isReadStatement(req.SQL) {
-		writeErr(w, http.StatusForbidden,
-			errors.New("该连接为只读模式，禁止执行写操作（可在连接编辑页关闭只读）"))
+	if h.denyWriteSQL(w, r, targetDatabase(cfg, req.Database), "query", req.SQL) {
 		return
 	}
 	result, err := h.exec.Query(r.Context(), cfg, req.SQL, req.Limit, req.Database)
@@ -177,10 +278,7 @@ func (h *DatabaseHandler) execSQL(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	// 只读连接：拒绝任何非查询语句
-	if cfg.ReadOnly && !isReadStatement(req.SQL) {
-		writeErr(w, http.StatusForbidden,
-			errors.New("该连接为只读模式，禁止执行写操作（可在连接编辑页关闭只读）"))
+	if h.denyWriteSQL(w, r, targetDatabase(cfg, req.Database), "exec", req.SQL) {
 		return
 	}
 
@@ -191,7 +289,7 @@ func (h *DatabaseHandler) execSQL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// DDL 审计
-	if h.store != nil && isDDL(req.SQL) {
+	if h.store != nil && policy.IsDDL(req.SQL, string(cfg.Type)) {
 		_ = h.store.AppendAudit(&store.AuditRecord{
 			Time:   time.Now().Unix(),
 			User:   auditUser(r),

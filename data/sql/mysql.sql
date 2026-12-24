@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS connection (
     ssh_user      VARCHAR(128) NOT NULL DEFAULT '',
     ssh_pass      VARCHAR(255) NOT NULL DEFAULT '',
     ssl_json      TEXT,
+    read_only     INTEGER      NOT NULL DEFAULT 0,
     created_at    VARCHAR(40)  NOT NULL,
     updated_at    VARCHAR(40)  NOT NULL
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
@@ -120,3 +121,18 @@ CREATE TABLE IF NOT EXISTS session (
     INDEX idx_session_expires (expires_at),
     INDEX idx_session_user (username)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '登录会话';
+
+-- ---------- 写入安全网关令牌（只读解锁 / 二次确认挑战 / 一次性确认）----------
+CREATE TABLE IF NOT EXISTS safety_token (
+    kind        VARCHAR(32)  NOT NULL,
+    token       VARCHAR(191) NOT NULL,
+    conn_id     VARCHAR(191) NOT NULL DEFAULT '',
+    action      VARCHAR(64)  NOT NULL DEFAULT '',
+    fingerprint VARCHAR(128) NOT NULL DEFAULT '',
+    risk        VARCHAR(16)  NOT NULL DEFAULT '',
+    reason      VARCHAR(255) NOT NULL DEFAULT '',
+    expires_at  BIGINT       NOT NULL,
+    PRIMARY KEY (kind, token),
+    INDEX idx_safety_token_conn (conn_id, kind),
+    INDEX idx_safety_token_expires (expires_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '写入安全网关令牌';

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { App, Button, Empty, Input, Spin } from "antd";
-import { Download, LayoutGrid, Maximize2, RefreshCw, Save, Search, ZoomIn, ZoomOut } from "lucide-react";
+import { Download, GitBranch, LayoutGrid, Maximize2, RefreshCw, Save, Search, ZoomIn, ZoomOut } from "lucide-react";
+import LineageModal from "./LineageModal";
 import {
   getERDiagram,
   getERLayout,
@@ -63,6 +64,7 @@ export default function ErDiagram() {
   const [keyword, setKeyword] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [showComments, setShowComments] = useState(false);
+  const [lineageOpen, setLineageOpen] = useState(false);
   /** 布局是否与已保存版本有差异（拖拽/缩放后置脏） */
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -310,6 +312,14 @@ export default function ErDiagram() {
         >
           {showComments ? "隐藏注释" : "显示注释"}
         </Button>
+        <Button
+          size="small"
+          type="text"
+          icon={<GitBranch className="h-3.5 w-3.5" />}
+          onClick={() => setLineageOpen(true)}
+        >
+          字段血缘
+        </Button>
         <Button size="small" type="text" icon={<Download className="h-3.5 w-3.5" />} onClick={exportPng}>
           导出 PNG
         </Button>
@@ -483,6 +493,17 @@ export default function ErDiagram() {
           </svg>
         )}
       </div>
+      <LineageModal
+        connId={connId}
+        open={lineageOpen}
+        onClose={() => setLineageOpen(false)}
+        database={
+          data?.dbType === "mysql" || data?.dbType === "clickhouse"
+            ? schema || data?.schema
+            : undefined
+        }
+        schema={schema || data?.schema || ""}
+      />
     </div>
   );
 }

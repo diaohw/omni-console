@@ -550,8 +550,7 @@ func (h *DatabaseHandler) importSQL(w http.ResponseWriter, r *http.Request) {
 		}
 		src = r.Body
 	}
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errReadOnlyConn)
+	if h.denyWriteAction(w, r, cfg, "import_sql", "high") {
 		return
 	}
 	if sc := req.Schema; sc != "" {
@@ -724,8 +723,7 @@ func (h *DatabaseHandler) insertBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg = cfgWithDatabase(r, cfg)
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errReadOnlyConn)
+	if h.denyWriteAction(w, r, cfg, "insert_batch", "medium") {
 		return
 	}
 	var req insertBatchReq

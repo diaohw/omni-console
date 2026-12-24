@@ -804,6 +804,44 @@ function GeneralTab({
         >
           只读连接（禁止执行写操作）
         </Checkbox>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-content-muted">环境标识</span>
+          <Select
+            size="small"
+            style={{ width: 150 }}
+            value={form.extra?.environment || "development"}
+            onChange={(v) =>
+              setForm((f) => {
+                const extra = { ...(f.extra ?? {}) };
+                if (v === "development") delete extra.environment;
+                else extra.environment = v;
+                return { ...f, extra };
+              })
+            }
+            options={[
+              { label: "开发 / 测试", value: "development" },
+              { label: "生产环境", value: "production" },
+            ]}
+          />
+          <Input
+            size="small"
+            style={{ width: 240 }}
+            placeholder="指定生产库（逗号分隔，可选）"
+            value={form.extra?.productionDatabases ?? ""}
+            onChange={(e) => {
+              const v = e.target.value;
+              setForm((f) => {
+                const extra = { ...(f.extra ?? {}) };
+                if (v.trim() === "") delete extra.productionDatabases;
+                else extra.productionDatabases = v;
+                return { ...f, extra };
+              });
+            }}
+          />
+          <span className="text-[11px] text-content-faint">
+            标记为生产后写操作需逐次确认；「指定生产库」可只标记部分库为生产（如共享连接中的 prod 库），高危 SQL/DDL 在任意环境都需要确认
+          </span>
+        </div>
       </div>
     </div>
   );

@@ -175,3 +175,35 @@ func (s *Swappable) SavePrefs(userID string, kv map[string]string) error {
 func (s *Swappable) DeletePrefs(userID string) error {
 	return s.Current().DeletePrefs(userID)
 }
+
+func (s *Swappable) ListBackupPlans(connID string) ([]*BackupPlanRecord, error) {
+	return s.Current().ListBackupPlans(connID)
+}
+
+func (s *Swappable) GetBackupPlan(id string) (*BackupPlanRecord, error) {
+	return s.Current().GetBackupPlan(id)
+}
+
+func (s *Swappable) SaveBackupPlan(r *BackupPlanRecord) error {
+	return s.Current().SaveBackupPlan(r)
+}
+
+func (s *Swappable) DeleteBackupPlan(id string) error {
+	return s.Current().DeleteBackupPlan(id)
+}
+
+func (s *Swappable) ListBackupHistory(connID, planID string, limit int) ([]*BackupHistoryRecord, error) {
+	return s.Current().ListBackupHistory(connID, planID, limit)
+}
+
+func (s *Swappable) GetBackupHistory(id string) (*BackupHistoryRecord, error) {
+	return s.Current().GetBackupHistory(id)
+}
+
+func (s *Swappable) SaveBackupHistory(r *BackupHistoryRecord) error {
+	return s.Current().SaveBackupHistory(r)
+}
+
+func (s *Swappable) DeleteBackupHistory(id string) error {
+	return s.Current().DeleteBackupHistory(id)
+}

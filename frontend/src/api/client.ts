@@ -1,5 +1,6 @@
 import axios from "axios";
 import { useEngineStore } from "../stores/engineStore";
+import { setupSafetyInterceptor } from "./safety";
 
 declare module "axios" {
   export interface AxiosRequestConfig<D = any, P = any> {
@@ -23,6 +24,9 @@ export const http = axios.create({
   baseURL: API_BASE,
   timeout: 30000,
 });
+
+// 写入安全网关：自动附带只读解锁令牌；处理生产/高危操作的二次确认与重放。
+setupSafetyInterceptor(http);
 
 // 注入鉴权 token（若已配置）。
 http.interceptors.request.use((config) => {

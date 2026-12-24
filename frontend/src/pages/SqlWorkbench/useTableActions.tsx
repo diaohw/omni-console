@@ -10,10 +10,12 @@ import {
   Download,
   Eraser,
   FileCode,
+  GitBranch,
   Pencil,
   Play,
   Trash,
   Trash2,
+  Wand2,
   Wrench,
   Zap,
 } from "lucide-react";
@@ -27,8 +29,11 @@ import {
   type MaintenanceOp,
 } from "../../api/database";
 import { MI } from "../../components/ui/menuIcons";
+import { useCapability } from "../../api/dialects";
 import type { ConnConfig } from "../../types";
 import { csvField, sqlVal } from "./exportFormats";
+import LineageModal from "./LineageModal";
+import GenerateDataModal from "./GenerateDataModal";
 
 /** 维护操作按连接缓存：右键菜单每次渲染都要用，避免重复请求。 */
 const opsCache = new Map<string, MaintenanceOp[]>();
@@ -55,12 +60,18 @@ const emptyDlg = { open: false, schema: "", table: "", name: "" };
 export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onSync }: Options) {
   const { message, modal } = App.useApp();
   const limit = useSettingsStore((s) => s.copyInsertLimit);
+  // 动作开关统一取自后端能力清单
+  const capDDL = useCapability(conn?.type, "ddl");
+  const capQuery = useCapability(conn?.type, "query");
+  const capDataTransfer = useCapability(conn?.type, "dataTransfer");
 
   // 操作后刷新：用「当前库」而不是 schema（PostgreSQL 的 schema 与库不同）
   const refreshScope = () => localStorage.getItem("omni.currentDb") || "";
   const [ddl, setDdl] = useState({ open: false, label: "建表语句", title: "", content: "" });
   const [renameDlg, setRenameDlg] = useState(emptyDlg);
   const [copyDlg, setCopyDlg] = useState(emptyDlg);
+  const [lineageDlg, setLineageDlg] = useState({ open: false, schema: "", table: "" });
+  const [genDlg, setGenDlg] = useState({ open: false, schema: "", table: "" });
   const [usage, setUsage] = useState({
     open: false,
     title: "",
@@ -420,7 +431,7 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
       menu={{
         items: [
           { key: "open", label: "浏览数据", icon: <Play className="h-3.5 w-3.5" /> },
-          { key: "design", label: "设计表", icon: MI.design },
+          { key: "design", label: "设计表", icon: MI.design, disabled: !capDDL },
           { key: "ddl", label: "查看建表语句", icon: <FileCode className="h-3.5 w-3.5" /> },
           { type: "divider" as const },
           { key: "copyName", label: "复制表名", icon: <Copy className="h-3.5 w-3.5" /> },
@@ -429,16 +440,31 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
             key: "copyInsert",
             label: "复制为 INSERT",
             icon: <ClipboardPaste className="h-3.5 w-3.5" />,
+            disabled: !capQuery,
           },
           { type: "divider" as const },
-          { key: "rename", label: "重命名表", icon: <Pencil className="h-3.5 w-3.5" /> },
-          { key: "duplicate", label: "复制表", icon: <CopyPlus className="h-3.5 w-3.5" /> },
-          ...(onSync
+          { key: "rename", label: "重命名表", icon: <Pencil className="h-3.5 w-3.5" />, disabled: !capDDL },
+          { key: "duplicate", label: "复制表", icon: <CopyPlus className="h-3.5 w-3.5" />, disabled: !capDDL },
+          ...(onSync && capDataTransfer
             ? [
                 {
                   key: "sync",
                   label: "同步到其他表…",
                   icon: <ArrowLeftRight className="h-3.5 w-3.5" />,
+                },
+              ]
+            : []),
+          ...(capQuery
+            ? [
+                {
+                  key: "lineage",
+                  label: "字段血缘分析",
+                  icon: <GitBranch className="h-3.5 w-3.5" />,
+                },
+                {
+                  key: "generateData",
+                  label: "生成测试数据…",
+                  icon: <Wand2 className="h-3.5 w-3.5" />,
                 },
               ]
             : []),
@@ -454,6 +480,7 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
                   key: "maintain",
                   label: "表维护",
                   icon: <Wrench className="h-3.5 w-3.5" />,
+                  disabled: !capDDL,
                   children: ops.map((op) => ({
                     key: `maintain:${op.key}`,
                     label: op.label,
@@ -467,17 +494,30 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
             label: "清空表",
             danger: true,
             icon: <Trash className="h-3.5 w-3.5" />,
+            disabled: !capDDL,
           },
           {
             key: "truncate",
             label: "截断表",
             danger: true,
             icon: <Eraser className="h-3.5 w-3.5" />,
+            disabled: !capDDL,
           },
-          { key: "drop", label: "删除表", danger: true, icon: <Trash2 className="h-3.5 w-3.5" /> },
+          { key: "drop", label: "删除表", danger: true, icon: <Trash2 className="h-3.5 w-3.5" />, disabled: !capDDL },
         ],
         onClick: ({ key, domEvent }) => {
           domEvent.stopPropagation();
+          if (
+            !capDDL &&
+            ["design", "rename", "duplicate", "clear", "truncate", "drop"].includes(key)
+          ) {
+            message.warning("当前数据源不支持结构变更");
+            return;
+          }
+          if (key.startsWith("maintain:") && !capDDL) {
+            message.warning("当前数据源不支持表维护");
+            return;
+          }
           if (key === "open") onOpen?.(schema, table);
           else if (key === "design") onDesign?.(schema, table);
           else if (key === "ddl") void showDDL(schema, table);
@@ -490,6 +530,8 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
           else if (key === "duplicate")
             setCopyDlg({ open: true, schema, table, name: `${table}_copy` });
           else if (key === "sync") onSync?.(schema, table);
+          else if (key === "lineage") setLineageDlg({ open: true, schema, table });
+          else if (key === "generateData") setGenDlg({ open: true, schema, table });
           else if (key === "exportCsv") void exportCsv(schema, table);
           else if (key === "updateTpl") void copyUpdateTemplate(schema, table);
           else if (key === "indexUsage") void showIndexUsage(schema, table);
@@ -510,6 +552,26 @@ export function useTableActions({ connId, conn, onOpen, onDesign, onChanged, onS
 
   const modals = (
     <>
+      <LineageModal
+        connId={connId}
+        conn={conn}
+        open={lineageDlg.open}
+        onClose={() => setLineageDlg((s) => ({ ...s, open: false }))}
+        database={isMySQL ? lineageDlg.schema : conn?.database}
+        schema={lineageDlg.schema}
+        focusTable={lineageDlg.table}
+      />
+      <GenerateDataModal
+        connId={connId}
+        conn={conn}
+        open={genDlg.open}
+        onClose={() => setGenDlg((s) => ({ ...s, open: false }))}
+        database={isMySQL ? genDlg.schema : conn?.database}
+        schema={genDlg.schema}
+        table={genDlg.table}
+        onApplied={() => onChanged?.(refreshScope())}
+      />
+
       <Modal
         open={ddl.open}
         title={`${ddl.label} · ${ddl.title}`}

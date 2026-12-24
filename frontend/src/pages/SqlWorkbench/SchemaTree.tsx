@@ -504,6 +504,7 @@ export default function SchemaTree({
                               </Group>
                             )}
 
+                                                        {(caps.supports.function || caps.supports.procedure) && (
                                                         <Group
                               label={caps.labels?.procedure ?? caps.labels?.function ?? "函数"}
                               count={filterBy(st.procedures, schema).length}
@@ -522,6 +523,7 @@ export default function SchemaTree({
                                 </div>
                               ))}
                             </Group>
+                            )}
     </>
   );
 
@@ -533,9 +535,9 @@ export default function SchemaTree({
 
   // 方言能力由后端下发（按 database / middleware / nosql 分类）
   const caps = useDialectCaps(conn?.type);
-  // 标识符引用风格由后端下发（backtick / double）；ClickHouse 固定反引号
+  // 标识符引用风格由后端能力清单下发（backtick / double）
   const qi = (name: string) =>
-    caps.quote === "backtick" || conn?.type === "clickhouse" ? `\`${name}\`` : `"${name}"`;
+    caps.quote === "backtick" ? `\`${name}\`` : `"${name}"`;
   const qualified = (schema: string, table: string) => `${qi(schema)}.${qi(table)}`;
 
   const reloadDb = async (db: string) => {
@@ -618,13 +620,13 @@ export default function SchemaTree({
   const dbType = conn?.type ?? "";
   const isPg = dbType === "postgresql";
   const isMysql = dbType === "mysql";
-  /** PostgreSQL / 达梦有多模式概念；MySQL / ClickHouse 的库就是 schema（无独立模式层） */
-  const hasSchema = isPg || dbType === "dm";
+  /** 是否有多模式概念由能力清单下发；MySQL / ClickHouse 无独立模式层 */
+  const hasSchema = caps.supports.schema;
 
-  /** 统一执行 DDL：只读连接直接拦掉，失败把后端错误贴出来 */
+  /** 统一执行 DDL：不支持 DDL 的连接直接拦掉，只读连接由服务端统一解锁网关处理 */
   const runSql = async (sql: string, opts?: { db?: string; schema?: string }) => {
-    if (conn?.readOnly) {
-      message.warning("该连接是只读连接，禁止执行 DDL");
+    if (!caps.supports.ddl) {
+      message.warning("当前数据源不支持结构变更");
       return false;
     }
     try {
@@ -784,9 +786,9 @@ export default function SchemaTree({
     items: [
       { key: "open", label: "打开表列表", icon: <FolderTree className="h-3.5 w-3.5" /> },
       { key: "newQuery", label: "新建查询", icon: <FileCode className="h-3.5 w-3.5" /> },
-      { key: "newTable", label: "新建表", icon: <Table className="h-3.5 w-3.5" /> },
+      { key: "newTable", label: "新建表", icon: <Table className="h-3.5 w-3.5" />, disabled: !caps.supports.ddl },
       ...(hasSchema
-        ? [{ key: "newSchema", label: "新建模式", icon: <Layers className="h-3.5 w-3.5" /> }]
+        ? [{ key: "newSchema", label: "新建模式", icon: <Layers className="h-3.5 w-3.5" />, disabled: !caps.supports.ddl }]
         : []),
       { type: "divider" as const },
       { key: "props", label: "库属性", icon: <Info className="h-3.5 w-3.5" /> },
@@ -800,7 +802,7 @@ export default function SchemaTree({
       { key: "copyName", label: "复制库名", icon: <Copy className="h-3.5 w-3.5" /> },
       { key: "copyDsn", label: "复制连接 DSN", icon: <Copy className="h-3.5 w-3.5" /> },
       { type: "divider" as const },
-      { key: "drop", label: "删除数据库", danger: true, icon: <Trash2 className="h-3.5 w-3.5" /> },
+      { key: "drop", label: "删除数据库", danger: true, icon: <Trash2 className="h-3.5 w-3.5" />, disabled: !caps.supports.ddl },
     ],
     onClick: ({ key, domEvent }) => {
       domEvent.stopPropagation();
@@ -827,10 +829,10 @@ export default function SchemaTree({
   const schemaMenu = (db: string, sch: string): MenuProps => ({
     items: [
       { key: "newQuery", label: "新建查询", icon: <FileCode className="h-3.5 w-3.5" /> },
-      { key: "newTable", label: "新建表", icon: <Table className="h-3.5 w-3.5" /> },
+      { key: "newTable", label: "新建表", icon: <Table className="h-3.5 w-3.5" />, disabled: !caps.supports.ddl },
       { type: "divider" as const },
       { key: "stats", label: "模式统计", icon: <ListOrdered className="h-3.5 w-3.5" /> },
-      { key: "grant", label: "授予 SELECT 权限", icon: <ShieldCheck className="h-3.5 w-3.5" /> },
+      { key: "grant", label: "授予 SELECT 权限", icon: <ShieldCheck className="h-3.5 w-3.5" />, disabled: !caps.supports.userMgr },
       { key: "refresh", label: "刷新", icon: <RefreshCw className="h-3.5 w-3.5" /> },
       { type: "divider" as const },
       ...(isPg
@@ -847,6 +849,7 @@ export default function SchemaTree({
         label: "删除模式",
         danger: true,
         icon: <Trash2 className="h-3.5 w-3.5" />,
+        disabled: !caps.supports.ddl,
       },
       { type: "divider" as const },
       { key: "copyPrefix", label: "复制模式前缀", icon: <Copy className="h-3.5 w-3.5" /> },

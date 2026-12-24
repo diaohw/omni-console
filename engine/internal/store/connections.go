@@ -9,7 +9,7 @@ import (
 
 // user 是保留字，必须按方言引用（PG/SQLite 双引号，MySQL 反引号）。
 func (s *SQLStore) connColumns() string {
-	return "id,name,category,type,host,port," + s.q("user") + ",password_enc," + s.q("database") + ",group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,created_at,updated_at"
+	return "id,name,category,type,host,port," + s.q("user") + ",password_enc," + s.q("database") + ",group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,read_only,created_at,updated_at"
 }
 
 func (s *SQLStore) ListConnections() ([]*ConnRecord, error) {
@@ -36,18 +36,22 @@ func (s *SQLStore) GetConnection(id string) (*ConnRecord, error) {
 }
 
 func (s *SQLStore) SaveConnection(r *ConnRecord) error {
-	cols := "id,name,category,type,host,port," + s.q("user") + ",password_enc," + s.q("database") + ",group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,created_at,updated_at"
-	placeholders := "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
+	readOnly := 0
+	if r.ReadOnly {
+		readOnly = 1
+	}
+	cols := "id,name,category,type,host,port," + s.q("user") + ",password_enc," + s.q("database") + ",group_id,group_name,tags_json,extra_json,ssh_host,ssh_port,ssh_user,ssh_pass,ssl_json,read_only,created_at,updated_at"
+	placeholders := "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?"
 	upsert := `INSERT INTO connection (` + cols + `) VALUES (` + placeholders + `) ` +
 		s.onConflict([]string{"id"}, []string{
 			"name", "category", "type", "host", "port", "user", "password_enc", "database",
 			"group_id", "group_name", "tags_json", "extra_json", "ssh_host", "ssh_port",
-			"ssh_user", "ssh_pass", "ssl_json", "updated_at",
+			"ssh_user", "ssh_pass", "ssl_json", "read_only", "updated_at",
 		})
 	_, err := s.Exec(upsert,
 		r.ID, r.Name, r.Category, r.Type, r.Host, r.Port, r.User, r.PasswordEnc, r.Database, r.GroupID,
 		r.GroupName, r.TagsJSON, r.ExtraJSON, r.SSHHost, r.SSHPort, r.SSHUser, r.SSHPassEnc,
-		nullJSON(r.SSLJSON),
+		nullJSON(r.SSLJSON), readOnly,
 		r.CreatedAt.UTC().Format(timeLayout), r.UpdatedAt.UTC().Format(timeLayout),
 	)
 	return err
@@ -122,16 +126,18 @@ func (s *SQLStore) DeleteDBConnection(id string) error {
 
 func scanConn(sc scanner) (*ConnRecord, error) {
 	var r ConnRecord
+	var readOnly int
 	var createdAt, updatedAt string
 	err := sc.Scan(
 		&r.ID, &r.Name, &r.Category, &r.Type, &r.Host, &r.Port, &r.User, &r.PasswordEnc, &r.Database,
 		&r.GroupID, &r.GroupName, &r.TagsJSON, &r.ExtraJSON,
-		&r.SSHHost, &r.SSHPort, &r.SSHUser, &r.SSHPassEnc, &r.SSLJSON,
+		&r.SSHHost, &r.SSHPort, &r.SSHUser, &r.SSHPassEnc, &r.SSLJSON, &readOnly,
 		&createdAt, &updatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	r.ReadOnly = readOnly != 0
 	r.CreatedAt, _ = time.Parse(timeLayout, createdAt)
 	r.UpdatedAt, _ = time.Parse(timeLayout, updatedAt)
 	return &r, nil

@@ -28,7 +28,9 @@ type ConnRecord struct {
 	SSHUser     string
 	SSHPassEnc  string
 	// SSLJSON 非数据库连接的 TLS 配置（Redis / MongoDB / ES / Kafka / RabbitMQ / ZooKeeper）
-	SSLJSON   string
+	SSLJSON string
+	// ReadOnly 只读标记（非数据库连接也持久化；数据库类以 db_connection.read_only 为准）
+	ReadOnly  bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
@@ -66,6 +68,18 @@ func Open(driver, dsn string) (Store, error) {
 	default:
 		return nil, fmt.Errorf("不支持的存储驱动: %s（可选 sqlite / postgres / mysql）", driver)
 	}
+}
+
+// Migrate 打开元数据存储执行结构迁移，随即关闭连接。
+//
+// 供 `-migrate-only` 使用：在独立 Job / init container 里先迁移，
+// 再启动服务，避免多实例同时启动时抢同一把迁移锁。
+func Migrate(driver, dsn string) error {
+	st, err := Open(driver, dsn)
+	if err != nil {
+		return err
+	}
+	return st.Close()
 }
 
 // GroupRecord 连接分组持久化记录（独立表 connection_group）。
@@ -135,12 +149,12 @@ type DBConnectionRecord struct {
 	Database         string
 	RememberPassword bool
 	// ReadOnly 只读连接：拒绝一切非查询语句
-	ReadOnly bool
-	SSLJSON  string
-	HTTPJSON         string
-	AdvancedJSON     string
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	ReadOnly     bool
+	SSLJSON      string
+	HTTPJSON     string
+	AdvancedJSON string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // ERLayoutRecord ER 图的布局（独立表 er_layout）。
@@ -150,6 +164,39 @@ type ERLayoutRecord struct {
 	Schema     string    `json:"schema"`
 	LayoutJSON string    `json:"layoutJson"` // 前端序列化的节点坐标/缩放/平移
 	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+// BackupPlanRecord 备份计划（backup_plan）。ConfigJSON 保存完整计划参数。
+type BackupPlanRecord struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	ConnID     string    `json:"connId"`
+	ConnName   string    `json:"connName"`
+	ConfigJSON string    `json:"configJson"`
+	Enabled    bool      `json:"enabled"`
+	NextRunAt  int64     `json:"nextRunAt"`
+	CreatedAt  time.Time `json:"createdAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+// BackupHistoryRecord 一次备份执行记录（backup_history）。
+type BackupHistoryRecord struct {
+	ID          string    `json:"id"`
+	PlanID      string    `json:"planId"`
+	ConnID      string    `json:"connId"`
+	ConnName    string    `json:"connName"`
+	TriggerType string    `json:"triggerType"` // manual / schedule
+	Status      string    `json:"status"`      // running / success / failed / cancelled
+	FilePath    string    `json:"filePath"`
+	FileName    string    `json:"fileName"`
+	Format      string    `json:"format"`
+	FileSize    int64     `json:"fileSize"`
+	TablesJSON  string    `json:"tablesJson"`
+	Error       string    `json:"error"`
+	StartedAt   int64     `json:"startedAt"`
+	FinishedAt  int64     `json:"finishedAt"`
+	ElapsedMs   int64     `json:"elapsedMs"`
+	CreatedAt   time.Time `json:"createdAt"`
 }
 
 // Store 存储接口：连接配置 + 用户 + 审计日志。
@@ -214,6 +261,16 @@ type Store interface {
 	SavePrefs(userID string, kv map[string]string) error
 	// DeletePrefs 清空某用户的全部偏好。
 	DeletePrefs(userID string) error
+
+	// ---- 计划备份与备份历史 ----
+	ListBackupPlans(connID string) ([]*BackupPlanRecord, error)
+	GetBackupPlan(id string) (*BackupPlanRecord, error)
+	SaveBackupPlan(r *BackupPlanRecord) error
+	DeleteBackupPlan(id string) error
+	ListBackupHistory(connID, planID string, limit int) ([]*BackupHistoryRecord, error)
+	GetBackupHistory(id string) (*BackupHistoryRecord, error)
+	SaveBackupHistory(r *BackupHistoryRecord) error
+	DeleteBackupHistory(id string) error
 
 	Close() error
 }

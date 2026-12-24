@@ -13,12 +13,17 @@ export interface DialectSupports {
   userMgr: boolean;
   ddl: boolean;
   query: boolean;
+  /** 工作台动作能力 */
+  tableDataEdit: boolean;
+  dataTransfer: boolean;
+  diagram: boolean;
+  schemaDoc: boolean;
 }
 
 export interface DialectCapability {
   type: string;
   label: string;
-  category: string; // database / middleware / nosql
+  category: string; // database / nosql / timeseries / middleware / ssh
   supports: DialectSupports;
   labels?: Record<string, string>;
   /** 标识符引用风格：backtick（MySQL）/ double（PG） */
@@ -43,6 +48,10 @@ const EMPTY: DialectCapability = {
     userMgr: false,
     ddl: false,
     query: false,
+    tableDataEdit: false,
+    dataTransfer: false,
+    diagram: false,
+    schemaDoc: false,
   },
   labels: {},
   quote: "double",
@@ -79,4 +88,12 @@ export function useDialectCaps(type?: string): DialectCapability {
       .catch(() => setCaps({}));
   }, []);
   return capsOf(caps, type);
+}
+
+/** 统一动作能力判断：未知/未加载时返回 false，页面据此隐藏或禁用动作。 */
+export function useCapability(
+  type: string | undefined,
+  key: keyof DialectSupports
+): boolean {
+  return useDialectCaps(type).supports[key];
 }

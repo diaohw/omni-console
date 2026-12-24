@@ -1,6 +1,6 @@
 package dialect
 
-// Supports 描述方言支持的对象能力，供前端决定树里显示哪些节点。
+// Supports 描述方言支持的对象能力，供前端决定树里显示哪些节点、工具栏开放哪些动作。
 type Supports struct {
 	Schema    bool `json:"schema"`    // 是否有「模式」层
 	View      bool `json:"view"`      // 普通视图
@@ -12,13 +12,18 @@ type Supports struct {
 	UserMgr   bool `json:"userMgr"`   // 用户/权限管理
 	DDL       bool `json:"ddl"`       // 结构变更（设计表）
 	Query     bool `json:"query"`     // SQL 查询/执行
+	// 工作台动作能力（Capability Manifest 扩展）：页面只按能力开关展示动作，不再散落 dbType 判断。
+	TableDataEdit bool `json:"tableDataEdit"` // 表数据增删改
+	DataTransfer  bool `json:"dataTransfer"`  // 库级导入/导出/传输
+	Diagram       bool `json:"diagram"`       // ER 图
+	SchemaDoc     bool `json:"schemaDoc"`     // 结构文档导出
 }
 
 // Capability 单个方言的能力描述。
 type Capability struct {
 	Type     string            `json:"type"`
 	Label    string            `json:"label"`
-	Category string            `json:"category"` // database / middleware / nosql
+	Category string            `json:"category"` // database / nosql / timeseries / middleware / ssh
 	Supports Supports          `json:"supports"`
 	Labels   map[string]string `json:"labels,omitempty"` // 覆盖默认节点名，如 procedure→存储过程
 	// Quote 标识符引用风格：backtick（反引号，MySQL） / double（双引号，PG/达梦）
@@ -37,6 +42,7 @@ var Capabilities = map[string]map[string]Capability{
 				Schema: true, View: true, Matview: true, Function: true,
 				Procedure: true, Trigger: true, Check: true, UserMgr: true,
 				DDL: true, Query: true,
+				TableDataEdit: true, DataTransfer: true, Diagram: true, SchemaDoc: true,
 			},
 			Labels: map[string]string{"schema": "模式", "function": "函数"},
 			Quote:  "double",
@@ -49,6 +55,7 @@ var Capabilities = map[string]map[string]Capability{
 				Schema: false, View: true, Matview: false, Function: true,
 				Procedure: true, Trigger: true, Check: true, UserMgr: true,
 				DDL: true, Query: true,
+				TableDataEdit: true, DataTransfer: true, Diagram: true, SchemaDoc: true,
 			},
 			Labels: map[string]string{"procedure": "存储过程"},
 			Quote:  "backtick",
@@ -62,6 +69,7 @@ var Capabilities = map[string]map[string]Capability{
 				Schema: true, View: true, Matview: false, Function: true,
 				Procedure: true, Trigger: true, Check: true, UserMgr: true,
 				DDL: true, Query: true,
+				TableDataEdit: true, DataTransfer: true, Diagram: true, SchemaDoc: true,
 			},
 			Labels: map[string]string{"schema": "模式", "function": "函数"},
 			Quote:  "double",
@@ -75,6 +83,7 @@ var Capabilities = map[string]map[string]Capability{
 				Schema: false, View: true, Matview: true, Function: true,
 				Procedure: false, Trigger: false, Check: false, UserMgr: true,
 				DDL: true, Query: true,
+				TableDataEdit: true, DataTransfer: true, Diagram: true, SchemaDoc: true,
 			},
 			Labels: map[string]string{"function": "函数", "matview": "物化视图"},
 			Quote:  "backtick",
@@ -105,6 +114,16 @@ var Capabilities = map[string]map[string]Capability{
 		},
 	},
 
+	"timeseries": {
+		"influxdb": {
+			Type:     "influxdb",
+			Label:    "InfluxDB",
+			Category: "timeseries",
+			Supports: Supports{},
+			Labels:   map[string]string{},
+		},
+	},
+
 	"middleware": {
 		"kafka": {
 			Type:     "kafka",
@@ -120,10 +139,34 @@ var Capabilities = map[string]map[string]Capability{
 			Supports: Supports{},
 			Labels:   map[string]string{},
 		},
+		"rocketmq": {
+			Type:     "rocketmq",
+			Label:    "RocketMQ",
+			Category: "middleware",
+			Supports: Supports{},
+			Labels:   map[string]string{},
+		},
+		"mqtt": {
+			Type:     "mqtt",
+			Label:    "MQTT",
+			Category: "middleware",
+			Supports: Supports{},
+			Labels:   map[string]string{},
+		},
 		"zookeeper": {
 			Type:     "zookeeper",
 			Label:    "ZooKeeper",
 			Category: "middleware",
+			Supports: Supports{},
+			Labels:   map[string]string{},
+		},
+	},
+
+	"ssh": {
+		"ssh": {
+			Type:     "ssh",
+			Label:    "SSH / SFTP",
+			Category: "ssh",
 			Supports: Supports{},
 			Labels:   map[string]string{},
 		},

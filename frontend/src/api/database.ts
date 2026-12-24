@@ -91,13 +91,15 @@ export async function startQueryStream(
     chunk?: number;
     database?: string;
     schema?: string;
+    /** 取消执行：abort 后浏览器断开请求，服务端 request context 随之取消 */
+    signal?: AbortSignal;
   } = {}
 ): Promise<StreamChunk> {
-  const { limit = 0, chunk = 500, database, schema } = opts;
+  const { limit = 0, chunk = 500, database, schema, signal } = opts;
   const { data } = await http.post<StreamChunk>(
     `/database/${id}/query/stream`,
     { sql, limit, chunk, database },
-    { params: schema ? { schema } : undefined, timeout: 120000 }
+    { params: schema ? { schema } : undefined, timeout: 120000, signal }
   );
   return data;
 }
@@ -161,12 +163,13 @@ export async function execDatabase(
   sql: string,
   database?: string,
   /** PostgreSQL 模式：后端执行前 SET search_path */
-  schema?: string
+  schema?: string,
+  signal?: AbortSignal
 ): Promise<ExecResult> {
   const { data } = await http.post<ExecResult>(
     `/database/${id}/exec`,
     { sql, database },
-    { params: schema ? { schema } : undefined }
+    { params: schema ? { schema } : undefined, signal }
   );
   return data;
 }
@@ -215,9 +218,16 @@ export async function listSchemas(id: string, database?: string): Promise<string
   return data;
 }
 
-export async function listTables(id: string, schema?: string): Promise<TableMeta[]> {
+export async function listTables(
+  id: string,
+  schema?: string,
+  database?: string
+): Promise<TableMeta[]> {
   const { data } = await http.get<TableMeta[]>(`/database/${id}/tables`, {
-    params: { schema: schema || "" },
+    params: {
+      schema: schema || "",
+      ...(database !== undefined ? { database } : {}),
+    },
   });
   return data;
 }
@@ -410,12 +420,14 @@ export async function updateRow(
   schema: string,
   table: string,
   set: Record<string, unknown>,
-  where: Record<string, unknown>
+  where: Record<string, unknown>,
+  defaults?: string[]
 ): Promise<ExecResult> {
   const { data } = await http.post<ExecResult>(`/database/${id}/table/update`, {
     schema,
     table,
     set,
+    defaults: defaults?.length ? defaults : undefined,
     where,
   });
   return data;
@@ -448,6 +460,85 @@ export async function deleteRow(
     table,
     where,
   });
+  return data;
+}
+
+export type RowChangeKind = "insert" | "update" | "delete";
+
+/** 行级待提交变更：与后端 PreviewRowChanges / ApplyRowChanges 请求结构一致。 */
+export interface RowChange {
+  kind: RowChangeKind;
+  set?: Record<string, unknown>;
+  /** UPDATE 时设置为 DEFAULT 的列 */
+  defaults?: string[];
+  where?: Record<string, unknown>;
+  columns?: string[];
+  values?: unknown[];
+}
+
+export interface ChangeStatement {
+  index: number;
+  kind: RowChangeKind;
+  sql: string;
+}
+
+export interface ChangePreview {
+  statements: ChangeStatement[];
+  summary: string;
+  counts: Record<string, number>;
+  transactional: boolean;
+}
+
+export interface ChangeResult {
+  index: number;
+  kind: RowChangeKind;
+  sql: string;
+  status: "pending" | "applied" | "failed" | "skipped" | "rolled_back";
+  affected: number;
+  error?: string;
+}
+
+export interface ApplyChangesResult {
+  success: boolean;
+  committed: boolean;
+  rolledBack: boolean;
+  transactional: boolean;
+  total: number;
+  applied: number;
+  failed: number;
+  affected: number;
+  elapsedMs: number;
+  error?: string;
+  results: ChangeResult[];
+}
+
+/** 生成待提交变更 SQL 预览（后端生成，不执行写入）。 */
+export async function previewRowChanges(
+  id: string,
+  schema: string,
+  table: string,
+  changes: RowChange[]
+): Promise<ChangePreview> {
+  const { data } = await http.post<ChangePreview>(`/database/${id}/table/changes/preview`, {
+    schema,
+    table,
+    changes,
+  });
+  return data;
+}
+
+/** 批量应用行级变更：事务型数据库整体提交/回滚，ClickHouse 返回逐项明细。 */
+export async function applyRowChanges(
+  id: string,
+  schema: string,
+  table: string,
+  changes: RowChange[]
+): Promise<ApplyChangesResult> {
+  const { data } = await http.post<ApplyChangesResult>(
+    `/database/${id}/table/changes/apply`,
+    { schema, table, changes },
+    { timeout: 0 }
+  );
   return data;
 }
 
@@ -1512,4 +1603,262 @@ export async function downloadSchemaDoc(id: string, opts: SchemaDocOptions): Pro
   setTimeout(() => URL.revokeObjectURL(url), 1500);
   const tables = Number(res.headers["x-export-tables"] ?? 0);
   return tables > 0 ? `${filename}（${tables} 张表）` : filename;
+}
+
+// ---- A7：跨连接 / 跨方言结构对比与数据差异同步 ----
+
+export interface CompareSide {
+  connId?: string;
+  database?: string;
+  schema?: string;
+  table?: string;
+}
+
+export interface SchemaSide {
+  connId: string;
+  connName: string;
+  dbType: string;
+  database: string;
+  schema: string;
+}
+
+export interface SchemaObjectDiff {
+  key: string;
+  kind: "table" | "view" | "routine" | "trigger" | "sequence" | string;
+  name: string;
+  sourceName?: string;
+  targetName?: string;
+  action: "add" | "drop" | "modify" | string;
+  detail: string;
+  details: string[];
+  sourceDdl?: string;
+  targetDdl?: string;
+  deploySql: string[];
+  rollbackSql: string[];
+  renameCandidates?: string[];
+  dependencies: string[];
+  impacts: string[];
+  compatible: boolean;
+  incompatibleReason?: string;
+}
+
+export interface SchemaDeploymentReview {
+  targetConnId: string;
+  targetConnName: string;
+  targetDatabase: string;
+  targetSchema: string;
+  statementCount: number;
+  transactional: boolean;
+  highRisk: boolean;
+  warnings: string[];
+  statements: string[];
+  rollbackStatements: string[];
+}
+
+export interface SchemaCompareSummary {
+  total: number;
+  added: number;
+  modified: number;
+  dropped: number;
+  renameCandidates: number;
+  incompatible: number;
+}
+
+export interface SchemaCompareResult {
+  source: SchemaSide;
+  target: SchemaSide;
+  objects: SchemaObjectDiff[];
+  summary: SchemaCompareSummary;
+  deployment: SchemaDeploymentReview;
+  warnings: string[];
+}
+
+export async function schemaCompare(
+  id: string,
+  body: { source: CompareSide; target: CompareSide; table?: string; dropExtra: boolean }
+): Promise<SchemaCompareResult> {
+  const { data } = await http.post<SchemaCompareResult>(`/database/${id}/schema-compare`, body);
+  return data;
+}
+
+export interface SchemaApplyResult {
+  success: boolean;
+  applied: number;
+  total: number;
+  rolledBack: boolean;
+  error?: string;
+  results: Array<Record<string, unknown>>;
+}
+
+export async function schemaCompareApply(
+  id: string,
+  body: { source: CompareSide; target: CompareSide; table?: string; dropExtra: boolean }
+): Promise<SchemaApplyResult> {
+  const { data } = await http.post<SchemaApplyResult>(`/database/${id}/schema-compare/apply`, body);
+  return data;
+}
+
+export interface DataCompareCounts {
+  sourceRows: number;
+  targetRows: number;
+  insert: number;
+  update: number;
+  delete: number;
+  same: number;
+}
+
+export interface DataCompareRow {
+  keyId: string;
+  key: Record<string, unknown>;
+  action: "insert" | "update" | "delete" | string;
+  changed: string[];
+  source?: Record<string, unknown>;
+  target?: Record<string, unknown>;
+  sql: string;
+}
+
+export interface DataCompareResult {
+  source: SchemaSide;
+  target: SchemaSide;
+  keyColumns: string[];
+  columns: string[];
+  sourceTruncated: boolean;
+  targetTruncated: boolean;
+  counts: DataCompareCounts;
+  rows: DataCompareRow[];
+  statements: string[];
+  warnings?: string[];
+}
+
+export async function dataCompare(
+  id: string,
+  body: {
+    source: CompareSide;
+    target: CompareSide;
+    keyColumns?: string[];
+    maxRows?: number;
+  }
+): Promise<DataCompareResult> {
+  const { data } = await http.post<DataCompareResult>(`/database/${id}/data-compare`, body);
+  return data;
+}
+
+export interface DataApplyStatementResult {
+  index: number;
+  sql: string;
+  status: "applied" | "failed" | "skipped" | "rolled_back" | string;
+  error?: string;
+}
+
+export interface DataApplyResult {
+  success: boolean;
+  transactional: boolean;
+  rolledBack: boolean;
+  total: number;
+  applied: number;
+  failed: number;
+  results: DataApplyStatementResult[];
+}
+
+export interface DataCompareApplyResult {
+  source: SchemaSide;
+  target: SchemaSide;
+  selected: number;
+  compare?: DataCompareResult;
+  apply: DataApplyResult;
+}
+
+export async function dataCompareApply(
+  id: string,
+  body: {
+    source: CompareSide;
+    target: CompareSide;
+    keyColumns?: string[];
+    maxRows?: number;
+    keys?: string[];
+  }
+): Promise<DataCompareApplyResult> {
+  const { data } = await http.post<DataCompareApplyResult>(`/database/${id}/data-compare/apply`, body);
+  return data;
+}
+
+// ---- A11：字段血缘与测试数据生成 ----
+
+export interface ColumnLineageNode {
+  id: string;
+  schema: string;
+  table: string;
+  column: string;
+  dataType: string;
+  primaryKey: boolean;
+  tableKind: "table" | "view" | string;
+}
+
+export interface ColumnLineageEdge {
+  id: string;
+  from: string;
+  to: string;
+  kind: "fk" | "view" | "name" | string;
+  confidence: "high" | "medium" | "low" | string;
+  score: number;
+  evidence: string;
+}
+
+export interface ColumnLineageResult {
+  schema: string;
+  nodes: ColumnLineageNode[];
+  edges: ColumnLineageEdge[];
+  summary: {
+    tables: number;
+    views: number;
+    columns: number;
+    edges: number;
+    foreignKeyEdges: number;
+    viewEdges: number;
+    nameEdges: number;
+  };
+  warnings?: string[];
+}
+
+export async function getColumnLineage(
+  id: string,
+  database?: string,
+  schema?: string
+): Promise<ColumnLineageResult> {
+  const { data } = await http.get<ColumnLineageResult>(`/database/${id}/lineage`, {
+    params: { database: database ?? "", schema: schema ?? "" },
+  });
+  return data;
+}
+
+export interface GeneratedDataResult {
+  table: string;
+  schema: string;
+  columns: string[];
+  columnTypes: string[];
+  rows: unknown[][];
+  sql: string[];
+  seed: number;
+  applied: boolean;
+  inserted: number;
+  result?: unknown;
+  warnings?: string[];
+}
+
+export async function generateTableData(
+  id: string,
+  body: {
+    database?: string;
+    schema?: string;
+    table: string;
+    rows: number;
+    seed?: number;
+    apply?: boolean;
+  }
+): Promise<GeneratedDataResult> {
+  const { data } = await http.post<GeneratedDataResult>(
+    `/database/${id}/table/generate-data`,
+    body
+  );
+  return data;
 }

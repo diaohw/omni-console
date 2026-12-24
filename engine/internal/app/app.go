@@ -29,6 +29,7 @@ import (
 	mongox "omni-console/engine/internal/mongo"
 	mqttx "omni-console/engine/internal/mqtt"
 	mqx "omni-console/engine/internal/rabbitmq"
+	"omni-console/engine/internal/policy"
 	redisx "omni-console/engine/internal/redis"
 	rmqx "omni-console/engine/internal/rocketmq"
 	"omni-console/engine/internal/sqlexec"
@@ -71,7 +72,7 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	addr, workerID := cfg.Addr, cfg.WorkerID
 	storeDriver, storeDSN := cfg.Store.Driver, cfg.Store.ConnectionString()
 
-	// 缓存连接的空闲回收：阈值来自 config.ini [runtime]，设置页保存后热更新
+	// 缓存连接的空闲回收：阈值来自 config.toml [runtime]，设置页保存后热更新
 	idle.Default.SetTimeout(time.Duration(cfg.Runtime.IdleTimeoutMinutes) * time.Minute)
 	go idle.Default.Run(context.Background(), 30*time.Second)
 	if cfg.Runtime.IdleTimeoutMinutes > 0 {
@@ -192,6 +193,7 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	// 用户偏好：集群按账号落库，单机落到固定主体 local
 	api.NewPreferencesHandler(st, authSvc, authRequired).Register(mux)
 	api.NewDatabaseHandler(exec, connSvc, st).Register(mux)
+	api.NewBackupHandler(exec, connSvc, st, filepath.Dir(config.DefaultPath()), mode).Register(mux)
 	api.NewRedisHandler(redisMgr, connSvc).Register(mux)
 	api.NewMongoHandler(mongoMgr, connSvc).Register(mux)
 	api.NewESHandler(esMgr, connSvc).Register(mux)
@@ -219,6 +221,10 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	// 单机模式（桌面端、Web 自托管）为个人/本地使用，不拦截登录。
 	// 顺序：CORS（最外层，先应答 OPTIONS 预检）→ withAuth（401/403 JSON + 集中 RBAC）→ mux。
 	var handler http.Handler = mux
+	// 集群/持久化元数据存储：写入安全令牌（解锁/挑战/一次性确认）落共享存储，多副本共享
+	policy.SetSharedTokenStore(st)
+	// 中间件/NoSQL/SSH 写接口统一写入网关（读接口白名单放行；SQL 数据库在 handler 内按文本分析）
+	handler = api.WriteSafetyMiddleware(connSvc, st, handler)
 	if authRequired {
 		handler = withAuth(authSvc, handler)
 	}
@@ -241,7 +247,13 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 				}
 				spa.ServeHTTP(w, r)
 			})
-			log.Printf("[omni-engine] 已启用内置前端托管（访问 http://127.0.0.1%s/）", actualAddr)
+			// actualAddr 有两种形态：":18000"（监听全部网卡）与 "127.0.0.1:18000"（指定网卡）。
+			// 只有前者才需要补 127.0.0.1，否则会打印出 http://127.0.0.1127.0.0.1:18000/ 这种拼错的地址。
+			host := actualAddr
+			if strings.HasPrefix(actualAddr, ":") {
+				host = "127.0.0.1" + actualAddr
+			}
+			log.Printf("[omni-engine] 已启用内置前端托管（访问 http://%s/）", host)
 		}
 	}
 	return http.Serve(ln, handler)

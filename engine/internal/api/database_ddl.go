@@ -80,8 +80,7 @@ func (h *DatabaseHandler) alterTable(w http.ResponseWriter, r *http.Request) {
 		cfg.Schema = sc
 	}
 
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止修改表结构"))
+	if h.denyWriteAction(w, r, cfg, "alter_table", "high") {
 		return
 	}
 
@@ -316,8 +315,7 @@ func (h *DatabaseHandler) renameTable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errors.New("只读连接，禁止结构变更"))
+	if h.denyWriteAction(w, r, cfg, "rename_table", "high") {
 		return
 	}
 	dbName := reqDBName(r, cfg)
@@ -348,8 +346,7 @@ func (h *DatabaseHandler) duplicateTable(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errors.New("只读连接，禁止结构变更"))
+	if h.denyWriteAction(w, r, cfg, "duplicate_table", "high") {
 		return
 	}
 	dbName := reqDBName(r, cfg)

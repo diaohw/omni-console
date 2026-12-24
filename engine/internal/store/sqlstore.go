@@ -118,6 +118,12 @@ func OpenSQLite(path string) (*SQLStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	// SQLite 单写者模型：串行化连接并设置忙等待，避免备份调度/前端轮询等并发读写触发 SQLITE_BUSY。
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := (&SQLStore{db: db, driver: DriverSQLite}).migrate(); err != nil {
 		_ = db.Close()
 		return nil, err

@@ -19,6 +19,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("[sidecar] 读取配置失败: %v", err)
 	}
+	// 环境变量优先于配置文件（桌面端一般用不到，但与 server 入口保持一致）
+	if err := config.ApplyEnv(cfg); err != nil {
+		log.Fatalf("[sidecar] 环境变量配置非法: %v", err)
+	}
 	if *addr != "" {
 		cfg.Addr = *addr
 	}

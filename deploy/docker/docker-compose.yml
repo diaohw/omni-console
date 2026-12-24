@@ -14,8 +14,10 @@
 #   - OMNI_ADMIN_USER / OMNI_ADMIN_PASSWORD 只在「用户表为空」的首次启动时生效：
 #     口令至少 12 字符且包含大写/小写/数字/符号至少三类；未设置时会随机生成并在
 #     该次启动的 stderr 打印一次。之后改密码请走界面，改环境变量不会重置已有账号；
-#   - omni-data 卷装的是 SQLite 元数据库 + config.ini + 登录会话，删卷等于清空所有连接配置和账号；
-#   - 会话落库，docker restart / 升级镜像后浏览器不用重新登录（详见 README 第 5 条）。
+#   - omni-data 卷装的是 SQLite 元数据库 + config.toml + 登录会话，删卷等于清空所有连接配置和账号；
+#   - 会话落库，docker restart / 升级镜像后浏览器不用重新登录（详见 README 第 5 条）；
+#   - 元数据库结构由 goose 版本化管理，启动时自动升级；多副本部署可先单独跑迁移：
+#       docker compose run --rm omni-console -migrate-only
 
 services:
   omni-console:
@@ -39,8 +41,23 @@ services:
       OMNI_ADMIN_PASSWORD: ${OMNI_ADMIN_PASSWORD:?请设置 OMNI_ADMIN_PASSWORD（首次初始化管理员密码：至少 12 字符，大写/小写/数字/符号至少三类）}
       # 登录会话有效期（小时），默认 720 = 30 天；会话落库，重启不掉线
       OMNI_SESSION_TTL_HOURS: ${OMNI_SESSION_TTL_HOURS:-720}
+      # 部署模式：cluster 集群·需登录（默认）/ standalone 单机·免登录
+      OMNI_MODE: ${OMNI_MODE:-cluster}
+      OMNI_ADDR: ${OMNI_ADDR:-:18000}
+      # 元数据库：sqlite（默认，落在 /data 卷）/ postgres / mysql
+      # 换成外部库时取消下面注释；目标库不存在会自动创建
+      # OMNI_STORE_DRIVER: ${OMNI_STORE_DRIVER:-sqlite}
+      # OMNI_STORE_HOST: ${OMNI_STORE_HOST:-postgres}
+      # OMNI_STORE_PORT: ${OMNI_STORE_PORT:-5432}
+      # OMNI_STORE_USER: ${OMNI_STORE_USER:-postgres}
+      # OMNI_STORE_PASSWORD: ${OMNI_STORE_PASSWORD:-}
+      # OMNI_STORE_DBNAME: ${OMNI_STORE_DBNAME:-omni_console}
+      # OMNI_STORE_SSLMODE: ${OMNI_STORE_SSLMODE:-disable}
+      # 多实例部署时每个实例必须不同（0–1023），否则雪花 ID 会撞
+      # OMNI_WORKER_ID: ${OMNI_WORKER_ID:-0}
       TZ: Asia/Shanghai
-    command: ["-mode", "cluster", "-addr", ":18000"]
+    # 参数走 environment，不要把 -mode 写进 command：
+    # command 的优先级高于环境变量，会把上面的 OMNI_MODE 覆盖掉。
     volumes:
       - omni-data:/data
     healthcheck:

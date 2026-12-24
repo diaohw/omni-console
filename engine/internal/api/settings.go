@@ -89,7 +89,7 @@ func (h *SettingsHandler) getRuntime(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// putRuntime 保存空闲回收阈值：写 config.ini 并立即生效，无需重启。
+// putRuntime 保存空闲回收阈值：写 config.toml 并立即生效，无需重启。
 func (h *SettingsHandler) putRuntime(w http.ResponseWriter, r *http.Request) {
 	var in RuntimeSettingsDTO
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {

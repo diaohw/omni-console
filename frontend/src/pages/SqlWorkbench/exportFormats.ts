@@ -131,3 +131,87 @@ export function saveBlob(filename: string, blob: Blob) {
 }
 
 export type ExportFormat = "csv" | "json" | "xml" | "html" | "sql" | "xlsx";
+
+/** 复制格式：结果表格与表数据表格共用。 */
+export type CopyFormat = "tsv" | "csv" | "json" | "markdown" | "sqlInsert" | "sqlUpdate";
+
+export interface CopyColumn {
+  name: string;
+  dataType?: string;
+  primaryKey?: boolean;
+}
+
+function copyTextValue(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
+/** 行集复制为 TSV/CSV/JSON/Markdown 文本。 */
+export function rowsToCopyText(
+  columns: CopyColumn[],
+  rows: unknown[][],
+  format: CopyFormat,
+  opts?: { dbType?: string; schema?: string; table?: string }
+): string {
+  if (format === "json") {
+    const objs = rows.map((r) => {
+      const o: Record<string, unknown> = {};
+      columns.forEach((c, i) => {
+        o[c.name] = r[i];
+      });
+      return o;
+    });
+    return JSON.stringify(objs, null, 2);
+  }
+  if (format === "markdown") {
+    const esc = (v: unknown) => copyTextValue(v).replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+    const head = "| " + columns.map((c) => c.name.replace(/\|/g, "\\|")).join(" | ") + " |";
+    const sep = "| " + columns.map(() => "---").join(" | ") + " |";
+    const body = rows.map((r) => "| " + r.map(esc).join(" | ") + " |");
+    return [head, sep, ...body].join("\n");
+  }
+  if (format === "sqlInsert") {
+    if (!opts?.table) return "";
+    const qi = (n: string) => quoteIdent(n, opts.dbType);
+    const target = opts.schema ? `${qi(opts.schema)}.${qi(opts.table)}` : qi(opts.table);
+    const cols = columns.map((c) => qi(c.name)).join(", ");
+    return rows
+      .map(
+        (r) =>
+          `INSERT INTO ${target} (${cols}) VALUES (${r
+            .map((v, i) => sqlVal(v, opts.dbType, columns[i]?.dataType ?? ""))
+            .join(", ")});`
+      )
+      .join("\n");
+  }
+  if (format === "sqlUpdate") {
+    if (!opts?.table) return "";
+    const pkCols = columns.filter((c) => c.primaryKey);
+    if (pkCols.length === 0) return "";
+    const qi = (n: string) => quoteIdent(n, opts.dbType);
+    const target = opts.schema ? `${qi(opts.schema)}.${qi(opts.table)}` : qi(opts.table);
+    return rows
+      .map((r) => {
+        const sets: string[] = [];
+        const wheres: string[] = [];
+        columns.forEach((c, i) => {
+          const val = sqlVal(r[i], opts.dbType, c.dataType ?? "");
+          if (c.primaryKey) wheres.push(`${qi(c.name)} = ${val}`);
+          else sets.push(`${qi(c.name)} = ${val}`);
+        });
+        if (sets.length === 0 || wheres.length === 0) return "";
+        return `UPDATE ${target} SET ${sets.join(", ")} WHERE ${wheres.join(" AND ")};`;
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  const delim = format === "tsv" ? "\t" : ",";
+  const cell = (v: unknown) => {
+    if (format === "csv") return csvField(v);
+    return copyTextValue(v).replace(/[\t\r\n]+/g, " ");
+  };
+  const head = columns.map((c) => cell(c.name)).join(delim);
+  const body = rows.map((r) => r.map(cell).join(delim));
+  return [head, ...body].join("\n");
+}

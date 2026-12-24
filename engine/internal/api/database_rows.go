@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+
+	"omni-console/engine/internal/sqlexec"
 )
 
 func (h *DatabaseHandler) tableData(w http.ResponseWriter, r *http.Request) {
@@ -64,12 +66,19 @@ func (h *DatabaseHandler) tableCount(w http.ResponseWriter, r *http.Request) {
 }
 
 type rowEditReq struct {
-	Schema  string         `json:"schema"`
-	Table   string         `json:"table"`
-	Set     map[string]any `json:"set"`
-	Where   map[string]any `json:"where"`
-	Columns []string       `json:"columns"`
-	Values  []any          `json:"values"`
+	Schema   string         `json:"schema"`
+	Table    string         `json:"table"`
+	Set      map[string]any `json:"set"`
+	Defaults []string       `json:"defaults"`
+	Where    map[string]any `json:"where"`
+	Columns  []string       `json:"columns"`
+	Values   []any          `json:"values"`
+}
+
+type tableChangesReq struct {
+	Schema  string              `json:"schema"`
+	Table   string              `json:"table"`
+	Changes []sqlexec.RowChange `json:"changes"`
 }
 
 func (h *DatabaseHandler) updateRow(w http.ResponseWriter, r *http.Request) {
@@ -82,8 +91,7 @@ func (h *DatabaseHandler) updateRow(w http.ResponseWriter, r *http.Request) {
 	if sc := r.URL.Query().Get("schema"); sc != "" {
 		cfg.Schema = sc
 	}
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止修改数据"))
+	if h.denyWriteAction(w, r, cfg, "table_update", "medium") {
 		return
 	}
 	var req rowEditReq
@@ -91,7 +99,7 @@ func (h *DatabaseHandler) updateRow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	result, err := h.exec.UpdateRow(r.Context(), cfg, req.Schema, req.Table, req.Set, req.Where)
+	result, err := h.exec.UpdateRowDefaults(r.Context(), cfg, req.Schema, req.Table, req.Set, req.Defaults, req.Where)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -109,8 +117,7 @@ func (h *DatabaseHandler) insertRow(w http.ResponseWriter, r *http.Request) {
 	if sc := r.URL.Query().Get("schema"); sc != "" {
 		cfg.Schema = sc
 	}
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止修改数据"))
+	if h.denyWriteAction(w, r, cfg, "table_insert", "medium") {
 		return
 	}
 	var req rowEditReq
@@ -136,8 +143,7 @@ func (h *DatabaseHandler) deleteRow(w http.ResponseWriter, r *http.Request) {
 	if sc := r.URL.Query().Get("schema"); sc != "" {
 		cfg.Schema = sc
 	}
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止修改数据"))
+	if h.denyWriteAction(w, r, cfg, "table_delete", "medium") {
 		return
 	}
 	var req rowEditReq
@@ -154,3 +160,59 @@ func (h *DatabaseHandler) deleteRow(w http.ResponseWriter, r *http.Request) {
 }
 
 var errMissingTable = errors.New("缺少 table 参数")
+
+// previewRowChanges 生成待提交变更的 SQL 预览（只读、不执行写入、不走写网关）。
+func (h *DatabaseHandler) previewRowChanges(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	cfg = cfgWithDatabase(r, cfg)
+	if sc := r.URL.Query().Get("schema"); sc != "" {
+		cfg.Schema = sc
+	}
+	var req tableChangesReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	preview, err := h.exec.PreviewRowChanges(cfg, req.Schema, req.Table, req.Changes)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
+// applyRowChanges 批量应用行级变更：事务型数据库整体提交/回滚，ClickHouse 返回逐项结果。
+func (h *DatabaseHandler) applyRowChanges(w http.ResponseWriter, r *http.Request) {
+	cfg, err := h.conns.Get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	cfg = cfgWithDatabase(r, cfg)
+	if sc := r.URL.Query().Get("schema"); sc != "" {
+		cfg.Schema = sc
+	}
+	var req tableChangesReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	// 先用纯预览做参数/标识符校验，避免写入网关放行后才发现请求非法
+	if _, err := h.exec.PreviewRowChanges(cfg, req.Schema, req.Table, req.Changes); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if h.denyWriteAction(w, r, cfg, "table_batch", "medium") {
+		return
+	}
+	result, err := h.exec.ApplyRowChanges(r.Context(), cfg, req.Schema, req.Table, req.Changes)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}

@@ -11,6 +11,7 @@ import {
   Archive,
   ArrowLeft,
   ArrowLeftRight,
+  Bookmark,
   Home,
   X,
   Clock,
@@ -20,9 +21,16 @@ import {
   FileDown,
   FunctionSquare,
   History,
+  Layers,
   Network,
   Pencil,
+  Pin,
+  PinOff,
   Play,
+  Plus,
+  Save,
+  Search,
+  Square,
   Table,
   Trash2,
   Upload,
@@ -30,7 +38,7 @@ import {
   Users,
   Wand2,
 } from "lucide-react";
-import { App, Button, Dropdown, Modal, Select, Table as AntTable } from "antd";
+import { App, Button, Dropdown, Input, Modal, Select, Table as AntTable } from "antd";
 import { format } from "sql-formatter";
 import { useConnectionStore } from "../../stores/connectionStore";
 import {
@@ -47,6 +55,7 @@ import {
 import type { DatabaseStat, ServerInfo, StreamChunk } from "../../api/database";
 import type { ResultSet, ExecResult, TableMeta } from "../../api/database";
 import type { ConnConfig } from "../../types";
+import { useCapability, useDialectCaps } from "../../api/dialects";
 import SchemaTree from "./SchemaTree";
 import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import ResultGrid from "./ResultGrid";
@@ -56,9 +65,22 @@ import type { TransferMode } from "./ImportExportWizard";
 import TableDesigner from "./TableDesigner";
 import PrivilegePanel from "./PrivilegePanel";
 import SyncPanel from "./SyncPanel";
+import BackupPanel from "./BackupPanel";
 import SchemaDocDialog from "./SchemaDocDialog";
 import { useTableActions } from "./useTableActions";
 import { useThemeStore } from "../../stores/themeStore";
+import {
+  getUnlockInfo,
+  lockConnection,
+  subscribeUnlock,
+  unlockConnection,
+} from "../../api/safety";
+import {
+  extractSqlParams,
+  substituteSqlParams,
+  type SqlParam,
+} from "./sqlParams";
+import { buildDmlPreview, type DmlPreviewResult } from "./dmlPreview";
 
 const QUERY_PREFIX = /^\s*(select|show|explain|describe|desc|with)\b/i;
 
@@ -97,21 +119,131 @@ interface ResultItem {
   type: "query" | "exec";
   sql: string;
   result: ResultSet | ExecResult;
+  error?: string;
+}
+
+type RunKind = "query" | "explain" | "preview";
+
+interface RunRecord {
+  id: string;
+  sql: string;
+  kind: RunKind;
+  createdAt: number;
+  elapsedMs: number;
+  items: ResultItem[];
+  activeItem: number;
+  /** 固定后不会被自动清理，并在记录条上有明显标记 */
+  pinned: boolean;
 }
 
 interface QueryTab {
   id: string;
   title: string;
   sql: string;
-  results: ResultItem[];
-  activeResult: number;
+  runs: RunRecord[];
+  activeRunId: string | null;
 }
+
+function makeRunLabel(sql: string, kind: RunKind): string {
+  const clean = sql.replace(/\s+/g, " ").trim();
+  const prefix = kind === "explain" ? "计划 · " : kind === "preview" ? "预览 · " : "";
+  const text = clean.length > 26 ? `${clean.slice(0, 26)}…` : clean || "空查询";
+  return `${prefix}${text}`;
+}
+
+// ---- SQL 保存与代码片段（本地持久化） ----
+const SAVED_KEY = "omni.sql.saved";
+
+interface SavedQuery {
+  id: string;
+  title: string;
+  sql: string;
+  connId?: string;
+  database?: string;
+  schema?: string;
+  /** SQL 库文件夹（可选） */
+  folder?: string;
+  updatedAt: number;
+}
+
+function loadSavedQueries(): SavedQuery[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SAVED_KEY) || "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistSaved(list: SavedQuery[]) {
+  localStorage.setItem(SAVED_KEY, JSON.stringify(list.slice(0, 200)));
+}
+
+const SQL_SNIPPETS: { label: string; hint: string; text: string }[] = [
+  {
+    label: "SELECT 查询",
+    hint: "按条件查询并限制返回行数",
+    text: "SELECT *\nFROM table_name\nWHERE 1 = 1\nLIMIT 100;",
+  },
+  {
+    label: "INSERT 插入",
+    hint: "插入单行数据",
+    text: "INSERT INTO table_name (col1, col2)\nVALUES ('', '');",
+  },
+  {
+    label: "UPDATE 更新",
+    hint: "带 WHERE 条件更新",
+    text: "UPDATE table_name\nSET col1 = ''\nWHERE id = 0;",
+  },
+  {
+    label: "DELETE 删除",
+    hint: "带 WHERE 条件删除",
+    text: "DELETE FROM table_name\nWHERE id = 0;",
+  },
+  {
+    label: "JOIN 关联",
+    hint: "两表关联查询",
+    text: "SELECT a.*, b.*\nFROM table_a a\nJOIN table_b b ON a.id = b.id\nWHERE 1 = 1\nLIMIT 100;",
+  },
+  {
+    label: "CREATE INDEX",
+    hint: "创建普通索引",
+    text: "CREATE INDEX idx_name\nON table_name (col1);",
+  },
+  {
+    label: "分组统计",
+    hint: "GROUP BY 聚合",
+    text: "SELECT col1, COUNT(*) AS cnt\nFROM table_name\nGROUP BY col1\nORDER BY cnt DESC;",
+  },
+];
 
 function splitSql(sql: string): string[] {
   return sql
     .split(/;\s*\n|;\s*$|;/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+const CUSTOM_SNIPPETS_KEY = "omni.sql.snippets";
+
+interface CustomSnippet {
+  id: string;
+  label: string;
+  hint: string;
+  text: string;
+}
+
+function loadCustomSnippets(): CustomSnippet[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CUSTOM_SNIPPETS_KEY) || "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistCustomSnippets(list: CustomSnippet[]) {
+  localStorage.setItem(CUSTOM_SNIPPETS_KEY, JSON.stringify(list.slice(0, 100)));
 }
 
 export default function SqlWorkbenchPage() {
@@ -121,32 +253,134 @@ export default function SqlWorkbenchPage() {
   const [sp] = useSearchParams();
   const editorDark = useThemeStore((s) => s.dark);
   const conn = useConnectionStore((s) => s.connections.find((c) => c.id === connId));
+  // 页面动作统一由后端能力清单驱动，避免在组件里散落 conn.type 判断
+  const dbCap = useDialectCaps(conn?.type);
+  const capDDL = useCapability(conn?.type, "ddl");
+  const capUserMgr = useCapability(conn?.type, "userMgr");
+  const capQuery = useCapability(conn?.type, "query");
+  const capTransfer = useCapability(conn?.type, "dataTransfer");
+  const capSchemaDoc = useCapability(conn?.type, "schemaDoc");
+  const capDiagram = useCapability(conn?.type, "diagram");
   const allConnections = useConnectionStore((s) => s.connections);
   const editorRef = useRef<any>(null);
   // 编辑器的尺寸监听（monaco-vscode-api 接管 layout 后需要手动 layout）
   const layoutObserver = useRef<ResizeObserver | null>(null);
-  // 多查询 tab（每个 tab 独立保存 SQL 与结果）
+  // 多查询 tab（每个 tab 独立保存 SQL 与多条运行记录）
   const [tabs, setTabs] = useState<QueryTab[]>([
-    { id: "q1", title: "查询 1", sql: "", results: [], activeResult: 0 },
+    { id: "q1", title: "查询 1", sql: "", runs: [], activeRunId: null },
   ]);
   const [activeTabId, setActiveTabId] = useState("q1");
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const activeRun =
+    activeTab?.runs.find((r) => r.id === activeTab.activeRunId) ??
+    activeTab?.runs[activeTab.runs.length - 1] ??
+    null;
   const sql = activeTab?.sql ?? "";
-  const results = activeTab?.results ?? [];
-  const activeResult = activeTab?.activeResult ?? 0;
+  const results = activeRun?.items ?? [];
+  const activeResult = activeRun?.activeItem ?? 0;
+  const runs = activeTab?.runs ?? [];
 
   const setSql = (v: string) =>
     setTabs((ts) => ts.map((t) => (t.id === activeTabId ? { ...t, sql: v } : t)));
-  const setResults = (v: QueryTab["results"]) =>
-    setTabs((ts) => ts.map((t) => (t.id === activeTabId ? { ...t, results: v } : t)));
+  const setResults = (
+    v: ResultItem[] | ((prev: ResultItem[]) => ResultItem[])
+  ) =>
+    setTabs((ts) =>
+      ts.map((t) => {
+        if (t.id !== activeTabId) return t;
+        const rid = t.activeRunId ?? t.runs[t.runs.length - 1]?.id;
+        if (!rid) return t;
+        return {
+          ...t,
+          runs: t.runs.map((r) =>
+            r.id === rid
+              ? { ...r, items: typeof v === "function" ? v(r.items) : v }
+              : r
+          ),
+        };
+      })
+    );
   const setActiveResult = (v: number) =>
-    setTabs((ts) => ts.map((t) => (t.id === activeTabId ? { ...t, activeResult: v } : t)));
+    setTabs((ts) =>
+      ts.map((t) => {
+        if (t.id !== activeTabId) return t;
+        const rid = t.activeRunId ?? t.runs[t.runs.length - 1]?.id;
+        if (!rid) return t;
+        return {
+          ...t,
+          runs: t.runs.map((r) =>
+            r.id === rid ? { ...r, activeItem: v } : r
+          ),
+        };
+      })
+    );
+  const appendRunRecord = (tabId: string, rec: RunRecord) =>
+    setTabs((ts) =>
+      ts.map((t) => {
+        if (t.id !== tabId) return t;
+        const next = [...t.runs, rec];
+        // 最多保留 40 条记录；自动淘汰最旧未固定记录，固定记录始终保留
+        while (next.length > 40) {
+          const dropIdx = next.findIndex((r) => !r.pinned);
+          if (dropIdx < 0) break;
+          next.splice(dropIdx, 1);
+        }
+        return { ...t, runs: next, activeRunId: rec.id };
+      })
+    );
+  const selectRunRecord = (runId: string) =>
+    setTabs((ts) =>
+      ts.map((t) =>
+        t.id === activeTabId ? { ...t, activeRunId: runId } : t
+      )
+    );
+  const togglePinRun = (runId: string) =>
+    setTabs((ts) =>
+      ts.map((t) =>
+        t.id === activeTabId
+          ? {
+              ...t,
+              runs: t.runs.map((r) =>
+                r.id === runId ? { ...r, pinned: !r.pinned } : r
+              ),
+            }
+          : t
+      )
+    );
+  const closeRunRecord = (runId: string) =>
+    setTabs((ts) =>
+      ts.map((t) => {
+        if (t.id !== activeTabId) return t;
+        const closing = t.runs.find((r) => r.id === runId);
+        closing?.items.forEach((it) => {
+          const rs = it.result as ResultSet;
+          if (rs?.queryId) void closeQueryStream(connId || "", rs.queryId);
+        });
+        const rest = t.runs.filter((r) => r.id !== runId);
+        return {
+          ...t,
+          runs: rest,
+          activeRunId:
+            t.activeRunId === runId
+              ? rest.length
+                ? rest[rest.length - 1].id
+                : null
+              : t.activeRunId,
+        };
+      })
+    );
+  const clearRuns = () =>
+    setTabs((ts) =>
+      ts.map((t) =>
+        t.id === activeTabId ? { ...t, runs: [], activeRunId: null } : t
+      )
+    );
 
   const newQueryTab = () => {
     const id = `q${Date.now()}`;
     setTabs((ts) => [
       ...ts,
-      { id, title: `查询 ${ts.length + 1}`, sql: "", results: [], activeResult: 0 },
+      { id, title: `查询 ${ts.length + 1}`, sql: "", runs: [], activeRunId: null },
     ]);
     setActiveTabId(id);
     setSelectedDb(null);
@@ -163,10 +397,56 @@ export default function SqlWorkbenchPage() {
     });
   };
   const [running, setRunning] = useState(false);
+  // 当前执行的控制句柄：点击「停止」时 abort HTTP 请求，服务端随 request context 取消
+  const abortRef = useRef<AbortController | null>(null);
   // 结果集增量加载中（流式「加载更多」）
   const [loadingMore, setLoadingMore] = useState(false);
   // 补全所需的表/列元数据由引擎侧 LSP 提供，这里不再缓存
   const [history, setHistory] = useState<string[]>(loadHistory());
+  // SQL 库（已保存查询）与历史检索弹窗
+  const [savedQueries, setSavedQueries] = useState<SavedQuery[]>(loadSavedQueries());
+  const [libOpen, setLibOpen] = useState(false);
+  const [libTab, setLibTab] = useState<"saved" | "history">("saved");
+  const [libQuery, setLibQuery] = useState("");
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [saveTitle, setSaveTitle] = useState("");
+  const [saveFolder, setSaveFolder] = useState("");
+  const [libFolder, setLibFolder] = useState("全部");
+  const [renameTarget, setRenameTarget] = useState<SavedQuery | null>(null);
+  const [renameTitle, setRenameTitle] = useState("");
+  const [renameFolder, setRenameFolder] = useState("");
+  const [customSnippets, setCustomSnippets] = useState<CustomSnippet[]>(loadCustomSnippets());
+  const [snippetMgrOpen, setSnippetMgrOpen] = useState(false);
+  const [snippetEditId, setSnippetEditId] = useState<string | null>(null);
+  const [snippetLabel, setSnippetLabel] = useState("");
+  const [snippetHint, setSnippetHint] = useState("");
+  const [snippetText, setSnippetText] = useState("");
+  // SQL 参数模板弹窗 / DML 只读预览 / 运行记录对比
+  const [paramDialog, setParamDialog] = useState<{
+    sql: string;
+    mode: RunKind;
+    params: SqlParam[];
+    values: Record<string, string>;
+  } | null>(null);
+  const [dmlPreview, setDmlPreview] = useState<{
+    result: DmlPreviewResult;
+    sourceSql: string;
+  } | null>(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareA, setCompareA] = useState<string>("");
+  const [compareB, setCompareB] = useState<string>("");
+  // 只读连接临时解锁状态（60s 到期自动失效）
+  const [unlockInfo, setUnlockInfo] = useState(() => getUnlockInfo(connId));
+  useEffect(() => {
+    const sync = () => setUnlockInfo(getUnlockInfo(connId));
+    sync();
+    const unsub = subscribeUnlock(sync);
+    const timer = setInterval(sync, 1000);
+    return () => {
+      unsub();
+      clearInterval(timer);
+    };
+  }, [connId]);
 
   // 记住最近浏览的表，便于从 SQL 编辑器一键切回（须在下面的切换连接 effect 之前声明）
   const [lastTable, setLastTable] = useState<{ schema: string; table: string } | null>(null);
@@ -176,6 +456,7 @@ export default function SqlWorkbenchPage() {
   );
   // 当前模式（PG schema）：只影响补全与树过滤，不改连接 search_path
   const [currentSchema, setCurrentSchema] = useState("");
+  const pendingSchemaRef = useRef<string | null>(null);
   /** 目标服务不可达：内容区直接显示离线空态，不展开原因 */
   const [offline, setOffline] = useState(false);
 
@@ -260,6 +541,7 @@ export default function SqlWorkbenchPage() {
   // 权限管理 / 同步（结构 + 数据）
   const [privilegeOpen, setPrivilegeOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
   const [syncSource, setSyncSource] = useState<{ schema: string; table: string } | undefined>();
   // 设计文档导出（md / html / docx）
   const [docOpen, setDocOpen] = useState(false);
@@ -333,61 +615,385 @@ export default function SqlWorkbenchPage() {
     return selected.trim() || sql;
   };
 
-  const run = () => {
-    const target = getSelectedSql();
-    if (!target.trim()) {
+  /** 统一的 SQL 执行入口：每次执行生成一条运行记录（query / explain / preview）。 */
+  const executeSqlText = (targetRaw: string, opts: { mode?: RunKind } = {}) => {
+    if (running) return;
+    const target = targetRaw.trim();
+    if (!target) {
       message.warning("请输入 SQL");
       return;
     }
-    // 上一批结果里未取完的游标先释放，避免白占数据库连接
-    results.forEach((it) => {
-      const rs = it.result as ResultSet;
-      if (rs?.queryId) void closeQueryStream(connId, rs.queryId);
-    });
-    pushHistory(target);
-    setHistory(loadHistory());
+    const mode = opts.mode ?? "query";
+    const tabId = activeTabId;
+    const startedAt = Date.now();
+    if (mode !== "preview") {
+      pushHistory(target);
+      setHistory(loadHistory());
+    }
     setRunning(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const isCanceled = (e: any) =>
+      controller.signal.aborted ||
+      e?.code === "ERR_CANCELED" ||
+      e?.name === "CanceledError";
+    const finish = (items: ResultItem[], kind: RunKind, sqlText: string) => {
+      if (abortRef.current === controller) abortRef.current = null;
+      setRunning(false);
+      if (items.length === 0) return;
+      appendRunRecord(tabId, {
+        id: `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        sql: sqlText,
+        kind,
+        createdAt: Date.now(),
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        items,
+        activeItem: items.length - 1,
+        pinned: false,
+      });
+    };
+    const targetDb = currentDb || conn?.database || undefined;
 
-    const stmts = splitSql(target);
+    if (mode === "explain") {
+      const first = splitSql(target)[0] ?? target;
+      const explainSql = /^\s*explain\b/i.test(first) ? first : `EXPLAIN ${first}`;
+      startQueryStream(connId, explainSql, {
+        limit: 0,
+        chunk: STREAM_CHUNK,
+        database: targetDb,
+        schema: currentSchema || undefined,
+        signal: controller.signal,
+      })
+        .then(chunkToResult)
+        .then((rs) => {
+          if (controller.signal.aborted) return;
+          finish([{ type: "query", sql: explainSql, result: rs }], "explain", target);
+        })
+        .catch((e) => {
+          if (isCanceled(e)) {
+            if (abortRef.current === controller) abortRef.current = null;
+            setRunning(false);
+            return;
+          }
+          toastError("执行计划失败", e);
+          message.error(`执行计划失败: ${(e as any)?.response?.data?.error ?? "请检查 SQL"}`);
+          finish(
+            [
+              {
+                type: "query",
+                sql: explainSql,
+                result: { columns: [], rows: [], rowCount: 0, elapsedMs: 0 } as ResultSet,
+                error: errText(e),
+              },
+            ],
+            "explain",
+            target
+          );
+        });
+      return;
+    }
+
+    const stmts = mode === "preview" ? [target] : splitSql(target);
+    if (stmts.length === 0) {
+      setRunning(false);
+      return;
+    }
     const items: ResultItem[] = [];
+    const recordKind: RunKind = mode === "preview" ? "preview" : "query";
     const runStmt = (i: number) => {
-      if (i >= stmts.length) {
-        setResults(items);
-        setActiveResult(items.length - 1);
+      if (controller.signal.aborted) {
+        if (abortRef.current === controller) abortRef.current = null;
         setRunning(false);
         return;
       }
+      if (i >= stmts.length) {
+        finish(items, recordKind, target);
+        return;
+      }
       const stmt = stmts[i];
-      const isQuery = QUERY_PREFIX.test(stmt);
-      // conn.database 为空时，带上当前选中的库，避免 MySQL 报 "No database selected"
-      // 与下拉显示保持一致：优先用户选择的库，其次连接默认库
-      const targetDb = currentDb || conn?.database || undefined;
-      // 查询走流式协议：先拿首块，未取完时由结果面板按需「加载更多」
+      const isQuery = mode === "preview" || QUERY_PREFIX.test(stmt);
       const call: Promise<ResultSet | ExecResult> = isQuery
         ? startQueryStream(connId, stmt, {
             limit: 0,
             chunk: STREAM_CHUNK,
             database: targetDb,
             schema: currentSchema || undefined,
+            signal: controller.signal,
           }).then(chunkToResult)
-        : execDatabase(connId, stmt, targetDb, currentSchema || undefined);
+        : execDatabase(connId, stmt, targetDb, currentSchema || undefined, controller.signal);
       call
         .then((r) => {
+          if (controller.signal.aborted) return;
           items.push({ type: isQuery ? "query" : "exec", sql: stmt, result: r });
           runStmt(i + 1);
         })
         .catch((e) => {
+          if (isCanceled(e)) {
+            if (abortRef.current === controller) abortRef.current = null;
+            setRunning(false);
+            return;
+          }
           toastError("执行失败", e);
           items.push({
-            type: "query",
+            type: isQuery ? "query" : "exec",
             sql: stmt,
             result: { columns: [], rows: [], rowCount: 0, elapsedMs: 0 } as ResultSet,
+            error: errText(e),
           });
           message.error(`执行失败: ${(e as any)?.response?.data?.error ?? "请检查 SQL"}`);
           runStmt(i + 1);
         });
     };
     runStmt(0);
+  };
+
+  /** 执行前识别参数模板：有占位符时先弹参数输入，无则直接执行。 */
+  const requestExecuteSql = (targetRaw: string, mode: RunKind) => {
+    const target = targetRaw.trim();
+    if (!target) {
+      message.warning(mode === "explain" ? "请输入要分析的 SQL" : "请输入 SQL");
+      return;
+    }
+    const sqlForParams = mode === "explain" ? splitSql(target)[0] ?? target : target;
+    const params = extractSqlParams(sqlForParams);
+    if (params.length > 0) {
+      setParamDialog({
+        sql: sqlForParams,
+        mode,
+        params,
+        values: Object.fromEntries(params.map((p) => [p.key, ""])),
+      });
+      return;
+    }
+    executeSqlText(sqlForParams, { mode });
+  };
+
+  const run = () => requestExecuteSql(getSelectedSql(), "query");
+
+  /** 在新结果记录中执行当前 SQL（不回写/替换已有记录）。 */
+  const runInNewResult = () => requestExecuteSql(getSelectedSql(), "query");
+
+  /** 取消正在执行的 SQL：浏览器断开请求，后端基于 request context 终止 */
+  const stopRun = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setRunning(false);
+    message.info("已停止执行");
+  };
+
+  /** 执行计划：对当前选中/第一条语句执行 EXPLAIN，生成独立运行记录 */
+  const runExplain = () => {
+    if (running) return;
+    const target = getSelectedSql().trim();
+    const first = splitSql(target)[0];
+    if (!first) {
+      message.warning("请输入要分析的 SQL");
+      return;
+    }
+    requestExecuteSql(first, "explain");
+  };
+
+  /** DML 只读预览：把选中/当前 INSERT/UPDATE/DELETE 改写为等价 SELECT 展示 */
+  const openDmlPreviewFor = (sourceSql: string) => {
+    const first = splitSql(sourceSql)[0] ?? sourceSql;
+    const result = buildDmlPreview(first, conn?.type);
+    setDmlPreview({ result, sourceSql: first });
+  };
+
+  const requestDmlPreview = () => {
+    const target = getSelectedSql().trim();
+    if (!target) {
+      message.warning("请输入要预览的 DML 语句");
+      return;
+    }
+    const first = splitSql(target)[0] ?? target;
+    const params = extractSqlParams(first);
+    if (params.length > 0) {
+      setParamDialog({
+        sql: first,
+        mode: "preview",
+        params,
+        values: Object.fromEntries(params.map((p) => [p.key, ""])),
+      });
+      return;
+    }
+    openDmlPreviewFor(first);
+  };
+
+  const confirmParamDialog = () => {
+    const cur = paramDialog;
+    if (!cur) return;
+    const substituted = substituteSqlParams(cur.sql, cur.values);
+    setParamDialog(null);
+    if (cur.mode === "preview") {
+      openDmlPreviewFor(substituted);
+      return;
+    }
+    executeSqlText(substituted, { mode: cur.mode });
+  };
+
+  /** 保存当前 SQL 到本地 SQL 库 */
+  const openSaveDialog = () => {
+    if (!sql.trim()) {
+      message.warning("当前没有可保存的 SQL");
+      return;
+    }
+    setSaveTitle(activeTab?.title || "");
+    setSaveFolder("");
+    setSaveOpen(true);
+  };
+
+  const confirmSaveQuery = () => {
+    const title = saveTitle.trim() || activeTab?.title || "未命名查询";
+    const entry: SavedQuery = {
+      id: `s_${Date.now()}`,
+      title,
+      sql,
+      connId,
+      database: currentDb || conn?.database || undefined,
+      schema: currentSchema || undefined,
+      folder: saveFolder.trim() || undefined,
+      updatedAt: Date.now(),
+    };
+    const next = [entry, ...savedQueries];
+    persistSaved(next);
+    setSavedQueries(next);
+    setSaveOpen(false);
+    message.success(`已保存「${title}」`);
+  };
+
+  const deleteSavedQuery = (id: string) => {
+    const next = savedQueries.filter((q) => q.id !== id);
+    persistSaved(next);
+    setSavedQueries(next);
+  };
+
+  const openRenameSaved = (q: SavedQuery) => {
+    setRenameTarget(q);
+    setRenameTitle(q.title);
+    setRenameFolder(q.folder ?? "");
+  };
+
+  const confirmRenameSaved = () => {
+    if (!renameTarget) return;
+    const title = renameTitle.trim();
+    if (!title) {
+      message.warning("标题不能为空");
+      return;
+    }
+    const next = savedQueries.map((q) =>
+      q.id === renameTarget.id
+        ? {
+            ...q,
+            title,
+            folder: renameFolder.trim() || undefined,
+            updatedAt: Date.now(),
+          }
+        : q
+    );
+    persistSaved(next);
+    setSavedQueries(next);
+    setRenameTarget(null);
+    message.success("已更新");
+  };
+
+  const loadQueryIntoEditor = (text: string, q?: SavedQuery) => {
+    if (q) {
+      // 恢复保存时的连接/库/Schema 绑定；跨连接时在当前连接载入并提示
+      pendingSchemaRef.current = q.schema || null;
+      if (q.database) {
+        localStorage.setItem("omni.currentDb", q.database);
+        setCurrentDb(q.database);
+      }
+      if (q.schema) setCurrentSchema(q.schema);
+      if (q.connId && q.connId !== connId) {
+        message.info("该 SQL 保存于其它连接，已载入当前连接");
+      }
+    }
+    setSql(text);
+    setShowEditor(true);
+    setSelectedDb(null);
+    setActiveObjId(null);
+    setLibOpen(false);
+  };
+
+  const openLibrary = (tab: "saved" | "history") => {
+    setLibTab(tab);
+    setLibQuery("");
+    setLibFolder("全部");
+    setLibOpen(true);
+  };
+
+  /** 直接在新建的运行记录中执行某段 SQL（不覆盖编辑器内容）。 */
+  const runSqlInNewResult = (text: string) => {
+    setLibOpen(false);
+    setShowEditor(true);
+    requestExecuteSql(text, "query");
+  };
+
+  // ---- 自定义代码片段管理 ----
+  const openSnippetManager = () => {
+    setSnippetMgrOpen(true);
+    setSnippetEditId(null);
+    setSnippetLabel("");
+    setSnippetHint("");
+    setSnippetText("");
+  };
+  const editCustomSnippet = (s: CustomSnippet) => {
+    setSnippetEditId(s.id);
+    setSnippetLabel(s.label);
+    setSnippetHint(s.hint);
+    setSnippetText(s.text);
+  };
+  const saveCustomSnippet = () => {
+    const label = snippetLabel.trim();
+    const text = snippetText;
+    if (!label || !text.trim()) {
+      message.warning("请填写片段名称和 SQL 内容");
+      return;
+    }
+    let next: CustomSnippet[];
+    if (snippetEditId) {
+      next = customSnippets.map((s) =>
+        s.id === snippetEditId ? { ...s, label, hint: snippetHint.trim(), text } : s
+      );
+    } else {
+      next = [
+        ...customSnippets,
+        { id: `sn_${Date.now()}`, label, hint: snippetHint.trim(), text },
+      ];
+    }
+    persistCustomSnippets(next);
+    setCustomSnippets(next);
+    setSnippetEditId(null);
+    setSnippetLabel("");
+    setSnippetHint("");
+    setSnippetText("");
+    message.success("片段已保存");
+  };
+  const deleteCustomSnippet = (id: string) => {
+    const next = customSnippets.filter((s) => s.id !== id);
+    persistCustomSnippets(next);
+    setCustomSnippets(next);
+    if (snippetEditId === id) setSnippetEditId(null);
+  };
+
+  /** 在编辑器光标/选区处插入代码片段 */
+  const insertSnippet = (text: string) => {
+    const editor = editorRef.current;
+    if (editor) {
+      try {
+        const sel = editor.getSelection();
+        if (sel) {
+          editor.executeEdits("omni.snippet", [{ range: sel, text, forceMoveMarkers: true }]);
+          editor.focus();
+          return;
+        }
+      } catch {
+        // Monaco API 不可用时退回整段替换
+      }
+    }
+    setSql(sql.trim() ? `${sql.replace(/\s*$/, "")}\n${text}` : text);
   };
 
   // 结果集未取完时，继续从引擎拉取下一块并追加到当前结果
@@ -460,12 +1066,16 @@ export default function SqlWorkbenchPage() {
   // 路由是 /sql/:connId，组件不会重新挂载，必须手动重置。
   // 必须放在全部相关 state 声明之后，否则会因 const 的 TDZ 在 effect 里取到未初始化的 setter。
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setRunning(false);
     setSelectedDb(null);
     setDbTables([]);
     setActiveObjId(null);
     setObjTabs([]);
     setLastTable(null);
-    setResults([]);
+    // 切换连接时清空上一连接的运行记录，避免旧 queryId 在新连接上加载更多
+    setTabs((ts) => ts.map((t) => ({ ...t, runs: [], activeRunId: null })));
     setServerInfo(null);
     // currentDb / currentSchema 由下方「按连接类型」的 effect 重新推导
     setCurrentDb(localStorage.getItem("omni.currentDb") || "");
@@ -483,6 +1093,23 @@ export default function SqlWorkbenchPage() {
     // 仅在切换连接时执行一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connId]);
+
+  // 全局快速打开（Ctrl+K）选中保存的 SQL / 历史时，若当前已在该工作台则直接载入编辑器
+  useEffect(() => {
+    const onLoadSql = (e: Event) => {
+      const text = (e as CustomEvent<{ sql?: string }>).detail?.sql;
+      if (typeof text !== "string") return;
+      sessionStorage.removeItem("omni.pendingSql");
+      setSql(text);
+      setShowEditor(true);
+      setSelectedDb(null);
+      setActiveObjId(null);
+    };
+    window.addEventListener("omni:load-sql", onLoadSql);
+    return () => window.removeEventListener("omni:load-sql", onLoadSql);
+    // setSql 依赖 activeTabId，切换 tab 后需要重新绑定监听
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTabId]);
 
   // SQL 语言服务（LSP over WebSocket）：跟随连接与当前库重建。
   // 协议细节由 monaco-languageclient 处理，这里只负责生命周期。
@@ -546,6 +1173,12 @@ export default function SqlWorkbenchPage() {
   useEffect(() => {
     const t = conn?.type;
     if (!t) return;
+    if (pendingSchemaRef.current !== null) {
+      // 恢复已保存查询的 schema 绑定，不让默认 schema 覆盖
+      setCurrentSchema(pendingSchemaRef.current);
+      pendingSchemaRef.current = null;
+      return;
+    }
     setCurrentSchema(t === "postgresql" ? "public" : "");
   }, [conn?.type, currentDb, connId]);
 
@@ -584,7 +1217,11 @@ export default function SqlWorkbenchPage() {
 
   const handleSelectTable = (schema: string, table: string) => {
     setLastTable({ schema, table });
-    setResults([]);
+    setTabs((ts) =>
+      ts.map((t) =>
+        t.id === activeTabId ? { ...t, runs: [], activeRunId: null } : t
+      )
+    );
     // 打开（或激活）「浏览数据」对象 tab
     openObjTab("data", schema, table);
   };
@@ -635,6 +1272,28 @@ export default function SqlWorkbenchPage() {
   };
 
   const active = results[activeResult];
+  const savedFolders = Array.from(
+    new Set(savedQueries.map((q) => q.folder).filter((f): f is string => !!f))
+  );
+  const filteredSavedQueries = savedQueries.filter((q) => {
+    const kw = libQuery.trim().toLowerCase();
+    const kwOk =
+      !kw || q.title.toLowerCase().includes(kw) || q.sql.toLowerCase().includes(kw);
+    const folderOk =
+      libFolder === "全部" ||
+      (libFolder === "(未分类)" ? !q.folder : (q.folder ?? "") === libFolder);
+    return kwOk && folderOk;
+  });
+  const compareRunA = runs.find((r) => r.id === compareA) ?? null;
+  const compareRunB = runs.find((r) => r.id === compareB) ?? null;
+  const openCompareRuns = () => {
+    if (runs.length === 0) return;
+    const a = activeRun?.id ?? runs[runs.length - 1].id;
+    const b = [...runs].reverse().find((r) => r.id !== a)?.id ?? a;
+    setCompareA(a);
+    setCompareB(b);
+    setCompareOpen(true);
+  };
   // 首页概览汇总
   const totalSize = serverInfo?.databases.reduce((s, d) => s + d.totalSize, 0) ?? 0;
   const totalTables = serverInfo?.databases.reduce((s, d) => s + d.tables, 0) ?? 0;
@@ -648,26 +1307,24 @@ export default function SqlWorkbenchPage() {
   ).size;
 
   // 仅数据库类连接显示对象导航（Redis/Mongo/ES 等无此概念）
-  const isDbMode =
-    conn?.category === "database" ||
-    ["mysql", "postgresql", "clickhouse", "dm"].includes(conn?.type ?? "");
+  const isDbMode = dbCap.category === "database";
 
   // 对象导航（参考 Navicat 的图标工具栏）
   // 导入/导出是全局入口（向导内再选表），紧跟在「备份」后面。
-  // ready=false 的项还没实现：直接标灰禁用，不再让用户点了只弹「即将支持」。
+  // ready=false 的项要么未实现（计划中），要么当前连接能力不支持。
   const navItems = [
-    { key: "newTable", label: "新建表", icon: Table, ready: true },
+    { key: "newTable", label: "新建表", icon: Table, ready: capDDL },
     { key: "view", label: "视图", icon: Eye, ready: false },
     { key: "function", label: "函数", icon: FunctionSquare, ready: false },
-    { key: "user", label: "用户", icon: Users, ready: true },
-    { key: "query", label: "查询", icon: FileSearch, ready: true },
-    { key: "backup", label: "备份", icon: Archive, ready: false },
-    { key: "transfer", label: "导入/导出", icon: ArrowLeftRight, ready: true },
-    { key: "runSql", label: "运行 SQL", icon: UploadCloud, ready: true },
-    { key: "doc", label: "设计文档", icon: FileDown, ready: true },
-    { key: "sync", label: "同步", icon: ArrowLeftRight, ready: true },
+    { key: "user", label: "用户", icon: Users, ready: capUserMgr },
+    { key: "query", label: "查询", icon: FileSearch, ready: capQuery },
+    { key: "backup", label: "备份", icon: Archive, ready: capTransfer },
+    { key: "transfer", label: "导入/导出", icon: ArrowLeftRight, ready: capTransfer },
+    { key: "runSql", label: "运行 SQL", icon: UploadCloud, ready: capTransfer },
+    { key: "doc", label: "设计文档", icon: FileDown, ready: capSchemaDoc },
+    { key: "sync", label: "同步", icon: ArrowLeftRight, ready: capTransfer && capDDL },
     { key: "auto", label: "自动运行", icon: Clock, ready: false },
-    { key: "model", label: "模型", icon: Network, ready: true },
+    { key: "model", label: "模型", icon: Network, ready: capDiagram },
   ] as const;
 
   const onNav = (key: string) => {
@@ -682,6 +1339,9 @@ export default function SqlWorkbenchPage() {
       case "transfer":
         setTransferMode("dump");
         setTransferOpen(true);
+        return;
+      case "backup":
+        setBackupOpen(true);
         return;
       case "runSql":
         setTransferMode("runSql");
@@ -718,7 +1378,7 @@ export default function SqlWorkbenchPage() {
             return (
               <span
                 key={it.key}
-                title={it.ready ? it.label : `${it.label}（计划中）`}
+                title={it.ready ? it.label : `${it.label}（${dbCap.category === "database" ? "当前数据源不支持" : "计划中"}）`}
                 className="inline-flex shrink-0"
               >
                 <button
@@ -823,13 +1483,46 @@ export default function SqlWorkbenchPage() {
             <div className="flex items-center gap-1 border-b border-line px-2 py-1">
             <button
               type="button"
-              onClick={run}
-              disabled={running}
-              className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-primary-light transition-colors hover:bg-primary-subtle disabled:cursor-wait disabled:opacity-60"
-              title="Ctrl+Enter 执行全部"
+              onClick={running ? stopRun : run}
+              className={`flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                running
+                  ? "text-danger hover:bg-danger/10"
+                  : "text-primary-light hover:bg-primary-subtle"
+              }`}
+              title={running ? "停止执行" : "Ctrl+Enter 执行（生成独立运行记录）"}
             >
-              <Play className="h-3.5 w-3.5" />
-              {running ? "执行中…" : "执行"}
+              {running ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              {running ? "停止" : "执行"}
+            </button>
+            <button
+              type="button"
+              onClick={runInNewResult}
+              disabled={running}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-content disabled:cursor-wait disabled:opacity-50"
+              title="在新结果记录中执行当前 SQL（保留已有运行记录）"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              新结果执行
+            </button>
+            <button
+              type="button"
+              onClick={runExplain}
+              disabled={running}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-content disabled:cursor-wait disabled:opacity-50"
+              title="执行计划（EXPLAIN）"
+            >
+              <FileSearch className="h-3.5 w-3.5" />
+              执行计划
+            </button>
+            <button
+              type="button"
+              onClick={requestDmlPreview}
+              disabled={running}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-content disabled:cursor-wait disabled:opacity-50"
+              title="DML 只读预览：把 INSERT / UPDATE / DELETE 改写为 SELECT"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              DML 预览
             </button>
             <button
               type="button"
@@ -842,26 +1535,121 @@ export default function SqlWorkbenchPage() {
             </button>
             <Dropdown
               menu={{
-                items: history.map((h, i) => ({
-                  key: String(i),
-                  label: h.length > 60 ? h.slice(0, 60) + "…" : h,
-                })),
+                items: [
+                  ...SQL_SNIPPETS.map((s, i) => ({
+                    key: `b:${i}`,
+                    label: (
+                      <div className="max-w-[260px]">
+                        <div className="text-xs">{s.label}</div>
+                        <div className="text-[10px] text-content-faint">{s.hint}</div>
+                      </div>
+                    ),
+                  })),
+                  ...(customSnippets.length > 0
+                    ? [
+                        { type: "divider" as const },
+                        ...customSnippets.map((s) => ({
+                          key: `c:${s.id}`,
+                          label: (
+                            <div className="max-w-[260px]">
+                              <div className="text-xs">{s.label}</div>
+                              <div className="text-[10px] text-content-faint">
+                                {s.hint || "自定义片段"}
+                              </div>
+                            </div>
+                          ),
+                        })),
+                      ]
+                    : []),
+                  { type: "divider" as const },
+                  { key: "manage", label: "管理自定义片段…" },
+                ],
                 onClick: ({ key }) => {
-                  setSql(history[Number(key)]);
+                  if (key === "manage") {
+                    openSnippetManager();
+                    return;
+                  }
+                  if (key.startsWith("b:")) {
+                    insertSnippet(SQL_SNIPPETS[Number(key.slice(2))]?.text ?? "");
+                    return;
+                  }
+                  if (key.startsWith("c:")) {
+                    const found = customSnippets.find((s) => s.id === key.slice(2));
+                    if (found) insertSnippet(found.text);
+                  }
                 },
               }}
             >
               <button
                 type="button"
                 className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-content"
-                title="执行历史"
+                title="插入 SQL 代码片段"
               >
-                <History className="h-3.5 w-3.5" />
-                历史
+                <Pencil className="h-3.5 w-3.5" />
+                片段
               </button>
             </Dropdown>
+            <button
+              type="button"
+              onClick={openSaveDialog}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-content"
+              title="保存当前 SQL"
+            >
+              <Save className="h-3.5 w-3.5" />
+              保存
+            </button>
+            <button
+              type="button"
+              onClick={() => openLibrary("saved")}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-content"
+              title="SQL 库（已保存查询 / 历史记录，支持搜索）"
+            >
+              <Bookmark className="h-3.5 w-3.5" />
+              SQL 库
+            </button>
+            <button
+              type="button"
+              onClick={() => openLibrary("history")}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-content"
+              title="搜索执行历史"
+            >
+              <History className="h-3.5 w-3.5" />
+              历史
+            </button>
             {/* 参考 Navicat：连接 / 库 / 模式 三个切换器 */}
             <div className="ml-auto flex items-center gap-1.5">
+              {conn?.readOnly && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      if (unlockInfo) {
+                        await lockConnection(connId);
+                        message.success("已重新锁定为只读");
+                      } else {
+                        await unlockConnection(connId, 60);
+                        message.success("已临时解锁 60 秒");
+                      }
+                    } catch (e) {
+                      toastError("只读解锁操作失败", e);
+                    }
+                  }}
+                  className={`flex shrink-0 cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] transition-colors ${
+                    unlockInfo
+                      ? "bg-warning/15 text-warning hover:bg-warning/25"
+                      : "text-content-secondary hover:bg-surface-raised hover:text-content"
+                  }`}
+                  title={
+                    unlockInfo
+                      ? "只读连接已临时解锁，点击立即重新锁定"
+                      : "临时解锁只读连接 60 秒（仅当前连接生效）"
+                  }
+                >
+                  {unlockInfo
+                    ? `只读已解锁 ${Math.max(0, unlockInfo.expiresAt - Math.floor(Date.now() / 1000))}s · 锁定`
+                    : "只读 · 临时解锁"}
+                </button>
+              )}
               {connOptions.length > 1 && (
                 <>
                   <span className="text-xs text-content-faint">连接</span>
@@ -1187,6 +1975,81 @@ export default function SqlWorkbenchPage() {
               )
             ) : (
               <div className="flex h-full flex-col">
+                {runs.length > 0 && (
+                  <div className="flex items-center gap-1 border-b border-line px-2 py-1">
+                    <span className="shrink-0 text-[11px] text-content-faint">运行记录</span>
+                    <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+                      {runs.map((run, idx) => {
+                        const isActiveRun = run.id === (activeRun?.id ?? "");
+                        const firstResult = run.items[0]?.result as ResultSet | undefined;
+                        return (
+                          <div
+                            key={run.id}
+                            className={`flex shrink-0 items-center gap-0.5 rounded text-xs transition-colors ${
+                              isActiveRun
+                                ? "bg-primary/15 text-primary"
+                                : "text-content-muted hover:bg-surface-raised"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => selectRunRecord(run.id)}
+                              className="flex min-w-0 cursor-pointer items-center gap-1 py-0.5 pl-2 pr-1 text-left"
+                              title={`${makeRunLabel(run.sql, run.kind)}\n${new Date(run.createdAt).toLocaleTimeString()}\n${run.sql}`}
+                            >
+                              {run.pinned && <Pin className="h-3 w-3 shrink-0 text-warning" />}
+                              <span className="max-w-[150px] truncate">
+                                {idx + 1}. {makeRunLabel(run.sql, run.kind)}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] opacity-70">
+                                {firstResult && "rowCount" in firstResult
+                                  ? `${firstResult.rowCount}行`
+                                  : run.items[0]?.type === "exec"
+                                    ? `${(run.items[0].result as ExecResult).affected}行`
+                                    : ""}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => togglePinRun(run.id)}
+                              className={`cursor-pointer p-0.5 ${
+                                run.pinned
+                                  ? "text-warning"
+                                  : "text-content-faint hover:text-content"
+                              }`}
+                              title={run.pinned ? "取消固定" : "固定运行记录"}
+                            >
+                              {run.pinned ? (
+                                <PinOff className="h-3 w-3" />
+                              ) : (
+                                <Pin className="h-3 w-3" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => closeRunRecord(run.id)}
+                              className="cursor-pointer px-1 py-0.5 text-content-faint hover:text-danger"
+                              title="关闭运行记录"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    {runs.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={openCompareRuns}
+                        className="flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-content-secondary transition-colors hover:bg-surface-raised hover:text-content"
+                        title="对比两条运行记录"
+                      >
+                        <ArrowLeftRight className="h-3.5 w-3.5" />
+                        对比
+                      </button>
+                    )}
+                  </div>
+                )}
                 {results.length > 1 && (
                   <div className="flex items-center gap-1 border-b border-line px-2 py-1">
                     {results.map((r, i) => (
@@ -1205,9 +2068,15 @@ export default function SqlWorkbenchPage() {
                     ))}
                   </div>
                 )}
+                {active?.error && (
+                  <div className="border-b border-danger/20 bg-danger/5 px-3 py-1.5 text-xs text-danger">
+                    执行失败：{active.error}
+                  </div>
+                )}
                 <div className="min-h-0 flex-1">
                   {active?.type === "query" ? (
                     <ResultGrid
+                      key={`${activeRun?.id ?? "none"}-${activeResult}`}
                       result={active.result as ResultSet}
                       onLoadMore={loadMoreResult}
                       loadingMore={loadingMore}
@@ -1294,6 +2163,18 @@ export default function SqlWorkbenchPage() {
         schema={selectedSchema ?? undefined}
       />
 
+      <BackupPanel
+        open={backupOpen}
+        onClose={() => setBackupOpen(false)}
+        connId={connId}
+        conn={conn ?? undefined}
+        database={currentDb ?? undefined}
+        schema={selectedSchema ?? undefined}
+        onRestored={() => {
+          if (selectedDb) handleSelectDb(selectedDb, selectedSchema ?? undefined);
+        }}
+      />
+
       <SyncPanel
         open={syncOpen}
         onClose={() => setSyncOpen(false)}
@@ -1306,6 +2187,529 @@ export default function SqlWorkbenchPage() {
           if (selectedDb) handleSelectDb(selectedDb, selectedSchema ?? undefined);
         }}
       />
+
+      <Modal
+        open={saveOpen}
+        title="保存当前 SQL"
+        okText="保存"
+        cancelText="取消"
+        onOk={confirmSaveQuery}
+        onCancel={() => setSaveOpen(false)}
+        destroyOnHidden
+      >
+        <div className="space-y-2 py-2">
+          <div className="text-xs text-content-muted">名称</div>
+          <Input
+            autoFocus
+            value={saveTitle}
+            onChange={(e) => setSaveTitle(e.target.value)}
+            onPressEnter={confirmSaveQuery}
+            placeholder="例如：近 7 天订单统计"
+            maxLength={80}
+          />
+          <div className="text-xs text-content-muted">文件夹（可选）</div>
+          <Input
+            value={saveFolder}
+            onChange={(e) => setSaveFolder(e.target.value)}
+            placeholder="例如：报表 / 运维排查"
+            maxLength={60}
+            list="omni-sql-folders"
+          />
+          <datalist id="omni-sql-folders">
+            {savedFolders.map((f) => (
+              <option key={f} value={f} />
+            ))}
+          </datalist>
+          <div className="text-xs text-content-faint">
+            将保存到浏览器本地 SQL 库，可随时载入编辑器；绑定当前连接 / 库 / Schema。
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={libOpen}
+        title="SQL 库"
+        footer={null}
+        width={680}
+        onCancel={() => setLibOpen(false)}
+        destroyOnHidden
+      >
+        <div className="mb-3 flex items-center gap-2">
+          <div className="flex rounded-md border border-line p-0.5">
+            <button
+              type="button"
+              onClick={() => setLibTab("saved")}
+              className={`cursor-pointer rounded px-2 py-1 text-xs transition-colors ${
+                libTab === "saved"
+                  ? "bg-primary-subtle text-primary-light"
+                  : "text-content-secondary hover:text-content"
+              }`}
+            >
+              已保存 ({savedQueries.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setLibTab("history")}
+              className={`cursor-pointer rounded px-2 py-1 text-xs transition-colors ${
+                libTab === "history"
+                  ? "bg-primary-subtle text-primary-light"
+                  : "text-content-secondary hover:text-content"
+              }`}
+            >
+              历史 ({history.length})
+            </button>
+          </div>
+          <Input
+            size="small"
+            allowClear
+            prefix={<Search className="h-3.5 w-3.5 text-content-faint" />}
+            value={libQuery}
+            onChange={(e) => setLibQuery(e.target.value)}
+            placeholder={libTab === "saved" ? "搜索已保存的 SQL" : "搜索执行历史"}
+            className="flex-1"
+          />
+        </div>
+        {libTab === "saved" && savedQueries.length > 0 && (
+          <div className="mb-2 flex items-center gap-1.5 overflow-x-auto">
+            <span className="shrink-0 text-[11px] text-content-faint">文件夹</span>
+            {[
+              "全部",
+              ...savedFolders,
+              ...(savedQueries.some((q) => !q.folder) ? ["(未分类)"] : []),
+            ].map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setLibFolder(f)}
+                className={`shrink-0 cursor-pointer rounded px-2 py-0.5 text-[11px] transition-colors ${
+                  libFolder === f
+                    ? "bg-primary-subtle text-primary-light"
+                    : "text-content-muted hover:bg-surface-raised hover:text-content"
+                }`}
+              >
+                {f}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="max-h-[420px] min-h-[120px] space-y-2 overflow-auto pr-1">
+          {libTab === "saved" ? (
+            filteredSavedQueries.length === 0 ? (
+              <div className="py-10 text-center text-xs text-content-faint">
+                {savedQueries.length === 0 ? "还没有保存的 SQL，点击工具栏「保存」即可收藏" : "没有匹配的已保存 SQL"}
+              </div>
+            ) : (
+              filteredSavedQueries.map((q) => (
+                  <div
+                    key={q.id}
+                    className="rounded-md border border-line bg-surface-panel p-2 transition-colors hover:border-primary/40"
+                  >
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => loadQueryIntoEditor(q.sql, q)}
+                        className="min-w-0 flex-1 cursor-pointer truncate text-left text-xs font-medium text-primary-light hover:underline"
+                        title={q.title}
+                      >
+                        {q.title}
+                      </button>
+                      {q.folder && (
+                        <span className="shrink-0 rounded bg-surface-raised px-1.5 py-0.5 text-[10px] text-content-muted">
+                          {q.folder}
+                        </span>
+                      )}
+                      <span className="shrink-0 text-[10px] text-content-faint">
+                        {new Date(q.updatedAt).toLocaleString()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => runSqlInNewResult(q.sql)}
+                        className="shrink-0 cursor-pointer rounded p-1 text-content-faint transition-colors hover:bg-primary-subtle hover:text-primary-light"
+                        title="在新结果中执行"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openRenameSaved(q)}
+                        className="shrink-0 cursor-pointer rounded p-1 text-content-faint transition-colors hover:bg-surface-raised hover:text-content"
+                        title="重命名 / 移动文件夹"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteSavedQuery(q.id)}
+                        className="shrink-0 cursor-pointer rounded p-1 text-content-faint transition-colors hover:bg-danger/10 hover:text-danger"
+                        title="删除"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    {(q.connId || q.database || q.schema) && (
+                      <div className="mt-0.5 text-[10px] text-content-faint">
+                        绑定：
+                        {[
+                          q.connId === connId ? "当前连接" : q.connId ? "其它连接" : "",
+                          q.database ? `库 ${q.database}` : "",
+                          q.schema ? `Schema ${q.schema}` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ") || "当前连接"}
+                      </div>
+                    )}
+                    <pre className="mt-1 max-h-16 overflow-hidden whitespace-pre-wrap break-all font-mono text-[11px] text-content-muted">
+                      {q.sql.length > 240 ? `${q.sql.slice(0, 240)}…` : q.sql}
+                    </pre>
+                  </div>
+                ))
+            )
+          ) : history.filter((h) => !libQuery.trim() || h.toLowerCase().includes(libQuery.trim().toLowerCase())).length === 0 ? (
+            <div className="py-10 text-center text-xs text-content-faint">
+              {history.length === 0 ? "暂无执行历史" : "没有匹配的历史 SQL"}
+            </div>
+          ) : (
+            history
+              .map((h, i) => ({ sql: h, idx: i }))
+              .filter(({ sql: h }) => !libQuery.trim() || h.toLowerCase().includes(libQuery.trim().toLowerCase()))
+              .map(({ sql: h, idx }) => (
+                <div
+                  key={idx}
+                  className="group flex items-start gap-1 rounded-md border border-line bg-surface-panel p-2 transition-colors hover:border-primary/40 hover:bg-surface-raised"
+                >
+                  <button
+                    type="button"
+                    onClick={() => loadQueryIntoEditor(h)}
+                    className="min-w-0 flex-1 cursor-pointer text-left"
+                  >
+                    <pre className="max-h-24 overflow-hidden whitespace-pre-wrap break-all font-mono text-[11px] text-content-secondary">
+                      {h.length > 400 ? `${h.slice(0, 400)}…` : h}
+                    </pre>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => runSqlInNewResult(h)}
+                    className="shrink-0 cursor-pointer rounded p-1 text-content-faint hover:bg-primary-subtle hover:text-primary-light"
+                    title="在新结果中执行"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))
+          )}
+        </div>
+      </Modal>
+
+      {/* 重命名 / 移动保存的 SQL */}
+      <Modal
+        open={!!renameTarget}
+        title="重命名 / 移动 SQL"
+        okText="保存"
+        cancelText="取消"
+        onOk={confirmRenameSaved}
+        onCancel={() => setRenameTarget(null)}
+      >
+        <div className="space-y-2 py-2">
+          <div className="text-xs text-content-muted">名称</div>
+          <Input
+            autoFocus
+            value={renameTitle}
+            onChange={(e) => setRenameTitle(e.target.value)}
+            onPressEnter={confirmRenameSaved}
+            maxLength={80}
+          />
+          <div className="text-xs text-content-muted">文件夹</div>
+          <Input
+            value={renameFolder}
+            onChange={(e) => setRenameFolder(e.target.value)}
+            placeholder="留空表示未分类"
+            maxLength={60}
+            list="omni-sql-folders"
+          />
+        </div>
+      </Modal>
+
+      {/* 自定义片段管理 */}
+      <Modal
+        open={snippetMgrOpen}
+        title="管理自定义片段"
+        footer={null}
+        width={720}
+        onCancel={() => setSnippetMgrOpen(false)}
+      >
+        <div className="grid grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <div className="text-xs text-content-muted">
+              {snippetEditId ? "编辑片段" : "新建片段"}
+            </div>
+            <Input
+              placeholder="片段名称"
+              value={snippetLabel}
+              onChange={(e) => setSnippetLabel(e.target.value)}
+              maxLength={40}
+            />
+            <Input
+              placeholder="说明（可选）"
+              value={snippetHint}
+              onChange={(e) => setSnippetHint(e.target.value)}
+              maxLength={80}
+            />
+            <Input.TextArea
+              rows={9}
+              placeholder="SQL 内容"
+              value={snippetText}
+              onChange={(e) => setSnippetText(e.target.value)}
+              className="font-mono text-xs"
+            />
+            <div className="flex justify-end gap-2">
+              {snippetEditId && (
+                <Button
+                  size="small"
+                  onClick={() => {
+                    setSnippetEditId(null);
+                    setSnippetLabel("");
+                    setSnippetHint("");
+                    setSnippetText("");
+                  }}
+                >
+                  取消编辑
+                </Button>
+              )}
+              <Button size="small" type="primary" onClick={saveCustomSnippet}>
+                {snippetEditId ? "保存修改" : "添加片段"}
+              </Button>
+            </div>
+          </div>
+          <div className="space-y-2">
+            <div className="text-xs text-content-muted">
+              已自定义（{customSnippets.length}）
+            </div>
+            <div className="max-h-[300px] space-y-2 overflow-auto">
+              {customSnippets.length === 0 ? (
+                <div className="rounded border border-dashed border-line p-6 text-center text-xs text-content-faint">
+                  暂无自定义片段
+                </div>
+              ) : (
+                customSnippets.map((s) => (
+                  <div key={s.id} className="rounded border border-line p-2">
+                    <div className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium">
+                        {s.label}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => editCustomSnippet(s)}
+                        className="cursor-pointer rounded p-1 text-content-faint hover:bg-surface-raised hover:text-content"
+                        title="编辑"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteCustomSnippet(s.id)}
+                        className="cursor-pointer rounded p-1 text-content-faint hover:bg-danger/10 hover:text-danger"
+                        title="删除"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    {s.hint && (
+                      <div className="text-[10px] text-content-faint">{s.hint}</div>
+                    )}
+                    <pre className="mt-1 max-h-16 overflow-hidden whitespace-pre-wrap break-all font-mono text-[10px] text-content-muted">
+                      {s.text.slice(0, 180)}
+                    </pre>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* SQL 参数输入 */}
+      <Modal
+        open={!!paramDialog}
+        title="SQL 参数"
+        width={620}
+        okText="确认执行"
+        cancelText="取消"
+        onOk={confirmParamDialog}
+        onCancel={() => setParamDialog(null)}
+      >
+        {paramDialog && (
+          <div className="space-y-3">
+            <div className="rounded border border-warning/30 bg-warning/5 p-2 text-xs text-warning">
+              参数按原始 SQL 文本直接替换，不会自动加引号或转义；字符串请自行加引号（例如 'abc'），
+              NULL / 数字 / 表达式请直接填写对应文本。
+            </div>
+            <div className="max-h-80 space-y-2 overflow-auto">
+              {paramDialog.params.map((p) => (
+                <div key={p.key} className="flex items-center gap-2">
+                  <span
+                    className="w-36 shrink-0 truncate font-mono text-xs text-content-secondary"
+                    title={`${p.label} ${p.token}`}
+                  >
+                    {p.label}
+                    <span className="ml-1 text-[10px] text-content-faint">{p.token}</span>
+                  </span>
+                  <Input
+                    autoFocus={p === paramDialog.params[0]}
+                    value={paramDialog.values[p.key] ?? ""}
+                    onChange={(e) =>
+                      setParamDialog((cur) =>
+                        cur
+                          ? {
+                              ...cur,
+                              values: { ...cur.values, [p.key]: e.target.value },
+                            }
+                          : cur
+                      )
+                    }
+                    onPressEnter={confirmParamDialog}
+                    placeholder={`输入 ${p.label} 的值`}
+                    className="font-mono text-xs"
+                  />
+                </div>
+              ))}
+            </div>
+            <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-surface p-2 font-mono text-[11px] text-content-muted">
+              {paramDialog.sql}
+            </pre>
+          </div>
+        )}
+      </Modal>
+
+      {/* DML 只读预览 */}
+      <Modal
+        open={!!dmlPreview}
+        title="DML 只读预览"
+        width={760}
+        onCancel={() => setDmlPreview(null)}
+        footer={
+          dmlPreview?.result.ok ? (
+            <div className="flex justify-end gap-2">
+              <Button onClick={() => setDmlPreview(null)}>关闭</Button>
+              <Button
+                type="primary"
+                onClick={() => {
+                  const sqlText = dmlPreview.result.ok ? dmlPreview.result.previewSql : "";
+                  setDmlPreview(null);
+                  if (sqlText) executeSqlText(sqlText, { mode: "preview" });
+                }}
+              >
+                在新结果中执行预览 SELECT
+              </Button>
+            </div>
+          ) : (
+            <div className="flex justify-end">
+              <Button type="primary" onClick={() => setDmlPreview(null)}>
+                关闭
+              </Button>
+            </div>
+          )
+        }
+      >
+        {dmlPreview && (
+          <div className="space-y-3">
+            {dmlPreview.result.ok ? (
+              <>
+                <div className="text-xs text-content-muted">{dmlPreview.result.note}</div>
+                <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded bg-surface p-3 font-mono text-xs text-content">
+                  {dmlPreview.result.previewSql}
+                </pre>
+              </>
+            ) : (
+              <div className="rounded border border-warning/30 bg-warning/5 p-3 text-xs text-warning">
+                无法生成只读预览：{dmlPreview.result.reason}
+              </div>
+            )}
+            <div className="text-[11px] text-content-faint">原始语句：</div>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-surface p-2 font-mono text-[11px] text-content-muted">
+              {dmlPreview.sourceSql}
+            </pre>
+          </div>
+        )}
+      </Modal>
+
+      {/* 运行记录对比 */}
+      <Modal
+        open={compareOpen}
+        title="对比运行记录"
+        width={900}
+        onCancel={() => setCompareOpen(false)}
+        footer={
+          <div className="flex justify-end">
+            <Button type="primary" onClick={() => setCompareOpen(false)}>
+              关闭
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-3">
+            <Select
+              value={compareA}
+              onChange={setCompareA}
+              options={runs.map((r, i) => ({
+                value: r.id,
+                label: `${i + 1}. ${makeRunLabel(r.sql, r.kind)}`,
+              }))}
+            />
+            <Select
+              value={compareB}
+              onChange={setCompareB}
+              options={runs.map((r, i) => ({
+                value: r.id,
+                label: `${i + 1}. ${makeRunLabel(r.sql, r.kind)}`,
+              }))}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            {[compareRunA, compareRunB].map((run, idx) => {
+              const first = run?.items[0];
+              const rs = first?.result as ResultSet | undefined;
+              const exec = first?.result as ExecResult | undefined;
+              return (
+                <div key={idx} className="rounded border border-line p-2">
+                  <div className="mb-1 text-xs font-medium text-content-secondary">
+                    {idx === 0 ? "A" : "B"} · {run ? makeRunLabel(run.sql, run.kind) : "未选择"}
+                  </div>
+                  {run ? (
+                    <>
+                      <div className="mb-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-content-muted">
+                        <span>{new Date(run.createdAt).toLocaleTimeString()}</span>
+                        <span>耗时 {run.elapsedMs} ms</span>
+                        <span>结果 {run.items.length} 项</span>
+                        {rs && "rowCount" in rs && <span>{rs.rowCount} 行</span>}
+                        {exec && "affected" in exec && <span>影响 {exec.affected} 行</span>}
+                      </div>
+                      <pre className="mb-2 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-surface p-2 font-mono text-[11px] text-content">
+                        {run.sql}
+                      </pre>
+                      {rs?.columns?.length ? (
+                        <div className="text-[11px] text-content-muted">
+                          列：{rs.columns.map((c) => c.name).join(", ")}
+                        </div>
+                      ) : null}
+                      {rs?.rows?.length ? (
+                        <pre className="mt-1 max-h-44 overflow-auto whitespace-pre-wrap break-all rounded bg-surface p-2 font-mono text-[10px] text-content-muted">
+                          {rs.rows
+                            .slice(0, 10)
+                            .map((r) => r.map((v) => (v === null ? "NULL" : String(v))).join(" | "))
+                            .join("\n")}
+                        </pre>
+                      ) : null}
+                    </>
+                  ) : (
+                    <div className="text-xs text-content-faint">无记录</div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

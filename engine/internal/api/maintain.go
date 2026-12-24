@@ -39,8 +39,7 @@ func (h *DatabaseHandler) maintainTable(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errors.New("该连接为只读模式，禁止执行表维护"))
+	if h.denyWriteAction(w, r, cfg, "maintain_table", "high") {
 		return
 	}
 	var req maintainReq

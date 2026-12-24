@@ -19,7 +19,7 @@ import (
 )
 
 func main() {
-	configPath := flag.String("config", "", "配置文件路径（默认 <用户配置目录>/omni-console/config.ini）")
+	configPath := flag.String("config", "", "配置文件路径（默认 <用户配置目录>/omni-console/config.toml）")
 	addr := flag.String("addr", "", "覆盖配置：HTTP 监听地址")
 	mode := flag.String("mode", "", "覆盖配置：部署模式 standalone 单机(免登录) | cluster 集群(需登录)")
 	driver := flag.String("store", "", "覆盖配置：存储驱动 sqlite|postgres|mysql")
@@ -34,6 +34,11 @@ func main() {
 	cfg, err := config.Load(path)
 	if err != nil {
 		log.Fatalf("[backend] 读取配置失败: %v", err)
+	}
+
+	// 环境变量优先于配置文件
+	if err := config.ApplyEnv(cfg); err != nil {
+		log.Fatalf("[backend] 环境变量配置非法: %v", err)
 	}
 
 	// 命令行参数优先级最高

@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -68,8 +67,7 @@ func (h *DatabaseHandler) changePrivilege(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if cfg.ReadOnly {
-		writeErr(w, http.StatusForbidden, errors.New("只读连接，禁止修改权限"))
+	if h.denyWriteAction(w, r, cfg, "change_privilege", "high") {
 		return
 	}
 	var req grantReq

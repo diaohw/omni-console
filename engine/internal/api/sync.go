@@ -57,8 +57,7 @@ func (h *DatabaseHandler) syncTableData(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if cfg.ReadOnly && !isDryRun(r) {
-		writeErr(w, http.StatusForbidden, errors.New("只读连接，禁止写入目标表"))
+	if !isDryRun(r) && h.denyWriteAction(w, r, cfg, "sync_table_data", "medium") {
 		return
 	}
 	var req sqlexec.SyncDataReq

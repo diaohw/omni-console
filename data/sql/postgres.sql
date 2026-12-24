@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS connection (
     ssh_user     TEXT NOT NULL DEFAULT '',
     ssh_pass     TEXT NOT NULL DEFAULT '',
     ssl_json     TEXT NOT NULL DEFAULT '{}',
+    read_only    INTEGER NOT NULL DEFAULT 0,
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
@@ -130,3 +131,19 @@ COMMENT ON COLUMN session.token      IS '会话 token（Authorization: Bearer <t
 COMMENT ON COLUMN session.username   IS '所属账号';
 COMMENT ON COLUMN session.expires_at IS '过期时间（unix 秒）';
 COMMENT ON COLUMN session.last_seen  IS '最近一次使用时间（unix 秒）';
+
+-- ---------- 写入安全网关令牌（只读解锁 / 二次确认挑战 / 一次性确认）----------
+CREATE TABLE IF NOT EXISTS safety_token (
+    kind        TEXT NOT NULL,
+    token       TEXT NOT NULL,
+    conn_id     TEXT NOT NULL DEFAULT '',
+    action      TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    risk        TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    expires_at  BIGINT NOT NULL,
+    PRIMARY KEY (kind, token)
+);
+CREATE INDEX IF NOT EXISTS idx_safety_token_conn    ON safety_token(conn_id, kind);
+CREATE INDEX IF NOT EXISTS idx_safety_token_expires ON safety_token(expires_at);
+COMMENT ON TABLE safety_token IS '写入安全网关临时令牌：只读解锁、二次确认挑战与一次性确认';

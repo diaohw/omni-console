@@ -162,6 +162,7 @@ func (e *Executor) resolveConfig(cfg *conn.ConnConfig) (*conn.ConnConfig, error)
 type execer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
 // session 返回用于执行 SQL 的会话。若连接未设默认库而指定了 database，

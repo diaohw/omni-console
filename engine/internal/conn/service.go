@@ -175,13 +175,14 @@ func (svc *Service) Save(cfg *ConnConfig) error {
 		SSHPort:     cfg.SSHPort,
 		SSHUser:     cfg.SSHUser,
 		SSHPassEnc:  sshEnc,
-		// 数据库类的扩展配置在 db_connection；非数据库的 TLS 存在主表 ssl_json
+		// SSLJSON 非数据库连接的 TLS 配置（Redis / MongoDB / ES / Kafka / RabbitMQ / ZooKeeper）
 		SSLJSON: func() string {
 			if isDB {
 				return "{}"
 			}
 			return svc.encryptJSON(cfg.SSL)
 		}(),
+		ReadOnly:    cfg.ReadOnly,
 		CreatedAt:   cfg.CreatedAt,
 		UpdatedAt:   cfg.UpdatedAt,
 	}); err != nil {
@@ -264,6 +265,7 @@ func (svc *Service) toConfig(r *store.ConnRecord, db *store.DBConnectionRecord) 
 		SSHPort:   r.SSHPort,
 		SSHUser:   r.SSHUser,
 		SSHPass:   sshPass,
+		ReadOnly:  r.ReadOnly,
 		CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt,
 	}

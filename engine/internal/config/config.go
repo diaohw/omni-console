@@ -1,59 +1,67 @@
-// Package config 提供引擎的 INI 配置文件加载、默认值与落盘。
+// Package config 提供引擎的配置加载、默认值与落盘。
 //
-// 配置文件默认位置：<用户配置目录>/omni-console/config.ini
-// 优先级：命令行参数 > 配置文件 > 内置默认值
+// 配置文件默认位置：<用户配置目录>/omni-console/config.toml
+// 优先级：命令行参数 > 环境变量（OMNI_*）> 配置文件 > 内置默认值
 //
-// 示例（SQLite）：
+// 示例（SQLite，桌面端 / 单机默认）：
 //
-//	mode = standalone
-//	addr = :18000
+//	mode = "standalone"
+//	addr = ":18000"
 //
 //	[store]
-//	driver = sqlite
-//	path   =            # 留空使用默认路径
+//	driver = "sqlite"
+//	path   = ""            # 留空使用默认路径
 //
 // 示例（PostgreSQL）：
 //
-//	mode = standalone
-//	addr = :18000
+//	mode = "cluster"
+//	addr = ":18000"
 //
 //	[store]
-//	driver   = postgres
-//	host     = 127.0.0.1
+//	driver   = "postgres"
+//	host     = "127.0.0.1"
 //	port     = 5432
-//	user     = postgres
-//	password = postgres
-//	dbname   = omni_console
-//	sslmode  = disable
+//	user     = "postgres"
+//	password = "postgres"
+//	dbname   = "omni_console"
+//	sslmode  = "disable"
+//
+// 选 TOML 而不是 YAML 的原因：本项目最关键的配置值是数据库密码，
+// 而 YAML 会把 123456、0123456、yes、on 这类值推断成数字或布尔，
+// 导致「密码填对了却连不上」；TOML 要求字符串显式加引号，类型不会有歧义。
 package config
 
 import (
+	"errors"
 	"fmt"
-	"net/url"
+	"log"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"github.com/go-sql-driver/mysql"
 )
 
 // StoreConfig 元数据存储配置。
 type StoreConfig struct {
-	Driver string // sqlite | postgres | mysql
+	Driver string `toml:"driver"` // sqlite | postgres | mysql
 
 	// SQLite
-	Path string
+	Path string `toml:"path"`
 
-	// PostgreSQL（分列配置，可读性更好）
-	Host     string
-	Port     int
-	User     string
-	Password string
-	Database string
-	SSLMode  string
+	// PostgreSQL / MySQL（分列配置，可读性更好）
+	Host     string `toml:"host"`
+	Port     int    `toml:"port"`
+	User     string `toml:"user"`
+	Password string `toml:"password"`
+	Database string `toml:"dbname"`
+	SSLMode  string `toml:"sslmode"`
 
 	// DSN 高级覆盖：非空时直接使用（支持连接串里带额外参数）
-	DSN string
+	DSN string `toml:"dsn"`
 }
 
 // RuntimeConfig 运行期策略（可热更新，无需重启）。
@@ -61,7 +69,7 @@ type RuntimeConfig struct {
 	// IdleTimeoutMinutes 连接缓存空闲回收阈值（分钟）。0 表示不自动回收。
 	// 引擎按「最后一次使用时间 + 该阈值」关闭 Kafka/SSH/SQL/Redis/Mongo/ES/ZK
 	// 的缓存客户端，避免关掉页面后端仍长期占着远程连接。
-	IdleTimeoutMinutes int
+	IdleTimeoutMinutes int `toml:"idle_timeout_minutes"`
 }
 
 // 支持的两种部署模式。模式只决定「要不要登录」，不决定前后端是否分离：
@@ -92,13 +100,13 @@ func ValidMode(mode string) bool {
 
 // Config 引擎配置。
 type Config struct {
-	Mode  string // standalone（单机，免登录） | cluster（集群，需登录）
-	Addr  string // HTTP 监听地址
+	Mode  string `toml:"mode"` // standalone（单机，免登录） | cluster（集群，需登录）
+	Addr  string `toml:"addr"` // HTTP 监听地址
 	// WorkerID 雪花 ID 的机器号（0–1023）。单机部署用 0 或 1；
 	// 多实例部署时必须各不相同，否则可能生成重复 ID。
-	WorkerID int64
-	Store    StoreConfig
-	Runtime  RuntimeConfig
+	WorkerID int64         `toml:"worker_id"`
+	Store    StoreConfig   `toml:"store"`
+	Runtime  RuntimeConfig `toml:"runtime"`
 }
 
 // Default 返回内置默认配置。
@@ -131,6 +139,11 @@ func DefaultDir() string {
 
 // DefaultPath 返回默认配置文件路径。
 func DefaultPath() string {
+	return filepath.Join(DefaultDir(), "config.toml")
+}
+
+// LegacyPath 返回旧版 INI 配置文件路径（v0.8.0 及更早版本使用），仅用于兼容读取。
+func LegacyPath() string {
 	return filepath.Join(DefaultDir(), "config.ini")
 }
 
@@ -163,15 +176,17 @@ func (s StoreConfig) ConnectionString() string {
 		)
 		return strings.Join(parts, " ")
 	case "mysql", "mariadb":
-		user := orDefault(s.User, "root")
-		pass := s.Password
-		if pass != "" {
-			pass = url.QueryEscape(pass)
-		}
-		return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=UTC",
-			user, pass,
-			orDefault(s.Host, "127.0.0.1"), orDefaultInt(s.Port, 3306),
-			orDefault(s.Database, "omni_console"))
+		// 交给驱动的 Config 生成，避免手拼连接串时漏掉 parseTime / loc 等必需参数
+		mc := mysql.NewConfig()
+		mc.User = orDefault(s.User, "root")
+		mc.Passwd = s.Password
+		mc.Net = "tcp"
+		mc.Addr = fmt.Sprintf("%s:%d", orDefault(s.Host, "127.0.0.1"), orDefaultInt(s.Port, 3306))
+		mc.DBName = orDefault(s.Database, "omni_console")
+		mc.ParseTime = true
+		mc.Loc = time.UTC
+		mc.Params = map[string]string{"charset": "utf8mb4"}
+		return mc.FormatDSN()
 	default:
 		if s.Path != "" {
 			return s.Path
@@ -194,21 +209,74 @@ func orDefaultInt(v, def int) int {
 	return v
 }
 
-// Load 读取 INI 配置文件；文件不存在时生成默认配置并落盘。
+// Load 读取配置文件；文件不存在时生成默认配置并落盘。
+//
+// 兼容处理：指定的文件不存在、但旧版 config.ini 存在时，按 INI 语法读取旧文件
+// （不自动改写它），避免升级后配置丢失。扩展名为 .ini 的显式路径同样按 INI 解析。
 func Load(path string) (*Config, error) {
+	if strings.TrimSpace(path) == "" {
+		path = DefaultPath()
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		// 只有用默认路径、且旧版 config.ini 存在时才回落，
+		// 显式指定 -config 却去读别的文件会让用户以为配置生效了。
+		if path == DefaultPath() {
+			if legacyData, lerr := os.ReadFile(LegacyPath()); lerr == nil {
+				cfg, perr := ParseLegacyINI(string(legacyData))
+				if perr != nil {
+					return nil, perr
+				}
+				// 顺手升级成 TOML，旧文件保留不删
+				if saveErr := Save(path, cfg); saveErr == nil {
+					log.Printf("[config] 已把旧配置 %s 转换为 %s（旧文件保留）", LegacyPath(), path)
+				}
+				return cfg, nil
+			}
+		}
 		cfg := Default()
-		_ = Save(path, cfg)
+		if err := Save(path, cfg); err != nil {
+			return nil, err
+		}
 		return cfg, nil
 	}
-	return Parse(string(data)), nil
+	if strings.EqualFold(filepath.Ext(path), ".ini") {
+		return ParseLegacyINI(string(data))
+	}
+	return Parse(string(data))
 }
 
-// Parse 解析 INI 文本（支持 [section]、key = value、# 与 ; 整行注释）。
-func Parse(text string) *Config {
+// Parse 解析 TOML 配置文本。
+func Parse(text string) (*Config, error) {
 	cfg := Default()
-	// 重新解析前把可能残留的分列值清空，避免默认值干扰判断
+	// 清空分列值，避免默认值掩盖「文件里没写」的情况
+	cfg.Store.Password = ""
+	cfg.Store.Database = ""
+	cfg.Store.DSN = ""
+
+	meta, err := toml.Decode(text, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("解析配置文件失败: %w", err)
+	}
+	// 未识别的字段直接报错：拼错的 key 若被静默忽略，
+	// 用户会以为配置生效了，实际仍在用默认值。
+	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, len(undecoded))
+		for i, k := range undecoded {
+			keys[i] = k.String()
+		}
+		return nil, fmt.Errorf("配置文件包含未知字段: %s", strings.Join(keys, ", "))
+	}
+	cfg.normalize()
+	return cfg, nil
+}
+
+// ParseLegacyINI 解析旧版 INI 配置文本（仅用于兼容读取历史配置文件）。
+func ParseLegacyINI(text string) (*Config, error) {
+	cfg := Default()
 	cfg.Store.Password = ""
 	cfg.Store.Database = ""
 
@@ -274,63 +342,192 @@ func Parse(text string) *Config {
 			}
 		}
 	}
-
-	// 补齐缺省值
-	// 模式只有 standalone / cluster 两种：历史配置里的 sidecar 视为单机
-	cfg.Mode = NormalizeMode(cfg.Mode)
-	if cfg.Addr == "" {
-		cfg.Addr = ":18000"
-	}
-	if cfg.Store.Driver == "" {
-		cfg.Store.Driver = "sqlite"
-	}
-	if cfg.Store.Driver == "sqlite" && cfg.Store.Path == "" {
-		cfg.Store.Path = DefaultDBPath()
-	}
-	return cfg
+	cfg.normalize()
+	return cfg, nil
 }
 
-// Render 把配置渲染为 INI 文本（带注释，便于手工编辑）。
+// normalize 补齐缺省值。
+func (c *Config) normalize() {
+	// 模式只有 standalone / cluster 两种：历史配置里的 sidecar 视为单机
+	c.Mode = NormalizeMode(c.Mode)
+	if c.Addr == "" {
+		c.Addr = ":18000"
+	}
+	if c.Store.Driver == "" {
+		c.Store.Driver = "sqlite"
+	}
+	if c.Store.Driver == "sqlite" && c.Store.Path == "" {
+		c.Store.Path = DefaultDBPath()
+	}
+}
+
+// ApplyEnv 用 OMNI_* 环境变量覆盖配置（优先于配置文件，低于命令行参数）。
+//
+// 容器部署时只需要给环境变量，不必挂配置文件：
+//
+//	OMNI_STORE_DRIVER=postgres
+//	OMNI_STORE_HOST=db
+//	OMNI_STORE_PORT=5432
+//	OMNI_STORE_USER=omni
+//	OMNI_STORE_PASSWORD=***
+//	OMNI_STORE_DBNAME=omni_console
+//	OMNI_STORE_SSLMODE=disable
+//
+// 非法值直接返回错误，不做静默降级——容器里悄悄退回默认配置远比启动失败难排查。
+func ApplyEnv(cfg *Config) error {
+	if cfg == nil {
+		return errors.New("配置为空")
+	}
+	// 快照环境变量生效前的元数据库配置：两者不一致时打日志。
+	// 静默改后端（典型是镜像里固化了 OMNI_STORE_DRIVER=sqlite）会让容器连到一个空库，
+	// 从用户视角看就是「升级后数据全没了、账号登不上」，必须留下可排查的痕迹。
+	storeBefore := cfg.Store
+	if v, ok := lookupEnv("OMNI_MODE"); ok {
+		cfg.Mode = v
+	}
+	if v, ok := lookupEnv("OMNI_ADDR"); ok {
+		cfg.Addr = v
+	}
+	if v, ok := lookupEnv("OMNI_WORKER_ID"); ok {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("OMNI_WORKER_ID 不是合法整数: %q", v)
+		}
+		cfg.WorkerID = n
+	}
+	if v, ok := lookupEnv("OMNI_STORE_DRIVER"); ok {
+		cfg.Store.Driver = strings.ToLower(v)
+	}
+	if v, ok := lookupEnv("OMNI_STORE_PATH"); ok {
+		cfg.Store.Path = v
+	}
+	if v, ok := lookupEnv("OMNI_STORE_HOST"); ok {
+		cfg.Store.Host = v
+	}
+	if v, ok := lookupEnv("OMNI_STORE_PORT"); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 || n > 65535 {
+			return fmt.Errorf("OMNI_STORE_PORT 不是合法端口: %q", v)
+		}
+		cfg.Store.Port = n
+	}
+	if v, ok := lookupEnv("OMNI_STORE_USER"); ok {
+		cfg.Store.User = v
+	}
+	if v, ok := lookupEnv("OMNI_STORE_PASSWORD"); ok {
+		cfg.Store.Password = v
+	}
+	if v, ok := lookupEnv("OMNI_STORE_DBNAME"); ok {
+		cfg.Store.Database = v
+	}
+	if v, ok := lookupEnv("OMNI_STORE_SSLMODE"); ok {
+		cfg.Store.SSLMode = v
+	}
+	if v, ok := lookupEnv("OMNI_STORE_DSN"); ok {
+		cfg.Store.DSN = v
+	}
+	if v, ok := lookupEnv("OMNI_IDLE_TIMEOUT_MINUTES"); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("OMNI_IDLE_TIMEOUT_MINUTES 不是合法分钟数: %q", v)
+		}
+		cfg.Runtime.IdleTimeoutMinutes = n
+	}
+	cfg.normalize()
+	warnStoreOverridden(storeBefore, cfg.Store)
+	return nil
+}
+
+// warnStoreOverridden 提示环境变量改写了元数据库配置。
+//
+// 只报告定位数据所需的字段，不输出口令。典型场景：镜像或编排里设置了 OMNI_STORE_DRIVER，
+// 而挂载卷里的 config.toml 指向另一种后端 —— 引擎会静默连到另一个库，用户看到的是数据丢失。
+func warnStoreOverridden(before, after StoreConfig) {
+	if before.Driver == "" {
+		return
+	}
+	var diff []string
+	if before.Driver != after.Driver {
+		diff = append(diff, "driver "+before.Driver+" → "+after.Driver)
+	}
+	if before.Host != after.Host {
+		diff = append(diff, "host "+before.Host+" → "+after.Host)
+	}
+	if before.Port != after.Port {
+		diff = append(diff, "port "+strconv.Itoa(before.Port)+" → "+strconv.Itoa(after.Port))
+	}
+	if before.Database != after.Database {
+		diff = append(diff, "dbname "+before.Database+" → "+after.Database)
+	}
+	if before.Path != after.Path {
+		diff = append(diff, "path "+before.Path+" → "+after.Path)
+	}
+	if len(diff) == 0 {
+		return
+	}
+	log.Printf("[config] 环境变量改写了元数据库配置: %s", strings.Join(diff, "，"))
+	if before.Driver != after.Driver {
+		log.Printf("[config] 注意：存储后端已从 %s 切到 %s，若原数据还在 %s 上，将表现为「数据为空、账号不存在」",
+			before.Driver, after.Driver, before.Driver)
+	}
+}
+
+// lookupEnv 读取环境变量，空值视为未设置（容器编排常留空占位）。
+func lookupEnv(key string) (string, bool) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return "", false
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", false
+	}
+	return v, true
+}
+
+// Render 把配置渲染为 TOML 文本（带注释，便于手工编辑）。
 func Render(cfg *Config) string {
 	var b strings.Builder
-	b.WriteString("# Omni Console 引擎配置\n")
-	b.WriteString("# 优先级：命令行参数 > 本文件 > 内置默认值\n\n")
+	b.WriteString("# Omni Console 引擎配置（TOML）\n")
+	b.WriteString("# 优先级：命令行参数 > 环境变量 OMNI_* > 本文件 > 内置默认值\n\n")
 
-	b.WriteString("# 运行模式（只有两种）：standalone 单机·免登录 / cluster 集群·需登录\n")
-	b.WriteString("mode = " + cfg.Mode + "\n\n")
+	b.WriteString("# 运行模式：standalone 单机·免登录 / cluster 集群·需登录\n")
+	b.WriteString("mode = " + tomlString(cfg.Mode) + "\n\n")
 
 	b.WriteString("# HTTP 监听地址\n")
-	b.WriteString("addr = " + cfg.Addr + "\n\n")
+	b.WriteString("addr = " + tomlString(cfg.Addr) + "\n\n")
+
 	b.WriteString("# 雪花 ID 机器号（0–1023）：单机用 0；多实例必须各不相同\n")
 	b.WriteString("worker_id = " + strconv.FormatInt(cfg.WorkerID, 10) + "\n\n")
 
 	b.WriteString("[store]\n")
 	b.WriteString("# 存储驱动: sqlite / postgres / mysql\n")
-	b.WriteString("driver = " + cfg.Store.Driver + "\n\n")
+	b.WriteString("# 目标库不存在时引擎会自动创建（PostgreSQL 需要账号具备 CREATEDB 权限）\n")
+	b.WriteString("driver = " + tomlString(cfg.Store.Driver) + "\n\n")
 
 	switch cfg.Store.Driver {
 	case "postgres", "postgresql":
 		b.WriteString("# ---- PostgreSQL 连接参数 ----\n")
-		b.WriteString("host     = " + orDefault(cfg.Store.Host, "127.0.0.1") + "\n")
+		b.WriteString("host     = " + tomlString(orDefault(cfg.Store.Host, "127.0.0.1")) + "\n")
 		b.WriteString("port     = " + strconv.Itoa(orDefaultInt(cfg.Store.Port, 5432)) + "\n")
-		b.WriteString("user     = " + orDefault(cfg.Store.User, "postgres") + "\n")
-		b.WriteString("password = " + cfg.Store.Password + "\n")
-		b.WriteString("dbname   = " + orDefault(cfg.Store.Database, "omni_console") + "\n")
-		b.WriteString("sslmode  = " + orDefault(cfg.Store.SSLMode, "disable") + "\n\n")
+		b.WriteString("user     = " + tomlString(orDefault(cfg.Store.User, "postgres")) + "\n")
+		b.WriteString("password = " + tomlString(cfg.Store.Password) + "\n")
+		b.WriteString("dbname   = " + tomlString(orDefault(cfg.Store.Database, "omni_console")) + "\n")
+		b.WriteString("sslmode  = " + tomlString(orDefault(cfg.Store.SSLMode, "disable")) + "\n\n")
 		b.WriteString("# 高级：如需额外参数（如 connect_timeout=10），可填 dsn 覆盖上面的分列配置\n")
-		b.WriteString("# dsn = \n")
+		b.WriteString("# dsn = \"\"\n")
 	case "mysql", "mariadb":
 		b.WriteString("# ---- MySQL 连接参数 ----\n")
-		b.WriteString("host     = " + orDefault(cfg.Store.Host, "127.0.0.1") + "\n")
+		b.WriteString("host     = " + tomlString(orDefault(cfg.Store.Host, "127.0.0.1")) + "\n")
 		b.WriteString("port     = " + strconv.Itoa(orDefaultInt(cfg.Store.Port, 3306)) + "\n")
-		b.WriteString("user     = " + orDefault(cfg.Store.User, "root") + "\n")
-		b.WriteString("password = " + cfg.Store.Password + "\n")
-		b.WriteString("dbname   = " + orDefault(cfg.Store.Database, "omni_console") + "\n\n")
+		b.WriteString("user     = " + tomlString(orDefault(cfg.Store.User, "root")) + "\n")
+		b.WriteString("password = " + tomlString(cfg.Store.Password) + "\n")
+		b.WriteString("dbname   = " + tomlString(orDefault(cfg.Store.Database, "omni_console")) + "\n\n")
 		b.WriteString("# 高级：如需额外参数（如 charset、tls 配置），可填 dsn 覆盖上面的分列配置\n")
-		b.WriteString("# dsn = \n")
+		b.WriteString("# dsn = \"\"\n")
 	default:
 		b.WriteString("# SQLite 数据文件路径（留空使用默认路径）\n")
-		b.WriteString("path = " + cfg.Store.Path + "\n")
+		b.WriteString("path = " + tomlString(cfg.Store.Path) + "\n")
 	}
 
 	b.WriteString("\n[runtime]\n")
@@ -340,8 +537,39 @@ func Render(cfg *Config) string {
 	return b.String()
 }
 
-// Save 写入 INI 配置文件（自动创建目录）。
+// tomlString 按 TOML basic string 规则转义（不接受 Go 特有的 \x 转义）。
+func tomlString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				b.WriteString(fmt.Sprintf(`\u%04X`, r))
+				continue
+			}
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// Save 写入配置文件（自动创建目录）。
 func Save(path string, cfg *Config) error {
+	if strings.TrimSpace(path) == "" {
+		path = DefaultPath()
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -364,15 +592,18 @@ func (s StoreConfig) Redacted() string {
 		}
 		return strings.Join(parts, " ")
 	}
-	// MySQL DSN：user:pass@tcp(host:port)
-	re := regexp.MustCompile(`:[^:@]*(@tcp)`)
-	return re.ReplaceAllString(cs, ":***$1")
+	// MySQL DSN：用驱动解析后清空口令再渲染，避免正则误伤
+	if mc, err := mysql.ParseDSN(cs); err == nil {
+		mc.Passwd = "***"
+		return mc.FormatDSN()
+	}
+	return cs
 }
 
 // PostgresURL 返回解析后的主机信息（调试用）。
 func (s StoreConfig) PostgresURL() string {
 	return fmt.Sprintf("postgres://%s@%s:%d/%s",
-		url.QueryEscape(orDefault(s.User, "postgres")),
+		s.User,
 		orDefault(s.Host, "127.0.0.1"),
 		orDefaultInt(s.Port, 5432),
 		orDefault(s.Database, "omni_console"),

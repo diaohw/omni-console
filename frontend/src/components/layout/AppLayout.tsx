@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Outlet, matchRoutes, renderMatches, useLocation, useNavigate } from "react-router-dom";
 import { Dropdown } from "antd";
 import { X } from "lucide-react";
@@ -17,6 +17,47 @@ import { useThemeStore } from "../../stores/themeStore";
 import { isThemeChoice } from "../../theme/palettes";
 import { useSettingsStore } from "../../stores/settingsStore";
 import type { NullDisplay } from "../../stores/settingsStore";
+import { listActiveUnlocks, lockConnection, subscribeUnlock } from "../../api/safety";
+
+/** 全局只读临时解锁状态：任意数据源（SQL/中间件）解锁后都可在顶栏看到并手动重新锁定。 */
+function SafetyUnlockBar() {
+  const [items, setItems] = useState<Array<{ connId: string; expiresAt: number }>>([]);
+  const connections = useConnectionStore((s) => s.connections);
+  useEffect(() => {
+    const refresh = () => setItems(listActiveUnlocks());
+    refresh();
+    const unsub = subscribeUnlock(refresh);
+    const timer = window.setInterval(refresh, 1000);
+    return () => {
+      unsub();
+      window.clearInterval(timer);
+    };
+  }, []);
+  if (items.length === 0) return null;
+  const nearest = Math.min(...items.map((i) => i.expiresAt));
+  const remain = Math.max(0, Math.ceil(nearest - Date.now() / 1000));
+  const names = items
+    .map((i) => connections.find((c) => c.id === i.connId)?.name ?? i.connId)
+    .join("、");
+  return (
+    <div
+      className="flex shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2 text-[11px] text-warning"
+      title={`临时解锁（剩余约 ${remain}s）：${names}`}
+    >
+      <span className="max-w-[180px] truncate">已临时解锁：{names}</span>
+      <span>{remain}s</span>
+      <button
+        type="button"
+        className="cursor-pointer underline underline-offset-2 hover:text-content"
+        onClick={() => {
+          void Promise.all(items.map((i) => lockConnection(i.connId)));
+        }}
+      >
+        锁定
+      </button>
+    </div>
+  );
+}
 
 /**
  * 一个标签的页面实例。KeepAlive 的关键就在这：
@@ -236,6 +277,8 @@ export default function AppLayout() {
               );
             })}
           </div>
+
+          <SafetyUnlockBar />
 
           {/* 激活标签把自己的当前位置/操作投递到这里 */}
           <div

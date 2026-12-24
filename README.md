@@ -208,8 +208,30 @@ cd desktop && npm install && npm run tauri dev
 | 编辑器 / 终端 | Monaco（含 monaco-languageclient）、xterm.js                                                                |
 | 桌面壳      | Tauri 2（Rust）                                                                                           |
 | 存储       | SQLite（本地默认）/ PostgreSQL / MySQL（服务端元数据库）                                                            |
+| 结构迁移     | `pressly/goose`（脚本内嵌进二进制，启动时自动升级）                                                                       |
 
 规模参考：Go 引擎约 3 万行，前端 TS/TSX 约 3.6 万行（含测试与生成代码，随开发变动）。
+
+## 元数据库与结构升级
+
+元数据库可以是 SQLite（默认）、PostgreSQL 或 MySQL，配置文件为 `config.toml`（TOML），
+也可以用环境变量覆盖，优先级：**命令行参数 > 环境变量 > 配置文件 > 内置默认值**。
+
+```bash
+# 容器/服务化部署：只给环境变量即可，目标库不存在会自动创建
+OMNI_STORE_DRIVER=postgres
+OMNI_STORE_HOST=127.0.0.1
+OMNI_STORE_USER=omni
+OMNI_STORE_PASSWORD=***
+OMNI_STORE_DBNAME=omni_console
+```
+
+结构变更由 goose 做版本化管理，脚本在 `engine/internal/store/migration/sql/<dialect>/`：
+
+- `00001_init.sql` 是 v1.0，收敛了早期版本反复 `ALTER` 补齐后的完整结构；
+- 之后每次结构变更新增一个 `00002_xxx.sql`、`00003_xxx.sql`，只放增量；
+- 既有数据库（没有版本表的旧部署）启动时自动对齐到基线 v1，不会重放建表；
+- 需要单独跑迁移时用 `-migrate-only`（K8s Job / init container 场景）。
 
 ## 目录结构
 

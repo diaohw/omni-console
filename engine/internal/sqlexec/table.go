@@ -298,24 +298,44 @@ func splitOrderBy(cond string) (string, string) {
 
 // UpdateRow 按 where 条件更新表数据。
 func (e *Executor) UpdateRow(ctx context.Context, cfg *conn.ConnConfig, schema, table string, set, where map[string]any) (*ExecResult, error) {
+	return e.UpdateRowDefaults(ctx, cfg, schema, table, set, nil, where)
+}
+
+// UpdateRowDefaults 按 where 条件更新表数据，并把 defaults 中的列设置为 DEFAULT。
+// 供“使用默认值”快捷操作与批量变更使用；ClickHouse mutation 不支持 DEFAULT，会直接返回错误。
+func (e *Executor) UpdateRowDefaults(ctx context.Context, cfg *conn.ConnConfig, schema, table string, set map[string]any, defaults []string, where map[string]any) (*ExecResult, error) {
+	if len(where) == 0 {
+		return nil, fmt.Errorf("缺少 WHERE 条件")
+	}
 	d, err := dialect.MustGet(cfg.Type)
 	if err != nil {
 		return nil, err
 	}
 	if cfg.Type == conn.TypeClickHouse {
 		// ClickHouse 不支持标准 UPDATE：走 ALTER TABLE ... UPDATE mutation（同步等待完成）
-		if len(set) == 0 {
+		if len(set) == 0 && len(defaults) == 0 {
 			return nil, fmt.Errorf("没有要更新的字段")
 		}
-		if len(where) == 0 {
-			return nil, fmt.Errorf("缺少 WHERE 条件")
+		if len(defaults) > 0 {
+			return nil, fmt.Errorf("ClickHouse 不支持设置为 DEFAULT 的更新")
 		}
 		meta := e.chColumnTypes(ctx, cfg, schema, table)
 		set = chNormalizeTimeMap(meta, set)
 		where = chNormalizeTimeMap(meta, where)
 		return e.Exec(ctx, cfg, buildClickHouseUpdate(d, qualify(d, schema, table), set, where))
 	}
-	return e.Exec(ctx, cfg, buildUpdate(d, qualify(d, schema, table), set, where))
+	if len(set) == 0 && len(defaults) == 0 {
+		return nil, fmt.Errorf("没有要更新的字段")
+	}
+	for _, c := range defaults {
+		if strings.TrimSpace(c) == "" {
+			return nil, fmt.Errorf("默认值列名不能为空")
+		}
+		if _, exists := set[c]; exists {
+			return nil, fmt.Errorf("列 %q 同时出现在 set 与 defaults 中", c)
+		}
+	}
+	return e.Exec(ctx, cfg, buildUpdateWithDefaults(d, qualify(d, schema, table), set, defaults, where))
 }
 
 // InsertRow 插入一行。
@@ -368,15 +388,45 @@ func qualify(d dialect.Dialect, schema, table string) string {
 }
 
 func buildUpdate(d dialect.Dialect, table string, set, where map[string]any) string {
-	var sets []string
+	return buildUpdateWithDefaults(d, table, set, nil, where)
+}
+
+// buildUpdateWithDefaults 生成 UPDATE；列名排序保证 SQL 稳定，NULL 条件使用 IS NULL。
+func buildUpdateWithDefaults(d dialect.Dialect, table string, set map[string]any, defaults []string, where map[string]any) string {
+	exprs := map[string]string{}
 	for k, v := range set {
-		sets = append(sets, d.EscapeIdent(k)+"="+formatValueFor(d, v))
+		exprs[k] = formatValueFor(d, v)
+	}
+	for _, k := range defaults {
+		exprs[k] = "DEFAULT"
+	}
+	keys := make([]string, 0, len(exprs))
+	for k := range exprs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	sets := make([]string, 0, len(keys))
+	for _, k := range keys {
+		sets = append(sets, d.EscapeIdent(k)+"="+exprs[k])
 	}
 	var conds []string
-	for k, v := range where {
-		conds = append(conds, d.EscapeIdent(k)+"="+formatValueFor(d, v))
+	for _, k := range sortedMapKeys(where) {
+		if where[k] == nil {
+			conds = append(conds, d.EscapeIdent(k)+" IS NULL")
+		} else {
+			conds = append(conds, d.EscapeIdent(k)+"="+formatValueFor(d, where[k]))
+		}
 	}
 	return fmt.Sprintf("UPDATE %s SET %s WHERE %s", table, strings.Join(sets, ", "), strings.Join(conds, " AND "))
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func buildInsert(d dialect.Dialect, table string, cols []string, values []any) string {
@@ -405,8 +455,12 @@ func buildClickHouseInsert(d dialect.Dialect, table string, cols []string, value
 
 func buildDelete(d dialect.Dialect, table string, where map[string]any) string {
 	var conds []string
-	for k, v := range where {
-		conds = append(conds, d.EscapeIdent(k)+"="+formatValueFor(d, v))
+	for _, k := range sortedMapKeys(where) {
+		if where[k] == nil {
+			conds = append(conds, d.EscapeIdent(k)+" IS NULL")
+		} else {
+			conds = append(conds, d.EscapeIdent(k)+"="+formatValueFor(d, where[k]))
+		}
 	}
 	return fmt.Sprintf("DELETE FROM %s WHERE %s", table, strings.Join(conds, " AND "))
 }
