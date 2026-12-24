@@ -82,6 +82,8 @@ async function boot(): Promise<EditorKernel> {
       if (import.meta.env.DEV) target.searchParams.set("_w", String(Date.now()));
       return new KernelWorker(target, { type: "module" });
     };
+    // useWorkerFactory 是 monaco-languageclient 的普通函数（只是名字以 use 开头），不是 React hook
+    // eslint-disable-next-line react-hooks/rules-of-hooks
     useWorkerFactory({
       workerLoaders: {
         editorWorkerService: () => mk(editorWorkerUrl),
