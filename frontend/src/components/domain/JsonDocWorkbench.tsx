@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import Editor from "@monaco-editor/react";
 import type { OnMount } from "@monaco-editor/react";
+import Editor from "../common/LazyEditor";
 import { App, Button, Modal, Segmented, Select, Tooltip } from "antd";
 import { ArrowDown, ArrowUp, ArrowUpDown, Copy, Database, LayoutGrid, ListTree, Plus, Search, Trash2 } from "lucide-react";
 import { useThemeStore } from "../../stores/themeStore";

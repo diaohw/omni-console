@@ -65,6 +65,9 @@ WORKDIR /src/frontend
 # package.json 中存在 file:vendor/xlsx-*.tgz 本地依赖，必须在 npm ci 前先复制 vendor
 COPY frontend/package.json frontend/package-lock.json ./
 COPY frontend/vendor ./vendor
+# 不要随手把这里换成 registry.npmmirror.com：实测它会缺 @codingame/monaco-vscode-*-service-override
+# 这类 scoped 包（例如 41.0.0 的 view-status-bar-service-override 直接 404），npm ci 会整体失败。
+# 国内网络慢就用 --build-arg NPM_PROXY 之类的外层手段，或只给非 @codingame 的 scope 配镜像源。
 ARG NPM_REGISTRY=https://registry.npmjs.org
 RUN npm config set registry "$NPM_REGISTRY" \
  && npm ci --no-audit --no-fund
@@ -73,9 +76,13 @@ COPY frontend/ ./
 # prebuild 的 version:sync 读取仓库根 VERSION 与 scripts/sync-version.mjs
 COPY VERSION /src/VERSION
 COPY scripts/sync-version.mjs /src/scripts/sync-version.mjs
+COPY scripts/gzip-dist.mjs /src/scripts/gzip-dist.mjs
 # monaco + 路由级 code-split 的打包比较吃内存，兜底给到 4G
 ENV NODE_OPTIONS=--max-old-space-size=4096
 RUN npm run build && test -f dist/index.html
+# 预压缩：go:embed 是原样嵌入、不做压缩，19MB 的前端会让二进制直接胖 19MB。
+# 这里生成 gz-only 目录（图片/字体等已压缩格式原样保留），运行时按 Accept-Encoding 返回 gzip。
+RUN node ../scripts/gzip-dist.mjs dist dist-gz && test -f dist-gz/index.html.gz
 
 # ---------------------------------------------------------------------------
 # 2) 引擎：静态编译 + 前端 embed
@@ -107,8 +114,9 @@ COPY engine/ ./
 
 # //go:embed all:dist 要求目录存在且内容是「本次构建的前端」，
 # 仓库里的 engine/internal/web/dist 是本地中间产物，这里整体替换掉。
+# 注意取的是 web 阶段产出的 dist-gz（预压缩形态），不是 dist：后者会让二进制多背 13MB。
 RUN rm -rf ./internal/web/dist
-COPY --from=web /src/frontend/dist ./internal/web/dist
+COPY --from=web /src/frontend/dist-gz ./internal/web/dist
 
 # 不向镜像烤入任何默认管理员口令或主密钥：集群初始凭据只在运行时由环境变量提供。
 RUN go build -ldflags "-s -w" -o /out/omni-engine ./cmd/server

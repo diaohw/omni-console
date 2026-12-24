@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import Editor, { type OnMount } from "@monaco-editor/react";
+import type { OnMount } from "@monaco-editor/react";
+import Editor from "./LazyEditor";
 import { useThemeStore } from "../../stores/themeStore";
 
 type CodeEditorProps = {

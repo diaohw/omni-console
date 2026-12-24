@@ -16,6 +16,11 @@ engine/bin
 bin
 desktop/src-tauri/target
 
+# TypeScript 增量构建缓存：记录的是「上次类型检查时」的类型快照。
+# 一旦被 COPY 进镜像，tsc -b 会复用过期信息，报出并不存在的类型错误
+# （典型：某个联合类型已加上新成员，却提示 "no overlap"），使 docker build 卡在 npm run build。
+**/*.tsbuildinfo
+
 # 运行时数据与日志：连接配置是加密后的敏感数据，绝不能进镜像层
 *.db
 *.db-journal

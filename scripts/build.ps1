@@ -24,12 +24,11 @@ if (-not (Test-Path $Dist)) {
     throw "前端构建产物不存在：$Dist"
 }
 
-Write-Host "[2/5] 复制 dist 到 engine/internal/web/dist ..." -ForegroundColor Cyan
-if (Test-Path $EmbedDir) {
-    Remove-Item $EmbedDir -Recurse -Force
-}
-New-Item -ItemType Directory -Path $EmbedDir -Force | Out-Null
-Copy-Item (Join-Path $Dist "*") $EmbedDir -Recurse -Force
+Write-Host "[2/5] 预压缩 dist 到 engine/internal/web/dist ..." -ForegroundColor Cyan
+# go:embed 原样嵌入不压缩，19MB 的前端会直接让二进制胖 19MB。
+# 这里生成 gz-only 目录（图片/字体原样），运行时由 web.Handler 按 Accept-Encoding 返回。
+& node (Join-Path $Root "scripts\gzip-dist.mjs") $Dist $EmbedDir
+if ($LASTEXITCODE -ne 0) { throw "前端产物预压缩失败" }
 
 Write-Host "[3/5] 编译后端..." -ForegroundColor Cyan
 Push-Location $Engine

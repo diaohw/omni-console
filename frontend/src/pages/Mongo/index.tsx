@@ -3,7 +3,7 @@ import { isOfflineError } from "../../lib/offline";
 import ConnOffline from "../../components/ui/ConnOffline";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import Editor from "@monaco-editor/react";
+import Editor from "../../components/common/LazyEditor";
 import { Boxes, Database, LayoutGrid, ListTree, Plus } from "lucide-react";
 import { App, Button, Modal, Segmented, Select, Tooltip } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";

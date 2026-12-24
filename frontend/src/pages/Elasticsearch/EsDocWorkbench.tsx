@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
+import Editor from "../../components/common/LazyEditor";
 import { App, AutoComplete, Button, Checkbox, Input, Modal, Select, Tooltip } from "antd";
 import {
   AlertTriangle,
