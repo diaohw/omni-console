@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Omni Console 引擎 API
-  version: 0.7.0
+  version: 0.8.0
   description: |
     统一数据库与中间件运维控制台的 Go 核心引擎接口契约。
     部署模式只有两种：单机（standalone，桌面端与 Web 自托管都在此列）与集群（cluster），
