@@ -2,7 +2,7 @@
 
 **一个控制台，管完整个技术栈。** 把关系型数据库、时序数据库、缓存、文档库、搜索引擎、消息队列、协调服务和远程终端收进同一套界面：一套 Go 核心引擎 + 一套 React 前端，桌面端（Tauri）与 Web 端（浏览器）跑的是同一份代码，不存在「桌面版功能多、网页版功能少」的割裂。
 
-`v0.9.0` · Go 1.26 · React 18 + TypeScript · Tauri 2 · [Apache-2.0](LICENSE)
+`v0.9.1` · Go 1.26 · React 18 + TypeScript · Tauri 2 · [Apache-2.0](LICENSE)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](engine/go.mod) [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white)](frontend/package.json)
 
@@ -278,7 +278,7 @@ omni-console/
 
 ## 项目状态
 
-`v0.9.0`：数据库（MySQL / PostgreSQL / 达梦 / ClickHouse）、时序库（InfluxDB）、Redis、MongoDB、Elasticsearch、Kafka、RabbitMQ、RocketMQ、MQTT、ZooKeeper、SSH/SFTP 等能力页均已完成并跑过真实实例联调；导入导出对标 Navicat（引擎侧流式导出 CSV/XLSX/JSON/XML/HTML/SQL、流式导入、实时进度、桌面端原生落盘），多表百万行不占前端内存；集群模式带登录鉴权与审计；Web / 桌面双形态可用；界面为 2024 年以来重写的控制台风格（双主题、品牌图标、两级导航）。
+`v0.9.1`：数据库（MySQL / PostgreSQL / 达梦 / ClickHouse）、时序库（InfluxDB）、Redis、MongoDB、Elasticsearch、Kafka、RabbitMQ、RocketMQ、MQTT、ZooKeeper、SSH/SFTP 等能力页均已完成并跑过真实实例联调；导入导出对标 Navicat（引擎侧流式导出 CSV/XLSX/JSON/XML/HTML/SQL、流式导入、实时进度、桌面端原生落盘），多表百万行不占前端内存；集群模式带登录鉴权与审计；Web / 桌面双形态可用；界面为 2024 年以来重写的控制台风格（双主题、品牌图标、两级导航）。
 
 已知待办：集群模式的高可用与多副本调度、桌面端自动更新、部分能力域（Kerberos、Schema Registry）只做到「配置可用、错误可读」。
 

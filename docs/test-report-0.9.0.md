@@ -214,3 +214,92 @@ Redis（info/keys/value/slowlog）、MongoDB（databases/collections/find/count�
 1. 本轮改动（`frontend` 4 个页面 + `currentDb` 相关 6 个文件、首页状态灯、`engine` 3 个 handler 文件、测试与 lint 配置）建议作为 0.9.1 提交：白屏属阻断级缺陷，值得单独出一个补丁版本号。
 2. 发版前固定执行：`npx eslint src` → `npx vitest run` → `npx tsc -b` → `npm run build` → `gzip-dist` → `go build` → 替换重启，否则内嵌 UI 与产品版本会再次脱节。
 3. 后续优先补：RocketMQ 等中间件「不可达 → 离线态」的统一语义、前端组件级测试（jsdom + Testing Library）。
+
+
+## 九、2026-12-28 追加：存储切换数据迁移（方案 B）与账号权限
+
+本节记录 12-28 的两项功能改动、配套缺陷修复与实测证据。环境：`18000`（standalone，PostgreSQL `omni_console`，本机正式实例）、`18010`（standalone，SQLite 临时库，验证迁移）、`18011`（cluster，SQLite 临时库，验证账号权限）。
+
+### 9.1 需求口径
+
+**存储切换**：原来切换驱动只是 `Open` 新库后热替换，旧数据完全不带过去，等于切到一个空库；cluster 模式下连账号一起丢。现在按方案 B 执行——切换时**自动把业务数据复制到新存储**，只搬业务表（分组、连接、库连接、ER 布局、账号、界面偏好、审计、DDL 历史），**不搬会话与安全令牌**，**原库保留不删除**；目标库已有数据时让用户选择「覆盖」或「保留」。
+
+**账号权限**：账号管理只在 cluster 模式出现；初始账户（bootstrap admin）不可删除、不可降级、其密码只能由本人修改；管理员权限可以授予其他账号（多管理员）。
+
+### 9.2 落地位置
+
+| 关注点 | 位置 |
+| --- | --- |
+| 迁移引擎（按外键顺序、每表一个事务、行数校验、覆盖前快照） | `engine/internal/store/copydata.go` |
+| 切换流程（同目标短路 → 探测 → 检查目标是否非空 → 迁移 → 保存配置 → 热替换） | `engine/internal/api/settings.go`（`putEngine`） |
+| 初始账户标记列与回填 | `migration/sql/{sqlite,postgres,mysql}/00003_user_owner.sql` |
+| 初始账户保护（删除/降级/改密/自锁） | `engine/internal/auth/auth.go`、`bootstrap.go` |
+| 账号接口集群限定 | `engine/internal/api/auth.go`（`requireClusterAdmin`） |
+| 设置页 tab 条件显示、409 冲突弹窗 | `frontend/src/pages/Settings/index.tsx`、`AccountsPane.tsx` |
+
+### 9.3 存储切换实测（18010，SQLite 三套库 a/b/c）
+
+| 场景 | 请求 | 结果 |
+| --- | --- | --- |
+| 空目标自动迁移 | a.db（1 连接 1 账号）→ b.db | `switched=true, migrated.total=2, mode=overwrite`，切换后连接仍在 |
+| 目标非空且未指定方式 | → b.db（已有 2 连接） | `409 STORE_NOT_EMPTY`，响应带 `tables[].rows`，前端弹「新存储里已经有数据」 |
+| 保留（skip） | → b.db, `migrateMode=skip` | `total=0`，b.db 原 2 条不变 |
+| 覆盖（overwrite） | → b.db, `migrateMode=overwrite` | `total=5`，b.db 变为当前库的 4 条（含新增） |
+| 同目标保存 | → 当前 b.db | `switched=false, migrated=null`，不做自我迁移 |
+| 非法参数 | `migrateMode=merge` | `400 migrateMode 只能是 overwrite 或 skip` |
+| 目标非法（目录） | path 指向目录 | `400`，**配置文件未被改写** |
+| 会话/令牌不迁 | 全部场景 | `session`、`safety_token` 目标表 0 行 |
+
+说明：默认分组由 `store.Open` 自动写入，判定「新库是否非空」时只统计用户数据（`connection_group` 排除 `g_*` 默认行），否则新库永远被判为非空。
+
+### 9.4 账号权限实测（18011，cluster）
+
+| 操作 | 结果 |
+| --- | --- |
+| `GET /api/auth/mode`（standalone 18000） | `{"authRequired":false}`；`GET /api/auth/users` → `403 AUTH_DISABLED` |
+| 设置页 tab（standalone） | 外观 / 数据网格 / 数据存储 / 关于，**无「账号与安全」** |
+| 设置页 tab（cluster） | 多出「账号与安全」，页内显示「管理员 · 初始账户」、owner 行带金色「初始账户」标签 |
+| 初始账户标记 | `isOwner=true`（新建库与老库升级两条路径都验证） |
+| 提升普通用户为管理员 | 成功，`isOwner=false` |
+| 降级初始账户 | `400 初始账户不能降级；可先把管理员权限授予其他账号` |
+| 删除初始账户（其他管理员发起） | `400 初始账户不能删除；如需停用请先修改其密码` |
+| 重置初始账户密码（其他管理员发起） | `400 初始账户的密码只能由该账号自己修改` |
+| 降级当前登录账号 | `400 不能降级当前登录账号；请让其他管理员操作` |
+| 审计 | `user_create` / `user_role` / `login` 均带真实操作人 |
+
+### 9.5 本节新发现并修复的缺陷
+
+**D4（P1，已修复）`-config` 未传给设置页，切换存储会改写别的实例的配置**
+
+`api.NewSettingsHandler(config.DefaultPath(), ...)` 硬编码默认路径，`-config` 只影响了 `config.Load`。后果：用 `-config` 起的临时实例（18010）每次保存设置，写的是正式实例（18000）的 `%APPDATA%\omni-console\config.toml`——实测把 18000 的配置从 PostgreSQL 改成了 `sqlite + b.db`，18000 进程当时仍在跑旧连接，但**一旦重启就会连到测试库**。
+
+修复：`app.Options` 新增 `ConfigPath`，`cmd/server`、`cmd/backend` 两个入口都传入；`RunWithOptions` 内解析一次并同时给 `NewSettingsHandler` 与 `NewBackupHandler` 使用。
+
+验证：临时实例 `GET /api/settings/engine` 的 `configPath` 指回自己的临时路径；执行一次 overwrite 迁移后，默认配置文件的 SHA256 前后一致（未被触碰）；被误写的 18000 配置已用切换前的 `.bak-*` 复原（`driver=postgres`、`dbname=omni_console`），重启后 `currentDriver=postgres`、15 条连接全部在册。
+
+**D5（P1，已修复）cluster 初始管理员没有 `isOwner` 标记，owner 保护整条失效**
+
+`NewClusterService`（cluster 入口）与 `NewService`（standalone 入口）是两套 bootstrap：只有后者设了 `IsOwner: true`，前者漏了，也没调用 `ensureOwner` 兜底。后果：集群实例里初始账户 `isOwner=false`，删除/降级保护形同虚设——实测把它降级为普通用户会返回成功，操作者随即被自己的账号踢出管理入口（`403 需要管理员权限`）。
+
+修复：`bootstrap.go` 建号时写入 `IsOwner: true`，并在返回前调用 `s.ensureOwner()`（覆盖「老库升级、标记列刚加」的情况）。同时补了两个测试（`TestClusterBootstrapMarksOwner`、`TestClusterServiceBackfillsLegacyOwner`）——此前测试只覆盖 standalone 入口，正是这个缺口漏掉了 D5。
+
+**D6（P2，已修复）其他管理员可通过重置密码接管初始账户**
+
+`SetPassword` 不区分操作者。修复：`SetPassword(username, password, operator)`，目标为初始账户且操作者不是本人时拒绝；`ChangePassword` 内部以本人身份调用，不受影响。前端账号列表里 owner 行与「当前登录账号」行的重置按钮改为禁用并给出原因。
+
+**D7（P3，已修复）可以降级自己，把自己锁在门外**
+
+`SetRole` 增加操作者参数，禁止降级当前登录账号；前端当前账号行的角色下拉同样禁用。
+
+### 9.6 回归与结论
+
+| 检查项 | 结果 |
+| --- | --- |
+| `go vet ./...` | 0 告警 |
+| `go test ./...` | 20 个包全部 ok（新增 4 个 owner/迁移用例） |
+| `tsc -b` / `eslint src` / `vitest run` | 0 错误 / 42 warning（历史遗留）/ 27 用例通过 |
+| 前端构建 + gzip | 成功，`index-j-mnEKi6.js`；内嵌 dist 154 文件 19.29 MB → 5.39 MB |
+| 18000 部署后 | `driver=postgres`、`configPath` 指回默认路径、15 条连接、前端 hash 与本地产物一致 |
+| UI（无头 Edge + CDP） | standalone 无「账号与安全」；cluster 有；冲突弹窗正确列出 `connection 4 行 / user 1 行` 并提供「保留新存储数据 / 用当前数据覆盖」 |
+
+结论：两项功能可用，四个缺陷已修复并回归。尚未提交 git（等确认后按一次提交处理）；版本号是否升到 0.9.1 待定。

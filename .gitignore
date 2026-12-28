@@ -38,10 +38,15 @@ yx-data.sql
 .memsearch/
 # 临时校验文件
 qa-write-test.txt
+# QA 跑页面验收时落下的浏览器用户数据目录（Chromium/Edge profile，动辄上百 MB）
+.qa-runtime/
 # QA 脚本运行时产出的工件与日志（脚本本身入库，结果不入库）
 scripts/qa/**/artifacts/
 scripts/qa/**/*.jsonl
 scripts/qa/**/api-results.txt
+# QA 测试报告与证据不入库：体量大（几十 MB）、随轮次不断被新报告取代，
+# 只在本机留档，需要时用 scripts/qa 下的脚本重跑生成
+docs/qa/
 # 本地排查引擎时把输出重定向到的文件
 engine/engine-run.out
 engine/engine-run.err
