@@ -111,9 +111,10 @@ func generateBootstrapPassword() (string, error) {
 // 与单机兼容的 NewService 不同，这里绝不使用内置默认口令。
 func NewClusterService(st store.Store) (*Service, AdminBootstrap, error) {
 	s := &Service{
-		store:  st,
-		tokens: map[string]sessionEntry{},
-		ttl:    sessionTTL(),
+		store:   st,
+		tokens:  map[string]sessionEntry{},
+		limiter: newLoginLimiter(),
+		ttl:     sessionTTL(),
 	}
 	users, err := st.ListUsers()
 	if err != nil {
@@ -148,6 +149,7 @@ func NewClusterService(st store.Store) (*Service, AdminBootstrap, error) {
 			Username:     user,
 			PasswordHash: string(hash),
 			Role:         "admin",
+			IsOwner:      true,
 			CreatedAt:    time.Now().Unix(),
 		}); err != nil {
 			return nil, AdminBootstrap{}, fmt.Errorf("写入初始管理员失败: %w", err)
@@ -157,6 +159,8 @@ func NewClusterService(st store.Store) (*Service, AdminBootstrap, error) {
 			boot.GeneratedPassword = pass
 		}
 	}
+	// 老库升级兜底：已有用户但没有初始账户标记时，把最早创建的管理员补标为初始账户
+	s.ensureOwner()
 	// 启动时清掉过期会话，避免表无限增长
 	_ = st.PurgeExpiredSessions(time.Now().Unix())
 	return s, boot, nil

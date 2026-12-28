@@ -68,7 +68,7 @@ export default function AccountsPane() {
   const submitCreate = () => {
     const name = newName.trim();
     if (!name) return message.warning("请输入用户名");
-    if (newPass.length < 6) return message.warning("密码至少 6 位");
+    if (newPass.length < 8) return message.warning("密码至少 8 位，且不能是纯数字或常见弱口令");
     setSaving(true);
     createUser(name, newPass, newRole)
       .then(() => {
@@ -85,7 +85,7 @@ export default function AccountsPane() {
 
   const submitReset = () => {
     if (!resetTarget) return;
-    if (resetPass.length < 6) return message.warning("密码至少 6 位");
+    if (resetPass.length < 8) return message.warning("密码至少 8 位，且不能是纯数字或常见弱口令");
     resetPassword(resetTarget, resetPass)
       .then(() => {
         message.success(`已重置 ${resetTarget} 的密码`);
@@ -97,7 +97,7 @@ export default function AccountsPane() {
 
   const submitSelf = () => {
     if (!oldPass) return message.warning("请输入原密码");
-    if (selfPass.length < 6) return message.warning("新密码至少 6 位");
+    if (selfPass.length < 8) return message.warning("新密码至少 8 位，且不能是纯数字或常见弱口令");
     if (selfPass !== selfPass2) return message.warning("两次输入的新密码不一致");
     changePassword(oldPass, selfPass)
       .then(() => {
@@ -162,19 +162,31 @@ export default function AccountsPane() {
     {
       title: "角色",
       dataIndex: "role",
-      width: 140,
-      render: (v: string, row) => (
-        <Select
-          size="small"
-          value={v}
-          style={{ width: 110 }}
-          onChange={(role) => changeRole(row, role)}
-          options={[
-            { label: "管理员", value: "admin" },
-            { label: "普通用户", value: "user" },
-          ]}
-        />
-      ),
+      width: 160,
+      render: (v: string, row) => {
+        if (row.isOwner) {
+          return (
+            <span className="flex items-center gap-1.5">
+              <Tag color="gold">初始账户</Tag>
+              <span className="text-xs text-content-muted">管理员</span>
+            </span>
+          );
+        }
+        return (
+          <Select
+            size="small"
+            value={v}
+            style={{ width: 110 }}
+            disabled={user?.username === row.username}
+            title={user?.username === row.username ? "不能降级当前登录账号" : undefined}
+            onChange={(role) => changeRole(row, role)}
+            options={[
+              { label: "管理员", value: "admin" },
+              { label: "普通用户", value: "user" },
+            ]}
+          />
+        );
+      },
     },
     {
       title: "创建时间",
@@ -193,19 +205,32 @@ export default function AccountsPane() {
         <div className="flex items-center gap-1">
           <button
             type="button"
-            title="重置密码"
+            title={
+              row.isOwner
+                ? "初始账户的密码只能由该账号自己修改"
+                : row.username === user?.username
+                  ? "修改自己的密码请用右上角「修改我的密码」"
+                  : "重置密码"
+            }
+            disabled={row.isOwner || row.username === user?.username}
             onClick={() => {
               setResetTarget(row.username);
               setResetPass("");
             }}
-            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-muted transition-colors hover:bg-surface-raised hover:text-content"
+            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-content-muted transition-colors hover:bg-surface-raised hover:text-content disabled:cursor-not-allowed disabled:opacity-30"
           >
             <KeyRound className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
-            title={user?.username === row.username ? "不能删除当前登录账号" : "删除账号"}
-            disabled={user?.username === row.username}
+            title={
+              row.isOwner
+                ? "初始账户不可删除"
+                : user?.username === row.username
+                  ? "不能删除当前登录账号"
+                  : "删除账号"
+            }
+            disabled={row.isOwner || user?.username === row.username}
             onClick={() => remove(row)}
             className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-danger transition-colors hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-30"
           >
@@ -227,7 +252,9 @@ export default function AccountsPane() {
           <div>
             <p className="text-sm font-medium text-content">{user?.username ?? "—"}</p>
             <p className="text-xs text-content-muted">
-              {user ? roleLabel(user.role) : "未登录"}
+              {user
+                ? roleLabel(user.role) + (user.isOwner ? " · 初始账户" : "")
+                : "未登录"}
             </p>
           </div>
           <Button className="ml-auto" onClick={() => setSelfOpen(true)} disabled={!user}>
@@ -240,7 +267,7 @@ export default function AccountsPane() {
       {isAdmin ? (
         <Pane
           title="账号管理"
-          desc="新增账号、调整角色、重置密码。至少要保留一个管理员，且不能删除自己。"
+          desc="可把普通用户设为管理员，管理员同样能管理其他账号；初始账户不可删除、不可降级，其密码也只能由它自己修改，避免把自己锁在门外。"
           extra={
             <Button type="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setCreateOpen(true)}>
               新增账号
@@ -281,7 +308,7 @@ export default function AccountsPane() {
             onChange={(e) => setNewName(e.target.value)}
           />
           <Input.Password
-            placeholder="初始密码（至少 6 位）"
+            placeholder="初始密码（至少 8 位，非纯数字）"
             value={newPass}
             onChange={(e) => setNewPass(e.target.value)}
           />
@@ -308,7 +335,7 @@ export default function AccountsPane() {
       >
         <div className="py-2">
           <Input.Password
-            placeholder="新密码（至少 6 位）"
+            placeholder="新密码（至少 8 位，非纯数字）"
             value={resetPass}
             onChange={(e) => setResetPass(e.target.value)}
           />
@@ -331,7 +358,7 @@ export default function AccountsPane() {
             onChange={(e) => setOldPass(e.target.value)}
           />
           <Input.Password
-            placeholder="新密码（至少 6 位）"
+            placeholder="新密码（至少 8 位，非纯数字）"
             value={selfPass}
             onChange={(e) => setSelfPass(e.target.value)}
           />

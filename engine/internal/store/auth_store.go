@@ -5,7 +5,7 @@ import (
 )
 
 func (s *SQLStore) ListUsers() ([]*UserRecord, error) {
-	rows, err := s.Query(`SELECT id, username, password_hash, role, created_at FROM ` + s.q("user") + ` ORDER BY created_at`)
+	rows, err := s.Query(`SELECT id, username, password_hash, role, is_owner, created_at FROM ` + s.q("user") + ` ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -13,9 +13,11 @@ func (s *SQLStore) ListUsers() ([]*UserRecord, error) {
 	var out []*UserRecord
 	for rows.Next() {
 		var r UserRecord
-		if err := rows.Scan(&r.ID, &r.Username, &r.PasswordHash, &r.Role, &r.CreatedAt); err != nil {
+		var owner int
+		if err := rows.Scan(&r.ID, &r.Username, &r.PasswordHash, &r.Role, &owner, &r.CreatedAt); err != nil {
 			return nil, err
 		}
+		r.IsOwner = owner != 0
 		out = append(out, &r)
 	}
 	return out, rows.Err()
@@ -23,18 +25,24 @@ func (s *SQLStore) ListUsers() ([]*UserRecord, error) {
 
 func (s *SQLStore) GetUser(username string) (*UserRecord, error) {
 	var r UserRecord
-	err := s.QueryRow(`SELECT id, username, password_hash, role, created_at FROM `+s.q("user")+` WHERE username = ?`, username).
-		Scan(&r.ID, &r.Username, &r.PasswordHash, &r.Role, &r.CreatedAt)
+	var owner int
+	err := s.QueryRow(`SELECT id, username, password_hash, role, is_owner, created_at FROM `+s.q("user")+` WHERE username = ?`, username).
+		Scan(&r.ID, &r.Username, &r.PasswordHash, &r.Role, &owner, &r.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
+	r.IsOwner = owner != 0
 	return &r, nil
 }
 
 func (s *SQLStore) SaveUser(r *UserRecord) error {
-	upsert := `INSERT INTO ` + s.q("user") + ` (id, username, password_hash, role, created_at)
-VALUES (?,?,?,?,?) ` + s.onConflict([]string{"username"}, []string{"password_hash", "role"})
-	_, err := s.Exec(upsert, r.ID, r.Username, r.PasswordHash, r.Role, r.CreatedAt)
+	owner := 0
+	if r.IsOwner {
+		owner = 1
+	}
+	upsert := `INSERT INTO ` + s.q("user") + ` (id, username, password_hash, role, is_owner, created_at)
+VALUES (?,?,?,?,?,?) ` + s.onConflict([]string{"username"}, []string{"password_hash", "role", "is_owner"})
+	_, err := s.Exec(upsert, r.ID, r.Username, r.PasswordHash, r.Role, owner, r.CreatedAt)
 	return err
 }
 

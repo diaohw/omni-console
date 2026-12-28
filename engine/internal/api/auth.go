@@ -3,7 +3,9 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"omni-console/engine/internal/auth"
@@ -38,12 +40,35 @@ func (h *AuthHandler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/auth/audits", h.audits)
 }
 
-// bearerToken 从 Authorization 头或 ?token= 取 token（后者给 <a href> 下载兜底）。
-func bearerToken(r *http.Request) string {
+// BearerToken 从 Authorization 头取会话 token。
+//
+// ?token= 只在「浏览器端确实带不了请求头」的三类场景才接受：
+//   - WebSocket 升级（xterm 终端、LSP）
+//   - EventSource / SSE（批量任务进度、Kafka 消息流）
+//   - <a href> 下载直链（SSH/SFTP 文件下载）
+//
+// 其它接口一律只认 Authorization 头：把 token 放进 URL 会被访问日志、
+// Referer、浏览器历史记录下来，泄漏面比省下的几行拼接代码大得多。
+func BearerToken(r *http.Request) string {
 	if v := r.Header.Get("Authorization"); len(v) > 7 && strings.EqualFold(v[:7], "Bearer ") {
-		return v[7:]
+		return strings.TrimSpace(v[7:])
 	}
-	return r.URL.Query().Get("token")
+	if queryTokenAllowed(r) {
+		return r.URL.Query().Get("token")
+	}
+	return ""
+}
+
+// queryTokenAllowed 判定当前请求是否属于可接受 ?token= 的无头场景。
+func queryTokenAllowed(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
+		return true
+	}
+	// 下载直链：浏览器直接导航到该 URL，无法附自定义头
+	return strings.HasPrefix(r.URL.Path, "/api/ssh/") && strings.HasSuffix(r.URL.Path, "/download")
 }
 
 // actor 解析当前操作者：
@@ -51,7 +76,7 @@ func bearerToken(r *http.Request) string {
 //   - 未启用鉴权（单机）→ 视作本机管理员
 //   - 启用鉴权但没带 token → 401
 func (h *AuthHandler) actor(w http.ResponseWriter, r *http.Request) (*auth.User, bool) {
-	if u, ok := h.auth.CurrentUser(bearerToken(r)); ok {
+	if u, ok := h.auth.CurrentUser(BearerToken(r)); ok {
 		return u, true
 	}
 	if !h.authRequired {
@@ -74,6 +99,19 @@ func (h *AuthHandler) requireAdmin(w http.ResponseWriter, r *http.Request) (*aut
 	return u, true
 }
 
+// requireClusterAdmin 账号管理只在集群模式（启用登录鉴权）下提供。
+// 单机/桌面模式没有登录入口，创建出来的账号永远用不上，直接拒绝以免留下幽灵数据。
+func (h *AuthHandler) requireClusterAdmin(w http.ResponseWriter, r *http.Request) (*auth.User, bool) {
+	if !h.authRequired {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "单机模式不使用账号体系，账号管理仅在集群模式可用",
+			"code":  "AUTH_DISABLED",
+		})
+		return nil, false
+	}
+	return h.requireAdmin(w, r)
+}
+
 type loginReq struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
@@ -85,8 +123,27 @@ func (h *AuthHandler) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	token, user, err := h.auth.Login(strings.TrimSpace(req.Username), req.Password)
+	// 客户端地址参与限速键：同一账号从不同来源爆破时各自计数
+	clientKey := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		clientKey = host
+	}
+	token, user, err := h.auth.LoginWithClient(strings.TrimSpace(req.Username), req.Password, clientKey)
 	if err != nil {
+		var limited *auth.ErrTooManyAttempts
+		if errors.As(err, &limited) {
+			secs := int(limited.RetryAfter.Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":      err.Error(),
+				"code":       "TOO_MANY_ATTEMPTS",
+				"retryAfter": secs,
+			})
+			return
+		}
 		writeErr(w, http.StatusUnauthorized, err)
 		return
 	}
@@ -98,7 +155,7 @@ func (h *AuthHandler) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) logout(w http.ResponseWriter, r *http.Request) {
-	if t := bearerToken(r); t != "" {
+	if t := BearerToken(r); t != "" {
 		h.auth.Logout(t)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -119,7 +176,7 @@ func (h *AuthHandler) me(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) users(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requireAdmin(w, r); !ok {
+	if _, ok := h.requireClusterAdmin(w, r); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.auth.ListUsers())
@@ -132,7 +189,7 @@ type createUserReq struct {
 }
 
 func (h *AuthHandler) createUser(w http.ResponseWriter, r *http.Request) {
-	op, ok := h.requireAdmin(w, r)
+	op, ok := h.requireClusterAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -154,7 +211,7 @@ type updateUserReq struct {
 }
 
 func (h *AuthHandler) updateUser(w http.ResponseWriter, r *http.Request) {
-	op, ok := h.requireAdmin(w, r)
+	op, ok := h.requireClusterAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -164,7 +221,7 @@ func (h *AuthHandler) updateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("username")
-	if err := h.auth.SetRole(name, req.Role); err != nil {
+	if err := h.auth.SetRole(name, req.Role, op.Username); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -178,7 +235,7 @@ type resetPasswordReq struct {
 
 // resetPassword 管理员重置他人密码。
 func (h *AuthHandler) resetPassword(w http.ResponseWriter, r *http.Request) {
-	op, ok := h.requireAdmin(w, r)
+	op, ok := h.requireClusterAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -188,7 +245,7 @@ func (h *AuthHandler) resetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("username")
-	if err := h.auth.SetPassword(name, req.Password); err != nil {
+	if err := h.auth.SetPassword(name, req.Password, op.Username); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -221,7 +278,7 @@ func (h *AuthHandler) changeOwnPassword(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *AuthHandler) deleteUser(w http.ResponseWriter, r *http.Request) {
-	op, ok := h.requireAdmin(w, r)
+	op, ok := h.requireClusterAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -235,7 +292,7 @@ func (h *AuthHandler) deleteUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) audits(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requireAdmin(w, r); !ok {
+	if _, ok := h.requireClusterAdmin(w, r); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.auth.ListAudits())

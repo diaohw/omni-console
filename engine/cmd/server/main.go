@@ -60,7 +60,7 @@ func main() {
 		return
 	}
 
-	if err := app.Run(cfg); err != nil {
+	if err := app.RunWithOptions(cfg, app.Options{ConfigPath: path}); err != nil {
 		log.Fatalf("[server] 启动失败: %v", err)
 	}
 }

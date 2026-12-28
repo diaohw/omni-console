@@ -58,7 +58,7 @@ func main() {
 	log.Printf("[backend] 配置文件: %s", path)
 	log.Printf("[backend] 存储驱动: %s", cfg.Store.Driver)
 
-	if err := app.RunWithOptions(cfg, app.Options{DisableWeb: true}); err != nil {
+	if err := app.RunWithOptions(cfg, app.Options{DisableWeb: true, ConfigPath: path}); err != nil {
 		log.Fatalf("[backend] 启动失败: %v", err)
 	}
 }

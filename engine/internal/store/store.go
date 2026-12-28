@@ -41,7 +41,10 @@ type UserRecord struct {
 	Username     string
 	PasswordHash string
 	Role         string // admin / user
-	CreatedAt    int64  // unix 秒
+	// IsOwner 初始账户：首次初始化写入的内置管理员，不可删除/降级，
+	// 用于保证集群模式始终有人能管理账号。
+	IsOwner   bool
+	CreatedAt int64 // unix 秒
 }
 
 // SessionRecord 登录会话。落库保存，保证引擎重启后登录态不丢。

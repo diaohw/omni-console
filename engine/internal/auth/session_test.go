@@ -91,7 +91,7 @@ func TestPasswordChangeDropsSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("login: %v", err)
 	}
-	if err := s.SetPassword("admin", "NewPass#2026"); err != nil {
+	if err := s.SetPassword("admin", "NewPass#2026", "admin"); err != nil {
 		t.Fatalf("set password: %v", err)
 	}
 	if _, ok := s.Validate(token); ok {

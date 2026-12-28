@@ -44,6 +44,9 @@ type Options struct {
 	// DisableWeb 不托管内嵌前端（internal/web/dist），只暴露 /api、/ws 与 /healthz。
 	// cmd/backend 用它启动纯后端进程（前后端分离调试，或只调 API）。
 	DisableWeb bool
+	// ConfigPath 配置文件的实际路径（-config 传入）。
+	// 设置页保存存储配置时要写回同一个文件；留空回落到默认路径。
+	ConfigPath string
 }
 
 // Run 按配置初始化引擎（存储、能力域、连接服务、HTTP API）并阻塞启动。
@@ -54,6 +57,12 @@ func Run(cfg *config.Config) error {
 
 // RunWithOptions 同 Run，额外接受入口级选项（例如仅后端模式不托管前端）。
 func RunWithOptions(cfg *config.Config, opts Options) error {
+	// 日志先落盘：进程被静默杀掉（桌面端退出、OOM、服务被停）时，
+	// 只靠 stderr 在 Windows 上等于没有记录，事后无法定位。
+	if closer, logPath := setupLogFile(); closer != nil {
+		defer closer.Close()
+		log.Printf("[omni-engine] 日志文件: %s", logPath)
+	}
 	mode := config.NormalizeMode(cfg.Mode)
 	if !config.ValidMode(mode) {
 		return fmt.Errorf("不支持的部署模式 %q：只支持 standalone（单机）或 cluster（集群）", cfg.Mode)
@@ -127,6 +136,20 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	exec := sqlexec.NewExecutor(tunnel)
 	defer exec.Close()
 
+	// 单条 SQL 的硬上限：客户端已经走了、语句还在跑的情况靠它兜底取消，
+	// 否则一条卡住的语句会一直占着独占连接（QA 实测 pg_sleep(10) 断连后仍挂着）。
+	sqlexec.SetStatementTimeout(time.Duration(cfg.Runtime.StatementTimeoutSeconds) * time.Second)
+	if d := sqlexec.StatementTimeout(); d > 0 {
+		log.Printf("[omni-engine] SQL 语句超时: %s（超过即取消语句并释放连接）", d)
+	} else {
+		log.Printf("[omni-engine] SQL 语句超时: 已关闭（语句会一直执行到数据库自己结束）")
+	}
+
+	// 过期安全令牌（只读解锁 / 二次确认挑战）除了签发新令牌时顺带清一次，
+	// 还需要一个兜底清扫：长时间没人操作的控制台不会走到签发路径，
+	// 过期令牌就会一直留在表里。
+	go purgeSafetyTokensLoop(st)
+
 	// 连接测试与工作台共用同一套参数组装（TLS / SSH 隧道），
 	// 否则会出现「测试连接通过、进工作台读不到数据」的假绿灯。
 	// 测试表单可能携带已保存连接的 ID 和尚未保存的 SSH 修改，且可能使用不同密钥；
@@ -186,14 +209,20 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 	}
 
 	mux := http.NewServeMux()
+	// 配置文件路径以 -config 为准：设置页保存存储配置必须写回同一个文件，
+	// 否则用 -config 起了独立实例时会把默认路径下的配置改掉。
+	configPath := opts.ConfigPath
+	if strings.TrimSpace(configPath) == "" {
+		configPath = config.DefaultPath()
+	}
 	api.NewHandler(connSvc).Register(mux)
 	// 登录鉴权只在集群模式启用；用户管理接口的权限校验跟着这个开关走
 	api.NewAuthHandler(authSvc, authRequired).Register(mux)
-	api.NewSettingsHandler(config.DefaultPath(), storeDriver, storeDSN, st).Register(mux)
+	api.NewSettingsHandler(configPath, storeDriver, storeDSN, st).Register(mux)
 	// 用户偏好：集群按账号落库，单机落到固定主体 local
 	api.NewPreferencesHandler(st, authSvc, authRequired).Register(mux)
 	api.NewDatabaseHandler(exec, connSvc, st).Register(mux)
-	api.NewBackupHandler(exec, connSvc, st, filepath.Dir(config.DefaultPath()), mode).Register(mux)
+	api.NewBackupHandler(exec, connSvc, st, filepath.Dir(configPath), mode).Register(mux)
 	api.NewRedisHandler(redisMgr, connSvc).Register(mux)
 	api.NewMongoHandler(mongoMgr, connSvc).Register(mux)
 	api.NewESHandler(esMgr, connSvc).Register(mux)
@@ -256,7 +285,16 @@ func RunWithOptions(cfg *config.Config, opts Options) error {
 			log.Printf("[omni-engine] 已启用内置前端托管（访问 http://%s/）", host)
 		}
 	}
-	return http.Serve(ln, handler)
+	// 安全响应头 + 入站身份头净化放最外层：SPA 页面、静态资源、/api 响应都带上。
+	// 不能更早包——SPA 托管是在上面重新包了一层 handler，早包会让 index.html 漏掉这些头。
+	handler = withSecurityHeaders(handler)
+	// 超时只设「读请求头」与「空闲」：SSE 进度流、WebSocket 终端、长查询不能被整体读写超时切断。
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return srv.Serve(ln)
 }
 
 // listen 建立监听。
@@ -300,6 +338,27 @@ func writeRuntime(addr string) {
 		return
 	}
 	_ = os.WriteFile(filepath.Join(full, "runtime.json"), data, 0o644)
+}
+
+// purgeSafetyTokensLoop 定期清掉过期的写入安全令牌（只读解锁、二次确认挑战）。
+// 签发新令牌时也会顺带清扫一次，但长时间无人操作的控制台不会走到那条路径，
+// 过期令牌就会一直躺在表里。
+func purgeSafetyTokensLoop(st *store.Swappable) {
+	purgeSafetyTokensEvery(st, time.Hour)
+}
+
+// purgeSafetyTokensEvery 是上面的可测试版本：间隔由调用方给，测试用毫秒级。
+func purgeSafetyTokensEvery(st *store.Swappable, every time.Duration) {
+	if every <= 0 {
+		return
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for range t.C {
+		if err := st.PurgeSafetyTokens(time.Now().Unix()); err != nil {
+			log.Printf("[omni-engine] 清理过期安全令牌失败: %v", err)
+		}
+	}
 }
 
 // 鉴权/RBAC、CORS 与主密钥解析的实现见 security.go（为可测试性集中在该文件）。

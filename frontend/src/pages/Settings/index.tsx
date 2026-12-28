@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   App,
   Button,
   Input,
   InputNumber,
+  Modal,
   Segmented,
   Select,
   Switch,
@@ -19,6 +20,7 @@ import {
   UsersRound,
 } from "lucide-react";
 import AccountsPane from "./AccountsPane";
+import { getAuthMode } from "../../api/auth";
 import {
   getEngineSettings,
   testEngineSettings,
@@ -26,7 +28,11 @@ import {
   getRuntimeSettings,
   saveRuntimeSettings,
 } from "../../api/settings";
-import type { EngineSettings, RuntimeSettings } from "../../api/settings";
+import type {
+  CopyTableStat,
+  EngineSettings,
+  RuntimeSettings,
+} from "../../api/settings";
 import { ResizableAside } from "../../components/layout/WorkspaceSplit";
 import { useThemeStore } from "../../stores/themeStore";
 import { THEMES, getPalette } from "../../theme/palettes";
@@ -58,6 +64,24 @@ function storeDriverLabel(driver: string): string {
   return STORE_DRIVER_LABEL[driver] || driver;
 }
 
+/** 归一化驱动别名，用于判断「目标是否真的变了」。 */
+function normalizeDriver(driver: string): string {
+  const d = (driver || "sqlite").toLowerCase();
+  if (d === "postgresql") return "postgres";
+  if (d === "mariadb") return "mysql";
+  return d;
+}
+
+/** 目标存储的唯一标识：驱动 + 实际落点，任一处变化都会触发数据迁移。 */
+function targetKey(e: EngineSettings | null): string {
+  if (!e) return "";
+  const driver = normalizeDriver(e.driver);
+  const dsn = (e.dsn || "").trim();
+  if (dsn) return `${driver}|dsn:${dsn}`;
+  if (driver === "sqlite") return `sqlite|${(e.path || "").trim()}`;
+  return `${driver}|${(e.host || "").trim()}|${e.port}|${(e.database || "").trim()}|${(e.user || "").trim()}`;
+}
+
 export default function SettingsPage() {
   const [tab, setTab] = useState<TabKey>("appearance");
   const { message, modal } = App.useApp();
@@ -67,11 +91,34 @@ export default function SettingsPage() {
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [advanced, setAdvanced] = useState(false);
+  // 保存前的初始值：用来判断目标存储是否变了（变了才需要迁移/提示）
+  const initialEngine = useRef<EngineSettings | null>(null);
+  // 新存储已有数据时的选择弹窗
+  const [conflict, setConflict] = useState<CopyTableStat[] | null>(null);
+
+  // 是否集群模式（启用登录鉴权）：账号管理只在集群模式下有意义
+  const [clusterMode, setClusterMode] = useState<boolean | null>(null);
+  useEffect(() => {
+    getAuthMode()
+      .then(setClusterMode)
+      .catch(() => setClusterMode(false));
+  }, []);
+
+  const tabs = TABS.filter(
+    (t) => t.key !== "accounts" || clusterMode === true
+  );
+
+  useEffect(() => {
+    if (tab === "accounts" && clusterMode === false) setTab("appearance");
+  }, [tab, clusterMode]);
 
   useEffect(() => {
     if (tab !== "storage" || engine) return;
     getEngineSettings()
-      .then(setEngine)
+      .then((e) => {
+        setEngine(e);
+        initialEngine.current = { ...e };
+      })
       .catch(() => message.error("读取存储配置失败"));
   }, [tab, engine, message]);
 
@@ -91,14 +138,21 @@ export default function SettingsPage() {
   const doSaveRuntime = () => {
     if (!runtime) return;
     setSavingRuntime(true);
-    saveRuntimeSettings({ idleTimeoutMinutes: runtime.idleTimeoutMinutes })
+    saveRuntimeSettings({
+      idleTimeoutMinutes: runtime.idleTimeoutMinutes,
+      statementTimeoutSeconds: runtime.statementTimeoutSeconds,
+    })
       .then((saved) => {
         setRuntime(saved);
-        message.success(
+        const idleText =
           saved.idleTimeoutMinutes === 0
             ? "已关闭自动回收"
-            : `已保存：空闲超过 ${saved.idleTimeoutMinutes} 分钟即关闭缓存连接`,
-        );
+            : `空闲超过 ${saved.idleTimeoutMinutes} 分钟即关闭缓存连接`;
+        const sqlText =
+          saved.statementTimeoutSeconds === 0
+            ? "SQL 执行不限时"
+            : `单条 SQL 上限 ${saved.statementTimeoutSeconds} 秒`;
+        message.success(`已保存：${idleText}；${sqlText}`);
       })
       .catch((e) => message.error(e?.response?.data?.error || "保存失败"))
       .finally(() => setSavingRuntime(false));
@@ -116,37 +170,53 @@ export default function SettingsPage() {
       .finally(() => setTesting(false));
   };
 
+  const saveWith = (migrateMode?: "overwrite" | "skip") => {
+    if (!engine) return;
+    setSaving(true);
+    saveEngineSettings({ ...engine, migrateMode })
+      .then((saved) => {
+        setEngine(saved);
+        if (saved.switched) {
+          const total = saved.migrated?.total ?? 0;
+          const skipped = saved.migrated?.tables.filter((t) => t.skipped).length ?? 0;
+          message.success(
+            total > 0
+              ? `已切换数据源，迁移 ${total} 条记录${skipped ? `，${skipped} 张表按选择保留` : ""}`
+              : "已切换数据源，页面即将刷新"
+          );
+          // 元数据库变了，连接/分组等全部重载
+          window.setTimeout(() => window.location.reload(), 800);
+        } else {
+          message.success("已保存");
+          initialEngine.current = { ...saved };
+        }
+      })
+      .catch((e) => {
+        const data = e?.response?.data;
+        // 新库已有数据：让用户选择覆盖还是保留，绝不默认清库
+        if (e?.response?.status === 409 && data?.code === "STORE_NOT_EMPTY") {
+          setConflict(Array.isArray(data.tables) ? data.tables : []);
+          return;
+        }
+        message.error(data?.error || "保存失败");
+      })
+      .finally(() => setSaving(false));
+  };
+
   const doSave = () => {
     if (!engine) return;
-    const changingDriver = engine.driver !== engine.currentDriver;
-    const run = () => {
-      setSaving(true);
-      saveEngineSettings(engine)
-        .then((saved) => {
-          setEngine(saved);
-          if (saved.switched) {
-            message.success("已保存并切换数据源，页面即将刷新");
-            // 元数据库变了，连接/分组等全部重载
-            window.setTimeout(() => window.location.reload(), 800);
-          } else {
-            message.success("已保存");
-          }
-        })
-        .catch((e) => message.error(e?.response?.data?.error || "保存失败"))
-        .finally(() => setSaving(false));
-    };
-    if (changingDriver) {
+    const changingTarget = targetKey(engine) !== targetKey(initialEngine.current);
+    if (changingTarget) {
       modal.confirm({
-        title: "确认切换存储驱动",
+        title: "切换数据存储",
         content:
-          "切换驱动不会自动迁移已有数据（连接配置、分组、审计）。确认继续？",
-        okText: "继续保存",
-        okButtonProps: { danger: true },
-        onOk: run,
+          "保存后立即生效。会先把当前库里的连接、分组、账号、审计等数据复制到新存储，原库保留不删除；如果新存储已有数据，会再让你选择覆盖还是保留。",
+        okText: "继续切换",
+        onOk: () => saveWith(),
       });
       return;
     }
-    run();
+    saveWith();
   };
 
   const mode = useThemeStore((s) => s.mode);
@@ -161,39 +231,53 @@ export default function SettingsPage() {
   const copyInsertLimit = useSettingsStore((s) => s.copyInsertLimit);
   const setCopyInsertLimit = useSettingsStore((s) => s.setCopyInsertLimit);
 
-  return (
-    <div className="flex h-full">
-      {/* 左侧分组 */}
-      <ResizableAside
-        defaultWidth={208}
-        persistKey="omni.pane.settings"
-        className="p-2"
+  // 单个 tab 按钮：宽屏用于左侧竖排，窄屏用于顶部横排，样式靠 horizontal 区分
+  const tabButton = (t: (typeof TABS)[number], horizontal = false) => {
+    const Icon = t.icon;
+    return (
+      <button
+        key={t.key}
+        type="button"
+        onClick={() => setTab(t.key)}
+        className={`flex cursor-pointer items-center gap-2 rounded-md text-sm transition-colors ${
+          horizontal ? "shrink-0 whitespace-nowrap px-2.5 py-1.5" : "w-full px-2 py-1.5"
+        } ${
+          tab === t.key
+            ? "bg-primary-subtle font-medium text-primary"
+            : "text-content-secondary hover:bg-surface-raised hover:text-content"
+        }`}
       >
-        <p className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-content-faint">
-          设置
-        </p>
-        {TABS.map((t) => {
-          const Icon = t.icon;
-          return (
-            <button
-              key={t.key}
-              type="button"
-              onClick={() => setTab(t.key)}
-              className={`flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors ${
-                tab === t.key
-                  ? "bg-primary-subtle font-medium text-primary"
-                  : "text-content-secondary hover:bg-surface-raised hover:text-content"
-              }`}
-            >
-              <Icon className="h-4 w-4 shrink-0" />
-              {t.label}
-            </button>
-          );
-        })}
-      </ResizableAside>
+        <Icon className="h-4 w-4 shrink-0" />
+        {t.label}
+      </button>
+    );
+  };
+
+  return (
+    <div className="flex h-full flex-col md:flex-row">
+      {/* 窄屏（<768px）：左栏改成顶部横向可滚动的 tab 条，
+          否则左栏会被压到视口外、tab 只能看到一半 */}
+      <nav className="flex shrink-0 gap-1 overflow-x-auto border-b border-line p-2 md:hidden">
+        {tabs.map((t) => tabButton(t, true))}
+      </nav>
+
+      {/* 左侧分组（宽屏）。外层包一层用来在窄屏整体隐藏：
+          ResizableAside 的宽度是内联 style，只改内部 className 藏不掉占位 */}
+      <div className="hidden h-full shrink-0 md:block">
+        <ResizableAside
+          defaultWidth={208}
+          persistKey="omni.pane.settings"
+          className="p-2"
+        >
+          <p className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-content-faint">
+            设置
+          </p>
+          {tabs.map((t) => tabButton(t))}
+        </ResizableAside>
+      </div>
 
       {/* 右侧内容 */}
-      <div className="min-h-0 flex-1 overflow-auto p-6">
+      <div className="min-h-0 flex-1 overflow-auto p-3 sm:p-6">
         <div className="mx-auto max-w-3xl space-y-6">
           {tab === "appearance" && (
             <>
@@ -377,7 +461,7 @@ export default function SettingsPage() {
                   {advanced && (
                     <div className="space-y-3 rounded-md border border-warning/40 bg-warning/5 p-3">
                       <p className="text-xs text-warning">
-                        保存后立即切换数据源（无需重启），页面会自动刷新。切换驱动不会自动迁移已有数据。
+                        保存后立即切换数据源（无需重启），页面会自动刷新。切换时会把现有数据复制到新存储，原库保留不删除。
                       </p>
 
                       <Field label="存储驱动">
@@ -546,6 +630,25 @@ export default function SettingsPage() {
                     表示不自动回收（连接只在删除连接或引擎退出时关闭）。默认{" "}
                     {runtime.defaultIdleTimeoutMinutes} 分钟。
                   </p>
+                  <Field label="SQL 执行上限">
+                    <InputNumber
+                      min={0}
+                      max={604800}
+                      value={runtime.statementTimeoutSeconds}
+                      onChange={(v) =>
+                        patchRuntime({
+                          statementTimeoutSeconds: Number(v ?? 0),
+                        })
+                      }
+                      addonAfter="秒"
+                      style={{ width: 180 }}
+                    />
+                  </Field>
+                  <p className="text-xs text-content-faint">
+                    单条 SQL 最长执行时长，到点由后端取消语句并释放独占连接，
+                    避免关掉页面后语句还在数据库里跑； 0 表示不限。默认{" "}
+                    {runtime.defaultStatementTimeoutSeconds} 秒，慢报表可以调大。
+                  </p>
                   <div className="flex items-center gap-3">
                     <Button
                       type="primary"
@@ -593,6 +696,67 @@ export default function SettingsPage() {
           )}
         </div>
       </div>
+
+      {/* 新存储已有数据：覆盖还是保留 */}
+      <Modal
+        title="新存储里已经有数据"
+        open={conflict !== null}
+        onCancel={() => setConflict(null)}
+        footer={[
+          <Button key="cancel" onClick={() => setConflict(null)}>
+            取消
+          </Button>,
+          <Button
+            key="skip"
+            onClick={() => {
+              setConflict(null);
+              saveWith("skip");
+            }}
+          >
+            保留新存储数据
+          </Button>,
+          <Button
+            key="overwrite"
+            type="primary"
+            danger
+            onClick={() => {
+              setConflict(null);
+              saveWith("overwrite");
+            }}
+          >
+            用当前数据覆盖
+          </Button>,
+        ]}
+      >
+        <p className="text-sm text-content-secondary">
+          目标存储是非空库。选择「覆盖」会用当前库的数据替换这些表；选择「保留」则这些表保持原样、只切换过去。
+        </p>
+        <div className="mt-3 max-h-56 overflow-auto rounded-md border border-line">
+          <table className="w-full text-xs">
+            <thead className="bg-surface-raised text-content-muted">
+              <tr>
+                <th className="px-3 py-1.5 text-left font-medium">表</th>
+                <th className="px-3 py-1.5 text-right font-medium">已有行数</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(conflict ?? []).map((t) => (
+                <tr key={t.table} className="border-t border-line-subtle">
+                  <td className="px-3 py-1.5 font-mono text-content">
+                    {t.table}
+                  </td>
+                  <td className="px-3 py-1.5 text-right text-content-secondary">
+                    {t.rows}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p className="mt-2 text-xs text-content-faint">
+          覆盖前会自动给目标 SQLite 文件做一份快照；PostgreSQL / MySQL 请自行确认可重跑。
+        </p>
+      </Modal>
     </div>
   );
 }

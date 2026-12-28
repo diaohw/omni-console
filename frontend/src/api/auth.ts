@@ -4,6 +4,8 @@ export interface AuthUser {
   id: string;
   username: string;
   role: string;
+  /** 初始账户（内置管理员）：不可删除、不可降级 */
+  isOwner?: boolean;
   createdAt: number;
 }
 
