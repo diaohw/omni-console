@@ -70,6 +70,10 @@ type RuntimeConfig struct {
 	// 引擎按「最后一次使用时间 + 该阈值」关闭 Kafka/SSH/SQL/Redis/Mongo/ES/ZK
 	// 的缓存客户端，避免关掉页面后端仍长期占着远程连接。
 	IdleTimeoutMinutes int `toml:"idle_timeout_minutes"`
+	// StatementTimeoutSeconds 单条 SQL 的执行时长上限（秒）。0 表示不限。
+	// 用于兜底「客户端已经走了但语句还在跑」：到点由驱动取消语句并释放独占连接。
+	// 默认 300 秒，慢报表/大批量导出可以调大。
+	StatementTimeoutSeconds int `toml:"statement_timeout_seconds"`
 }
 
 // 支持的两种部署模式。模式只决定「要不要登录」，不决定前后端是否分离：
@@ -123,7 +127,8 @@ func Default() *Config {
 			SSLMode: "disable",
 		},
 		Runtime: RuntimeConfig{
-			IdleTimeoutMinutes: 15,
+			IdleTimeoutMinutes:      15,
+			StatementTimeoutSeconds: 300,
 		},
 	}
 }
@@ -433,6 +438,13 @@ func ApplyEnv(cfg *Config) error {
 		}
 		cfg.Runtime.IdleTimeoutMinutes = n
 	}
+	if v, ok := lookupEnv("OMNI_STATEMENT_TIMEOUT_SECONDS"); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("OMNI_STATEMENT_TIMEOUT_SECONDS 不是合法秒数: %q", v)
+		}
+		cfg.Runtime.StatementTimeoutSeconds = n
+	}
 	cfg.normalize()
 	warnStoreOverridden(storeBefore, cfg.Store)
 	return nil
@@ -534,6 +546,9 @@ func Render(cfg *Config) string {
 	b.WriteString("# 缓存连接的空闲回收阈值（分钟）：超过该时长未使用的 Kafka/SSH/SQL/Redis/\n")
 	b.WriteString("# Mongo/ES/ZooKeeper 客户端会被后端自动关闭；0 表示不自动回收\n")
 	b.WriteString("idle_timeout_minutes = " + strconv.Itoa(cfg.Runtime.IdleTimeoutMinutes) + "\n")
+	b.WriteString("# 单条 SQL 的执行时长上限（秒）：到点由后端取消语句并释放独占连接，\n")
+	b.WriteString("# 避免客户端已经关掉页面、语句还在数据库里跑；0 表示不限\n")
+	b.WriteString("statement_timeout_seconds = " + strconv.Itoa(cfg.Runtime.StatementTimeoutSeconds) + "\n")
 	return b.String()
 }
 

@@ -252,10 +252,15 @@ func (h *DatabaseHandler) query(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if req.Limit < 0 {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("limit 不能为负数（0 或不传表示不限制）"))
+		return
+	}
 	if h.denyWriteSQL(w, r, targetDatabase(cfg, req.Database), "query", req.SQL) {
 		return
 	}
-	result, err := h.exec.Query(r.Context(), cfg, req.SQL, req.Limit, req.Database)
+	h.auditReadOnlyQuery(r, cfg, req.SQL)
+	result, err := h.exec.Query(r.Context(), unlockedReadOnlyConfig(r, cfg), req.SQL, req.Limit, req.Database)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -282,7 +287,7 @@ func (h *DatabaseHandler) execSQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.exec.Exec(r.Context(), cfg, req.SQL, req.Database)
+	result, err := h.exec.Exec(r.Context(), unlockedReadOnlyConfig(r, cfg), req.SQL, req.Database)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -301,12 +306,59 @@ func (h *DatabaseHandler) execSQL(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-// auditUser 取当前操作者（cluster 模式由鉴权中间件注入，其余为 local）。
+// auditUser 取当前操作者：只接受服务端鉴权中间件注入的身份（单机模式为 local）。
+// 不再读取 X-Omni-User 请求头——那是客户端可以任意伪造的。
 func auditUser(r *http.Request) string {
-	if u := r.Header.Get("X-Omni-User"); u != "" {
-		return u
+	return ActorFrom(r)
+}
+
+// baseConnID 取连接 ID 并剥掉 #db / #sc 上下文后缀，
+// 与安全网关里的令牌绑定口径保持一致（解锁/确认令牌都绑定裸连接 ID）。
+func baseConnID(cfg *conn.ConnConfig, r *http.Request) string {
+	id := ""
+	if cfg != nil {
+		id = strings.TrimSpace(cfg.ID)
 	}
-	return "local"
+	if id == "" && r != nil {
+		id = r.PathValue("id")
+	}
+	if i := strings.Index(id, "#"); i > 0 {
+		id = id[:i]
+	}
+	return id
+}
+
+// unlockedReadOnlyConfig 在请求携带有效的临时解锁令牌时，返回把 ReadOnly 置为 false 的配置副本。
+// 只读连接默认在数据库侧也强制只读（见 sqlexec.readOnlySession），
+// 用户显式解锁后必须放行写入，否则「解锁」就成了假功能。
+// ForceWritable 让执行层显式把会话改回可写：只读是会话级状态，
+// 连接池里可能还残留着上一次只读会话留下的 default_transaction_read_only。
+func unlockedReadOnlyConfig(r *http.Request, cfg *conn.ConnConfig) *conn.ConnConfig {
+	if cfg == nil || !cfg.ReadOnly || isMachineTokenRequest(r) {
+		return cfg
+	}
+	if !policy.ValidateUnlock(baseConnID(cfg, r), r.Header.Get(policy.HeaderUnlock)) {
+		return cfg
+	}
+	cp := *cfg
+	cp.ReadOnly = false
+	cp.ForceWritable = true
+	return &cp
+}
+
+// auditReadOnlyQuery 记录只读连接上的查询。
+// 只读连接是「只让看」的授权，谁在什么时候看了什么同样需要留痕，
+// 否则只读授权一旦被滥用将完全无迹可查。写入审计条目只记连接与 SQL 摘要。
+func (h *DatabaseHandler) auditReadOnlyQuery(r *http.Request, cfg *conn.ConnConfig, sql string) {
+	if h.store == nil || cfg == nil || !cfg.ReadOnly {
+		return
+	}
+	_ = h.store.AppendAudit(&store.AuditRecord{
+		Time:   time.Now().Unix(),
+		User:   auditUser(r),
+		Action: "readonly_query",
+		Detail: truncate(fmt.Sprintf("[%s] %s", cfg.Name, sql), 2000),
+	})
 }
 
 func errString(err error) string {

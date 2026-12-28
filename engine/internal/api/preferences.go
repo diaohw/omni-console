@@ -49,7 +49,7 @@ func (h *PreferencesHandler) actor(w http.ResponseWriter, r *http.Request) (stri
 	if !h.requireLogin {
 		return "local", true
 	}
-	u, ok := h.auth.CurrentUser(bearerToken(r))
+	u, ok := h.auth.CurrentUser(BearerToken(r))
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, errUnauthorized)
 		return "", false

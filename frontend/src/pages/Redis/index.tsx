@@ -244,8 +244,10 @@ export default function RedisPage() {
     setKv(null);
     setSelectedKeys(new Set());
     setOffline(false);
-    loadDbs();
-  }, [connId, conn?.database]);
+    // 连接配置还没取到（id 不存在或列表仍在加载）时不发请求：
+    // 否则会先弹一条「加载库列表失败：…」，紧接着页面又显示「连接不存在」。
+    if (conn) loadDbs();
+  }, [connId, conn?.database, conn]);
 
   useEffect(() => {
     if (!connId) return;

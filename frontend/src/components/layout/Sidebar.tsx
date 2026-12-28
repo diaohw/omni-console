@@ -108,6 +108,11 @@ export default function Sidebar() {
   const groupsQuery = useQuery({ queryKey: queryKeys.groups, queryFn: listGroups });
   const groups = groupsQuery.data ?? [];
   const groupsFailed = groupsQuery.isError;
+  // 403 是权限问题，不是网络问题：不要再提示「检查引擎是否在线」，避免把人送去排查错误的方向
+  const connectionsLoadError = useConnectionStore((s) => s.loadError);
+  const noPermission =
+    (groupsQuery.error as { response?: { status?: number } } | null)?.response?.status === 403 ||
+    connectionsLoadError?.status === 403;
 
   // 折叠中的分组（默认全展开）
   const [closedGroups, setClosedGroups] = useState<Record<string, boolean>>({});
@@ -582,7 +587,9 @@ export default function Sidebar() {
     <aside
       className={cn(
         "flex shrink-0 flex-col border-r border-line bg-surface-panel transition-[width] duration-200",
-        isCollapsed ? "w-14" : "w-[228px]"
+        // 窄视口直接由 CSS 收成图标栏（lg 断点与上面 matchMedia 的 1024 一致），
+        // 不单靠 JS 判定：390px 这种极窄窗口下侧栏不能还占 228px 把主区压没。
+        isCollapsed ? "w-14" : "w-14 lg:w-[228px]"
       )}
     >
       {/* 品牌 */}
@@ -726,7 +733,15 @@ export default function Sidebar() {
               </p>
             )}
 
-            {groupsFailed && connections.length === 0 && (
+            {noPermission && connections.length === 0 && (
+              <div className="px-1 py-3">
+                <p className="text-[11px] leading-4 text-content-faint">
+                  当前账号无权查看连接与分组，请联系管理员。
+                </p>
+              </div>
+            )}
+
+            {!noPermission && groupsFailed && connections.length === 0 && (
               <div className="px-1 py-3">
                 <p className="text-[11px] leading-4 text-content-faint">
                   分组与连接都没取到，检查引擎是否在线。

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"omni-console/engine/internal/conn"
@@ -91,29 +92,139 @@ func (m *Manager) Databases(ctx context.Context, cfg *conn.ConnConfig) ([]Databa
 
 // Keys 使用 SCAN 游标返回匹配 pattern 的键列表（截断至 limit 个），可按类型过滤。
 func (m *Manager) Keys(ctx context.Context, cfg *conn.ConnConfig, pattern, typeFilter string, limit int) ([]string, error) {
+	keys, _, err := m.KeysPage(ctx, cfg, pattern, typeFilter, limit, 0)
+	return keys, err
+}
+
+// KeysPage 是带游标的键扫描：count 为本次最多返回的键数，cursor 为上一页返回的游标
+// （0 表示从头开始）。返回的 nextCursor 非 0 表示后面还有数据，前端可继续翻页。
+//
+// 这里的 cursor 是**服务端分页会话号**，不是原始 SCAN 游标：SCAN 一次返回的批次
+// 往往大于单页键数，而游标只能向前，直接用「本批之后」的游标当下一页会丢掉同批
+// 剩余项（曾经只有第一页的键可见）。因此把剩余键暂存在会话里，token 稳定不变，
+// 前端反复带着它取，直到服务端认定没有剩余。
+func (m *Manager) KeysPage(ctx context.Context, cfg *conn.ConnConfig, pattern, typeFilter string, count int, cursor uint64) ([]string, uint64, error) {
+	if count <= 0 {
+		count = 500
+	}
+	batch := int64(count)
+	if batch < 200 {
+		// SCAN 单次 count 太小会退化成大量往返，给个下限
+		batch = 200
+	}
 	c := m.getClient(cfg)
-	var keys []string
-	iter := c.Scan(ctx, 0, pattern, 500).Iterator()
-	for iter.Next(ctx) {
-		key := iter.Val()
-		if typeFilter != "" {
-			typ, err := c.Type(ctx, key).Result()
-			if err != nil {
-				continue
-			}
-			if typ != typeFilter {
-				continue
-			}
+	sess, token := m.getKeyScan(ownerOf(cfg), pattern, typeFilter, count, cursor)
+
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	keys := make([]string, 0, count)
+	// 先把上一批没发出去的（已通过类型过滤）补上
+	for len(sess.left) > 0 && len(keys) < count {
+		keys = append(keys, sess.left[0])
+		sess.left = sess.left[1:]
+	}
+	// done 必须单独记：SCAN 的 cur=0 既表示「从头开始」也表示「扫完了」，
+	// 光看 cur 会把扫完的会话当成没开始，从头再扫一遍 → 键反复重复、翻不到底。
+	for len(keys) < count && !sess.done {
+		found, next, err := c.Scan(ctx, sess.cur, pattern, batch).Result()
+		if err != nil {
+			return nil, 0, err
 		}
-		keys = append(keys, key)
-		if limit > 0 && len(keys) >= limit {
-			break
+		var kept []string
+		for _, key := range found {
+			if typeFilter != "" {
+				typ, terr := c.Type(ctx, key).Result()
+				if terr != nil || typ != typeFilter {
+					continue
+				}
+			}
+			kept = append(kept, key)
+		}
+		keys, sess.left = appendScanned(keys, kept, count, sess.left)
+		sess.cur = next
+		if next == 0 {
+			sess.done = true
 		}
 	}
-	if err := iter.Err(); err != nil {
-		return nil, err
+	return keys, m.finishKeyScan(sess, token), nil
+}
+
+// appendScanned 把这一批 SCAN 结果并进当前页：能塞进本页的塞进去，
+// 塞不下的追加到 leftover。SCAN 是「一次一批」返回的，单批常常大于单页键数，
+// 丢弃剩余项就会让那些键在后面的页里永远看不到。
+func appendScanned(keys, batch []string, count int, leftover []string) ([]string, []string) {
+	for _, key := range batch {
+		if len(keys) < count {
+			keys = append(keys, key)
+			continue
+		}
+		leftover = append(leftover, key)
 	}
-	return keys, nil
+	return keys, leftover
+}
+
+// keyScan 是一次键分页的服务端状态。
+type keyScan struct {
+	mu      sync.Mutex
+	owner   string
+	pattern string
+	typ     string
+	count   int
+	cur     uint64   // 下一次 SCAN 的起点
+	done    bool     // SCAN 已走到 0（cur=0 同时可能是「还没开始」，必须单独标志）
+	left    []string // 已通过类型过滤、尚未返回给前端的键
+	updated time.Time
+}
+
+// getKeyScan 取分页会话：cursor 命中且参数一致就复用，否则从头开一个新会话。
+// 会话过期或参数变了必须从头扫，否则会拿着别的 pattern/count 的位置返回错数据。
+func (m *Manager) getKeyScan(owner, pattern, typ string, count int, cursor uint64) (*keyScan, uint64) {
+	now := time.Now()
+	m.keysMu.Lock()
+	defer m.keysMu.Unlock()
+	for id, s := range m.keyScans {
+		if now.Sub(s.updated) > pagedScanTTL {
+			delete(m.keyScans, id)
+		}
+	}
+	if cursor != 0 {
+		if s, ok := m.keyScans[cursor]; ok && s.owner == owner && s.pattern == pattern && s.typ == typ && s.count == count {
+			s.updated = now
+			return s, cursor
+		}
+	}
+	if len(m.keyScans) >= pagedScanMaxSessions {
+		var oldestID uint64
+		var oldest time.Time
+		for id, s := range m.keyScans {
+			if oldestID == 0 || s.updated.Before(oldest) {
+				oldestID, oldest = id, s.updated
+			}
+		}
+		delete(m.keyScans, oldestID)
+	}
+	// 0 保留给「没有下一页」，会话号从 1 开始
+	m.keyScanID++
+	id := m.keyScanID
+	s := &keyScan{owner: owner, pattern: pattern, typ: typ, count: count, updated: now}
+	m.keyScans[id] = s
+	return s, id
+}
+
+// finishKeyScan 收尾：还有剩余（缓冲未发完或 SCAN 未走完）就保留会话并返回同一个 token，
+// 否则删掉会话、返回 0 让前端知道到底了。调用方已持有 sess.mu。
+func (m *Manager) finishKeyScan(s *keyScan, token uint64) uint64 {
+	m.keysMu.Lock()
+	s.updated = time.Now()
+	m.keysMu.Unlock()
+	if len(s.left) == 0 && s.done {
+		m.keysMu.Lock()
+		delete(m.keyScans, token)
+		m.keysMu.Unlock()
+		return 0
+	}
+	return token
 }
 
 // Size 返回键的成员数/长度（按类型）。

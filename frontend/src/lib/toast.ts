@@ -18,7 +18,7 @@ const STATUS_HINT: Record<number, string> = {
   400: "请求参数有误",
   401: "未授权或登录已过期",
   403: "没有访问权限",
-  404: "接口不存在（引擎版本不匹配）",
+  404: "请求的资源不存在或已删除",
   409: "资源冲突",
   413: "请求体过大",
   422: "参数校验未通过",
@@ -30,6 +30,13 @@ const STATUS_HINT: Record<number, string> = {
   504: "引擎响应超时",
 };
 
+/**
+ * 驱动/存储层的原始错误（sql: no rows in result set、pq: …、dial tcp …）。
+ * 这类文案对使用者没有意义，也不该把内部实现细节透到界面上；
+ * 完整原文仍然打在控制台，便于排查。
+ */
+const INTERNAL_ERR_RE = /^(sql:|pq:|mysql:|pgx:|dm:|clickhouse:|dial tcp|.*\bno rows in result set\b)/i;
+
 export function statusText(status: number): string {
   const hint = STATUS_HINT[status] ?? (status >= 500 ? "服务端错误" : "请求失败");
   return `${hint}（状态码 ${status}）`;
@@ -40,7 +47,16 @@ export function errText(e: unknown): string {
   const anyE = e as any;
   const data = anyE?.response?.data;
   if (typeof data === "string" && data.trim()) return data.trim();
-  if (data?.error) return String(data.error);
+  if (data?.error) {
+    const msg = String(data.error);
+    // 服务端把驱动原文当错误回过来时（例如 sql: no rows in result set），
+    // 界面换成可读提示，原文交给控制台。
+    if (INTERNAL_ERR_RE.test(msg)) {
+      const status = anyE?.response?.status;
+      return status ? statusText(status) : "服务端处理失败";
+    }
+    return msg;
+  }
   if (data?.message) return String(data.message);
   if (anyE?.code === "ERR_NETWORK" || anyE?.message === "Network Error") {
     return "引擎未就绪或网络不可达";

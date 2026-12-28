@@ -85,12 +85,36 @@ func (h *RedisHandler) keys(w http.ResponseWriter, r *http.Request) {
 	if pattern == "" {
 		pattern = "*"
 	}
-	list, err := h.mgr.Keys(r.Context(), cfg, pattern, r.URL.Query().Get("type"), 500)
+	list, next, err := h.mgr.KeysPage(r.Context(), cfg, pattern, r.URL.Query().Get("type"), keysCountParam(r), keysCursorParam(r))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	// 响应体仍是数组（旧前端照旧用），游标与「还有更多」放在头里，
+	// 需要翻页的调用方读 X-Omni-Cursor 作为下一次的 ?cursor=。
+	w.Header().Set("X-Omni-Cursor", strconv.FormatUint(next, 10))
+	w.Header().Set("X-Omni-Has-More", strconv.FormatBool(next != 0))
 	writeJSON(w, http.StatusOK, list)
+}
+
+// keysCountParam 解析 ?count=（单页键数，默认 500，上限 5000）。
+func keysCountParam(r *http.Request) int {
+	count := 500
+	if v, err := strconv.Atoi(r.URL.Query().Get("count")); err == nil && v > 0 {
+		count = v
+	}
+	if count > 5000 {
+		count = 5000
+	}
+	return count
+}
+
+// keysCursorParam 解析 ?cursor=（上一页返回的 SCAN 游标，0 表示从头开始）。
+func keysCursorParam(r *http.Request) uint64 {
+	if v, err := strconv.ParseUint(r.URL.Query().Get("cursor"), 10, 64); err == nil {
+		return v
+	}
+	return 0
 }
 
 func (h *RedisHandler) value(w http.ResponseWriter, r *http.Request) {

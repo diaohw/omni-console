@@ -130,7 +130,42 @@ var (
 		"COPY": true, "REPLACE": true, "OPTIMIZE": true, "ATTACH": true,
 		"DETACH": true, "LOAD": true, "IMPORT": true,
 	}
+	// sideEffectFuncs 是「看着像查询、其实会改服务端状态」的内置函数白名单（按函数名，不含括号）。
+	// 只列能确切判断的：用户自定义函数无法静态分析，改由只读连接的数据库侧只读事务兜底。
+	sideEffectFuncs = map[string]string{
+		"SETVAL":                  "setval() 会推进序列",
+		"NEXTVAL":                 "nextval() 会推进序列",
+		"SET_CONFIG":              "set_config() 会改运行参数",
+		"PG_TERMINATE_BACKEND":    "pg_terminate_backend() 会终止会话",
+		"PG_CANCEL_BACKEND":       "pg_cancel_backend() 会取消查询",
+		"PG_RELOAD_CONF":          "pg_reload_conf() 会重载配置",
+		"PG_ROTATE_LOGFILE":       "pg_rotate_logfile() 会轮转日志",
+		"PG_SWITCH_WAL":           "pg_switch_wal() 会切换 WAL",
+		"PG_CREATE_RESTORE_POINT": "pg_create_restore_point() 会写入恢复点",
+		"PG_PROMOTE":              "pg_promote() 会提升备库",
+		"PG_READ_FILE":            "pg_read_file() 会读取服务器文件",
+		"PG_READ_BINARY_FILE":     "pg_read_binary_file() 会读取服务器文件",
+		"PG_LS_DIR":               "pg_ls_dir() 会列举服务器目录",
+		"LO_IMPORT":               "lo_import() 会写入大对象",
+		"LO_EXPORT":               "lo_export() 会把大对象导出到服务器文件",
+		"LO_UNLINK":               "lo_unlink() 会删除大对象",
+		"LO_CREATE":               "lo_create() 会创建大对象",
+		"LO_FROM_BYTEA":           "lo_from_bytea() 会创建大对象",
+		"DBLINK_EXEC":             "dblink_exec() 会在远端执行写语句",
+		"DBLINK_CONNECT":          "dblink_connect() 会建立外部连接",
+	}
 )
+
+// sideEffectCall 检查语句里是否调用了已知有副作用的内置函数，返回说明（空表示没有）。
+// 词法阶段已跳过字符串与注释，因此 'setval' 这类字符串字面量不会被误判。
+func sideEffectCall(toks []string) string {
+	for _, t := range toks {
+		if reason, ok := sideEffectFuncs[t]; ok {
+			return reason
+		}
+	}
+	return ""
+}
 
 func analyzeStatement(toks []string) (kind string, readOnly bool, reason string, destructive bool) {
 	if len(toks) == 0 {
@@ -163,12 +198,19 @@ func analyzeStatement(toks []string) (kind string, readOnly bool, reason string,
 		if hasSequence(toks, "FOR", "UPDATE") {
 			return KindDML, false, "SELECT FOR UPDATE", false
 		}
+		// SELECT setval()/nextval()/lo_import() 等：外壳是查询，实际在改服务端状态
+		if r := sideEffectCall(toks); r != "" {
+			return KindDML, false, r, true
+		}
 		return KindRead, true, "", false
 	case first == "WITH":
 		for _, w := range toks {
 			if cteWriteWords[w] {
 				return KindDML, false, "WITH contains write statement", true
 			}
+		}
+		if r := sideEffectCall(toks); r != "" {
+			return KindDML, false, r, true
 		}
 		return KindRead, true, "", false
 	default:

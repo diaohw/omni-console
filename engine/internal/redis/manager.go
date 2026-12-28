@@ -126,6 +126,11 @@ type Manager struct {
 	pagedMu    sync.Mutex
 	pagedScans map[string]*pagedScan
 
+	// keyScans 键浏览的分页会话（SCAN 同批剩余项暂存在这里，见 KeysPage）
+	keysMu    sync.Mutex
+	keyScans  map[uint64]*keyScan
+	keyScanID uint64
+
 	// snaps hash/set 的整体快照缓存：有快照时翻页是切片，没快照才退回按页扫
 	snaps *snapshotStore
 }
@@ -136,6 +141,7 @@ func NewManager(tunnel func(cfg *conn.ConnConfig, target string) (string, error)
 		clients:    map[string]*redis.Client{},
 		tunnel:     tunnel,
 		pagedScans: map[string]*pagedScan{},
+		keyScans:   map[uint64]*keyScan{},
 		snaps:      newSnapshotStore(),
 	}
 }

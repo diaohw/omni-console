@@ -24,6 +24,7 @@ import type { ConnConfig } from "../types";
  */
 export function useConnectionsQuery() {
   const setConnections = useConnectionStore((s) => s.setConnections);
+  const setLoadError = useConnectionStore((s) => s.setLoadError);
   const query = useQuery({
     queryKey: queryKeys.connections,
     queryFn: listConnections,
@@ -32,6 +33,19 @@ export function useConnectionsQuery() {
   useEffect(() => {
     if (query.data) setConnections(query.data);
   }, [query.data, setConnections]);
+
+  // 记录失败原因（尤其 403）：页面据此区分「没有权限」和「还没有连接」
+  useEffect(() => {
+    if (!query.error) {
+      setLoadError(null);
+      return;
+    }
+    const e = query.error as { response?: { status?: number; data?: { error?: string } }; message?: string };
+    setLoadError({
+      status: e?.response?.status,
+      message: e?.response?.data?.error || e?.message || "加载失败",
+    });
+  }, [query.error, setLoadError]);
 
   return query;
 }

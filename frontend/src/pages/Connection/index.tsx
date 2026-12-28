@@ -11,8 +11,9 @@ import {
   Loader2,
   Lock,
   Network,
+  ShieldAlert,
 } from "lucide-react";
-import { App, Button, Segmented, Tag } from "antd";
+import { App, Button, Modal, Segmented, Tag } from "antd";
 import { useConnectionStore } from "../../stores/connectionStore";
 import { useThemeStore } from "../../stores/themeStore";
 import { useDeleteConnection } from "../../hooks/useConnections";
@@ -45,7 +46,10 @@ const VIEW_KEY = PREF_KEYS.connectionsView;
 
 export default function ConnectionPage() {
   const { message } = App.useApp();
-  const { connections } = useConnectionStore();
+  const { connections, loadError } = useConnectionStore();
+  // 403 = 当前账号没有查看连接的权限，不能当「还没有连接」处理，
+  // 否则会把用户引去「创建第一个连接」，最后还是在同一步被拒。
+  const forbidden = loadError?.status === 403;
   const dark = useThemeStore((s) => s.dark);
   const deleteConn = useDeleteConnection();
   const navigate = useNavigate();
@@ -132,10 +136,28 @@ export default function ConnectionPage() {
   const openCreate = () => navigate("/connections/new");
   const openEdit = (c: ConnConfig) => navigate(`/connections/${c.id}/edit`);
 
-  const handleDelete = (id: string) => {
-    deleteConn.mutate(id, {
-      onSuccess: () => message.success("已删除"),
-      onError: (e: any) => message.error(e?.response?.data?.error || "删除失败"),
+  // 删除是不可撤销的破坏性操作：先弹确认，确认后才发请求。
+  // 卡片上的小图标容易被误点，没有这一步会直接删掉一条线上连接。
+  const handleDelete = (id: string, name: string) => {
+    Modal.confirm({
+      title: "删除连接",
+      content: `确定删除连接「${name}」吗？删除后不可恢复。`,
+      okText: "删除",
+      okButtonProps: { danger: true },
+      cancelText: "取消",
+      onOk: () =>
+        new Promise<void>((resolve) => {
+          deleteConn.mutate(id, {
+            onSuccess: () => {
+              message.success("已删除");
+              resolve();
+            },
+            onError: (e: any) => {
+              message.error(e?.response?.data?.error || "删除失败");
+              resolve();
+            },
+          });
+        }),
     });
   };
 
@@ -291,7 +313,7 @@ export default function ConnectionPage() {
               () => handleTest(c)
             )}
             {iconAction("编辑", <Pencil className="h-3.5 w-3.5" />, () => openEdit(c))}
-            {iconAction("删除", <Trash2 className="h-3.5 w-3.5" />, () => handleDelete(c.id), true)}
+            {iconAction("删除", <Trash2 className="h-3.5 w-3.5" />, () => handleDelete(c.id, c.name), true)}
           </div>
         </div>
 
@@ -320,7 +342,7 @@ export default function ConnectionPage() {
                 { value: "card", icon: <Rows3 className="h-3.5 w-3.5" /> },
               ]}
             />
-            <Button type="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={openCreate}>
+            <Button type="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={openCreate} disabled={forbidden}>
               新建连接
             </Button>
           </div>
@@ -328,7 +350,15 @@ export default function ConnectionPage() {
       />
 
       <div className="px-5">
-        {connections.length === 0 ? (
+        {forbidden ? (
+          <div className="omni-panel omni-dots">
+            <EmptyState
+              icon={<ShieldAlert className="h-4 w-4" />}
+              title="当前账号没有查看连接的权限"
+              description="连接管理、查询与终端都属于管理员功能。如需访问，请联系管理员调整你的角色。"
+            />
+          </div>
+        ) : connections.length === 0 ? (
           <div className="omni-panel omni-dots">
             <EmptyState
               icon={<Database className="h-4 w-4" />}

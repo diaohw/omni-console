@@ -4,6 +4,7 @@ package sqlexec
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"omni-console/engine/internal/conn"
@@ -25,6 +27,34 @@ func endOfRows(err error) error {
 		return nil
 	}
 	return err
+}
+
+// statementTimeout 单条 SQL 的执行时长上限，0 表示不限。
+// 由启动配置 [runtime] statement_timeout_seconds 写入；用原子变量是因为
+// 设置页切换配置时可能在请求处理中途改它。
+var statementTimeout atomic.Int64
+
+// SetStatementTimeout 设置语句超时。
+func SetStatementTimeout(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	statementTimeout.Store(int64(d))
+}
+
+// StatementTimeout 返回当前语句超时（0 表示不限）。
+func StatementTimeout() time.Duration {
+	return time.Duration(statementTimeout.Load())
+}
+
+// stmtCtx 在调用方的 ctx 上叠一层语句超时。
+// 请求侧 ctx 只反映「客户端还在不在」，这里再加一道「语句最多跑多久」，
+// 避免客户端断连后语句仍占着独占连接与数据库资源。
+func stmtCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if d := StatementTimeout(); d > 0 {
+		return context.WithTimeout(ctx, d)
+	}
+	return ctx, func() {}
 }
 
 // execWithoutResult 处理 clickhouse-go 的一个坑：对 DDL / INSERT 这类不产生数据块的语句，
@@ -165,6 +195,109 @@ type execer interface {
 	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
 }
 
+// readOnlySessionStmt 返回把当前会话置为只读的语句；方言不支持时返回空串。
+// PostgreSQL 的 default_transaction_read_only 对本会话后续每个隐式事务生效，
+// MySQL 的 SET SESSION TRANSACTION READ ONLY 同样作用于后续事务（autocommit 下即每条语句）。
+func readOnlySessionStmt(t conn.ConnType) string {
+	switch t {
+	case conn.TypePostgres:
+		return "SET default_transaction_read_only = on"
+	case conn.TypeMySQL:
+		return "SET SESSION TRANSACTION READ ONLY"
+	}
+	return ""
+}
+
+// writableSessionStmt 是上面那句的逆操作，用于两处：
+//  1. 只读会话归还连接池前的复位；
+//  2. 解锁（X-Omni-Unlock）后的请求显式把会话改回可写。
+//
+// 只读是会话级状态，一旦被写进池里的物理连接，后续任何借用者都会继承，
+// 表现就是「API 层已经放行、数据库仍报 read-only transaction」。
+func writableSessionStmt(t conn.ConnType) string {
+	switch t {
+	case conn.TypePostgres:
+		return "SET default_transaction_read_only = off"
+	case conn.TypeMySQL:
+		return "SET SESSION TRANSACTION READ WRITE"
+	}
+	return ""
+}
+
+// readOnlySession 为只读连接建立独占连接并置为只读会话，作为策略层之外的第二道闸：
+// 即使 SQL 文本看上去像查询（自定义函数、视图里的写操作），服务端也会直接报错拒绝。
+// 返回 ok=false 表示该方言不支持或设置失败，调用方回落到普通会话（仍受策略层保护）。
+func (e *Executor) readOnlySession(ctx context.Context, cfg *conn.ConnConfig, want string) (execer, func(), bool) {
+	return e.modeSession(ctx, cfg, want, readOnlySessionStmt(cfg.Type))
+}
+
+// writableSession 为解锁后的请求建立独占连接并显式置为可写会话，
+// 清掉连接池里可能残留的只读标记。
+func (e *Executor) writableSession(ctx context.Context, cfg *conn.ConnConfig, want string) (execer, func(), bool) {
+	return e.modeSession(ctx, cfg, want, writableSessionStmt(cfg.Type))
+}
+
+// modeSession 建立独占连接、切库/切模式，然后执行一句会话级状态语句（stmt）。
+// cleanup 必须把状态复位再归还池：不复位会把「只读」写回连接池，污染后续请求。
+func (e *Executor) modeSession(ctx context.Context, cfg *conn.ConnConfig, want, stmt string) (execer, func(), bool) {
+	if stmt == "" {
+		return nil, nil, false
+	}
+	base := cfg
+	// PG 的库绑定在连接上：指定了别的库时用带目标库的独立句柄（与 session 的处理保持一致）
+	if want != "" && want != cfg.Database && cfg.Category == conn.CategoryDatabase && cfg.Type == conn.TypePostgres {
+		cp := *cfg
+		cp.Database = want
+		cp.ID = cfg.ID + "#" + want
+		base = &cp
+	}
+	db, err := e.GetDB(base)
+	if err != nil {
+		return nil, nil, false
+	}
+	c, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, false
+	}
+	// 先切库/模式，再设会话状态：只读会话里无法执行 USE / SET search_path 之外的状态变更
+	var setup []string
+	switch cfg.Type {
+	case conn.TypePostgres:
+		if cfg.Schema != "" {
+			setup = append(setup, `SET search_path TO "`+strings.ReplaceAll(cfg.Schema, `"`, `""`)+`"`)
+		}
+	case conn.TypeMySQL:
+		if want != "" && want != cfg.Database {
+			setup = append(setup, "USE `"+strings.ReplaceAll(want, "`", "``")+"`")
+		}
+	}
+	setup = append(setup, stmt)
+	for _, s := range setup {
+		if _, uerr := c.ExecContext(ctx, s); uerr != nil {
+			_ = c.Close()
+			return nil, nil, false
+		}
+	}
+	return c, func() { e.releaseSession(c, cfg.Type) }, true
+}
+
+// releaseSession 在归还连接池前把会话状态复位。
+// 复位用脱离取消的 ctx：请求已经结束/超时也要把状态清掉，否则脏连接会留在池里。
+func (e *Executor) releaseSession(c *sql.Conn, typ conn.ConnType) {
+	reset := writableSessionStmt(typ)
+	if reset == "" {
+		_ = c.Close()
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 3*time.Second)
+	defer cancel()
+	if _, err := c.ExecContext(rctx, reset); err != nil {
+		// 复位不了就丢掉这条物理连接，绝不把脏会话还回池
+		_ = c.Raw(func(any) error { return driver.ErrBadConn })
+	}
+	_ = c.Close()
+}
+
 // session 返回用于执行 SQL 的会话。若连接未设默认库而指定了 database，
 // 则独占一条连接并执行 USE（MySQL 系），使未限定库名的 SQL 能正常执行。
 // database 为变参，保持对既有调用方的向后兼容。
@@ -177,6 +310,24 @@ func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database [
 	want := ""
 	if len(database) > 0 {
 		want = database[0]
+	}
+
+	// 只读连接：在数据库侧再兜一层。策略层只能看 SQL 文本，自定义函数、视图内的写操作
+	// 都判断不出来，所以把会话置为只读，让服务端拒绝一切写入（PG/MySQL）。
+	// 达梦与 ClickHouse 没有可靠的会话级只读，仍由策略层兜底。
+	// 用户显式解锁（X-Omni-Unlock）后调用方会把 cfg.ReadOnly 置 false 并打上 ForceWritable，
+	// 走到这里。此时必须显式把会话改回可写：池里可能残留着上次只读会话留下的
+	// default_transaction_read_only，不清掉数据库会以只读事务拒绝写入（PG 25006）。
+	if !cfg.ReadOnly && cfg.ForceWritable {
+		if c, cleanup, ok := e.writableSession(ctx, cfg, want); ok {
+			return c, cleanup, nil
+		}
+	}
+
+	if cfg.ReadOnly {
+		if c, cleanup, ok := e.readOnlySession(ctx, cfg, want); ok {
+			return c, cleanup, nil
+		}
 	}
 
 	// 需要「换库」的方言：PostgreSQL 与 ClickHouse 都无法在会话里切换数据库
@@ -270,6 +421,8 @@ func (e *Executor) session(ctx context.Context, cfg *conn.ConnConfig, database [
 // Query 执行查询并返回结果集，limit>0 时限制返回行数。
 // database 为可选的目标库（用于切换到该库执行：PG/ClickHouse 新开连接、MySQL USE、达梦 SET SCHEMA）。
 func (e *Executor) Query(ctx context.Context, cfg *conn.ConnConfig, query string, limit int, database ...string) (*ResultSet, error) {
+	ctx, cancel := stmtCtx(ctx)
+	defer cancel()
 	q, cleanup, err := e.session(ctx, cfg, database)
 	if err != nil {
 		return nil, err
@@ -328,6 +481,8 @@ func (e *Executor) QueryStream(
 	fn func(cols []Column, row []any) error,
 	database ...string,
 ) (int64, error) {
+	ctx, cancel := stmtCtx(ctx)
+	defer cancel()
 	q, cleanup, err := e.session(ctx, cfg, database)
 	if err != nil {
 		return 0, err
@@ -379,6 +534,8 @@ func (e *Executor) QueryStream(
 // Exec 执行 DML/DDL，返回影响行数。
 // database 为可选的目标库（连接未设默认库时用于 USE / search_path）。
 func (e *Executor) Exec(ctx context.Context, cfg *conn.ConnConfig, query string, database ...string) (*ExecResult, error) {
+	ctx, cancel := stmtCtx(ctx)
+	defer cancel()
 	q, cleanup, err := e.session(ctx, cfg, database)
 	if err != nil {
 		return nil, err

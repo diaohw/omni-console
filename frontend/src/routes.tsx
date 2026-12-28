@@ -20,6 +20,7 @@ const MQTTPage = lazy(() => import("./pages/MQTT"));
 const ZookeeperPage = lazy(() => import("./pages/Zookeeper"));
 const TerminalPage = lazy(() => import("./pages/Terminal"));
 const SettingsPage = lazy(() => import("./pages/Settings"));
+const NotFoundPage = lazy(() => import("./pages/NotFound"));
 
 function PageFallback() {
   return (
@@ -57,4 +58,6 @@ export const pageRoutes: RouteObject[] = [
   { path: "/zk/:connId", element: page(<ZookeeperPage />) },
   { path: "/terminal/:connId", element: page(<TerminalPage />) },
   { path: "/settings", element: page(<SettingsPage />) },
+  // 兜底：未知路径要有可读的 404 页与返回入口，不能渲染空白页
+  { path: "*", element: page(<NotFoundPage />) },
 ];

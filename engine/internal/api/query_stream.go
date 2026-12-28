@@ -2,8 +2,11 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
+
+	"omni-console/engine/internal/sqlexec"
 )
 
 // 流式查询 HTTP 接口：POST 开局 → GET 取块 → DELETE 关闭。
@@ -50,6 +53,15 @@ func (h *DatabaseHandler) streamStart(w http.ResponseWriter, r *http.Request) {
 
 	chunk, err := h.exec.StreamStart(r.Context(), cfg, owner, req.SQL, req.Limit, req.Chunk, req.Database)
 	if err != nil {
+		// 同一连接的分页会话有上限（每条独占一条数据库连接），超了按限流回，
+		// 让前端可以提示「先关掉其它结果集」而不是当成服务端故障。
+		if errors.Is(err, sqlexec.ErrTooManyStreams) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": err.Error(),
+				"code":  "TOO_MANY_STREAMS",
+			})
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}

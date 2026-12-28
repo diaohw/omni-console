@@ -86,6 +86,13 @@ func (m *Manager) ClearCache(cfg *conn.ConnConfig) {
 		}
 	}
 	m.pagedMu.Unlock()
+	m.keysMu.Lock()
+	for id, s := range m.keyScans {
+		if strings.HasPrefix(s.owner, prefix) {
+			delete(m.keyScans, id)
+		}
+	}
+	m.keysMu.Unlock()
 	m.snaps.clearPrefix(prefix)
 }
 

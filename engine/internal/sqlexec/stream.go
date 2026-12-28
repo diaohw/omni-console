@@ -20,6 +20,8 @@ import (
 var (
 	// ErrStreamNotFound 会话不存在：已关闭、已超时回收，或不属于当前连接。
 	ErrStreamNotFound = errors.New("查询会话不存在或已结束")
+	// ErrTooManyStreams 同一连接同时打开的游标会话超过上限。
+	ErrTooManyStreams = errors.New("该连接同时进行的分页查询过多，请先关闭其它结果集")
 )
 
 const (
@@ -28,11 +30,16 @@ const (
 	// StreamMaxChunk 单次取块的行数上限，防止客户端一次要回全量。
 	StreamMaxChunk = 5000
 	// streamIdleTTL 会话空闲超过该时长自动释放连接与游标。
-	streamIdleTTL = 3 * time.Minute
+	// 取 90s：前端翻页/滚动会立刻刷新计时，只有真正没人用的会话才会被回收；
+	// 太长会让关掉页面后遗留的游标长期占着数据库连接（QA 实测 3min 阈值下要 195s 才释放）。
+	streamIdleTTL = 90 * time.Second
 	// streamSweepEvery 回收扫描间隔。
-	streamSweepEvery = 30 * time.Second
+	streamSweepEvery = 15 * time.Second
 	// streamMaxRows 单会话累计返回行数兜底上限。
 	streamMaxRows = 500_000
+	// streamMaxPerConn 单连接同时存活的游标会话上限：
+	// 每条会话独占一条数据库连接，不设上限时反复开局就能把连接池吃满。
+	streamMaxPerConn = 8
 )
 
 // StreamChunk 流式查询的数据块。
@@ -53,7 +60,8 @@ type streamSession struct {
 	columns []Column
 	rows    *sql.Rows
 	release func()
-	limit   int // 累计行数上限，0 表示不限（仍受 streamMaxRows 保护）
+	cancel  context.CancelFunc // 会话 ctx 的取消函数：到硬上限或关闭时释放服务端语句
+	limit   int                // 累计行数上限，0 表示不限（仍受 streamMaxRows 保护）
 
 	mu      sync.Mutex
 	fetched int
@@ -125,6 +133,10 @@ func (s *streamSession) closeLocked() {
 	s.closed = true
 	if s.rows != nil {
 		_ = s.rows.Close()
+	}
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
 	}
 	if s.release != nil {
 		s.release()
@@ -236,6 +248,21 @@ func (r *streamRegistry) closeAll() {
 // StreamStart 开局一次流式查询，返回会话 ID 与首块数据。
 // owner 传原始连接 ID（路径参数），用于后续 fetch 校验。
 // limit>0 时限制累计返回行数；chunk<=0 时用 StreamDefaultChunk。
+func (r *streamRegistry) countByOwner(owner string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, s := range r.sessions {
+		if s.owner == owner {
+			n++
+		}
+	}
+	return n
+}
+
+// StreamStart 开局一次流式查询，返回会话 ID 与首块数据。
+// owner 传原始连接 ID（路径参数），用于后续 fetch 校验。
+// limit>0 时限制累计返回行数；chunk<=0 时用 StreamDefaultChunk。
 func (e *Executor) StreamStart(ctx context.Context, cfg *conn.ConnConfig, owner, query string, limit, chunk int, database ...string) (*StreamChunk, error) {
 	if chunk <= 0 {
 		chunk = StreamDefaultChunk
@@ -243,11 +270,26 @@ func (e *Executor) StreamStart(ctx context.Context, cfg *conn.ConnConfig, owner,
 	if chunk > StreamMaxChunk {
 		chunk = StreamMaxChunk
 	}
-	// 请求结束不能取消会话：游标要跨多个 HTTP 请求存活，生命周期交给 TTL 回收。
-	sctx := context.WithoutCancel(ctx)
+	if n := e.streams.countByOwner(owner); n >= streamMaxPerConn {
+		return nil, ErrTooManyStreams
+	}
+	// 游标要跨多个 HTTP 请求存活，所以不能挂在请求 ctx 上（请求一结束就被取消）。
+	// 但也不能无限活着：会话自带可取消的独立 ctx，语句最长只跑到 statementTimeout，
+	// 客户端消失后由空闲 TTL 回收；显式关闭或到点时都会 cancel 掉服务端语句。
+	var sctx context.Context
+	var cancel context.CancelFunc
+	// 父 ctx 用 WithoutCancel 剥掉「请求结束即取消」，保留其中的 value（日志/追踪），
+	// 再叠上语句超时作为会话硬上限。
+	base := context.WithoutCancel(ctx)
+	if d := StatementTimeout(); d > 0 {
+		sctx, cancel = context.WithTimeout(base, d)
+	} else {
+		sctx, cancel = context.WithCancel(base)
+	}
 
 	q, release, err := e.session(sctx, cfg, database)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	start := time.Now()
@@ -256,6 +298,7 @@ func (e *Executor) StreamStart(ctx context.Context, cfg *conn.ConnConfig, owner,
 		// ClickHouse 的 DDL / INSERT 在 QueryContext 上直接返回 io.EOF：语句**已经执行成功**，
 		// 只是不产生数据块。这里只回一个空且已完成的块，绝不能再跑一遍。
 		if errors.Is(err, io.EOF) {
+			cancel()
 			release()
 			return &StreamChunk{
 				Columns:   []Column{},
@@ -266,12 +309,14 @@ func (e *Executor) StreamStart(ctx context.Context, cfg *conn.ConnConfig, owner,
 				ElapsedMs: time.Since(start).Milliseconds(),
 			}, nil
 		}
+		cancel()
 		release()
 		return nil, err
 	}
 	cols, err := rows.Columns()
 	if err != nil {
 		_ = rows.Close()
+		cancel()
 		release()
 		return nil, err
 	}
@@ -291,6 +336,7 @@ func (e *Executor) StreamStart(ctx context.Context, cfg *conn.ConnConfig, owner,
 		columns: columns,
 		rows:    rows,
 		release: release,
+		cancel:  cancel,
 		limit:   limit,
 	}
 	s.last = time.Now()
@@ -299,6 +345,7 @@ func (e *Executor) StreamStart(ctx context.Context, cfg *conn.ConnConfig, owner,
 	first, err := s.read(chunk)
 	if err != nil {
 		e.streams.remove(s.id)
+		s.close()
 		return nil, err
 	}
 	s.mu.Lock()

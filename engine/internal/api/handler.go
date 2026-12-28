@@ -2,7 +2,10 @@
 package api
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -68,26 +71,85 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, cfg.Masked())
 }
 
+// knownConnTypes 受支持的连接类型（与前端新建连接页保持一致）。
+var knownConnTypes = map[conn.ConnType]bool{
+	conn.TypeMySQL: true, conn.TypePostgres: true, conn.TypeDM: true, conn.TypeClickHouse: true,
+	conn.TypeRedis: true, conn.TypeMongo: true, conn.TypeES: true, conn.TypeInfluxDB: true,
+	conn.TypeKafka: true, conn.TypeRabbitMQ: true, conn.TypeRocketMQ: true, conn.TypeMQTT: true,
+	conn.TypeZookeeper: true, conn.TypeSSH: true,
+}
+
+// validateConnInput 校验连接的关键字段。
+// 之前 create 只要 JSON 能解出来就落库，一个 `{}` 也能建出一条没有主机、
+// 没有类型的空连接，首页、健康探测、各工作台都要额外处理这种脏数据。
+func validateConnInput(cfg *conn.ConnConfig) error {
+	if cfg == nil {
+		return errors.New("请求体不能为空")
+	}
+	if strings.TrimSpace(cfg.Name) == "" {
+		return errors.New("连接名称不能为空")
+	}
+	if strings.TrimSpace(string(cfg.Type)) == "" {
+		return errors.New("连接类型不能为空")
+	}
+	if !knownConnTypes[cfg.Type] {
+		return fmt.Errorf("不支持的连接类型：%s", cfg.Type)
+	}
+	if strings.TrimSpace(cfg.Host) == "" {
+		return errors.New("主机地址不能为空")
+	}
+	if cfg.Port < 0 || cfg.Port > 65535 {
+		return fmt.Errorf("端口 %d 超出范围（0-65535）", cfg.Port)
+	}
+	if cfg.SSHPort < 0 || cfg.SSHPort > 65535 {
+		return fmt.Errorf("SSH 端口 %d 超出范围（0-65535）", cfg.SSHPort)
+	}
+	return nil
+}
+
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	var cfg conn.ConnConfig
 	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if err := validateConnInput(&cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	// 新建一律由服务端分配 ID：客户端传来的 ID 会命中 Save 的 upsert 语义，
+	// 等于用「新建」接口覆盖已有连接。
+	cfg.ID = ""
 	if err := h.conns.Save(&cfg); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	h.forgetHealth(cfg.ID)
 	writeJSON(w, http.StatusOK, cfg.Masked())
 }
 
 func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 	var cfg conn.ConnConfig
 	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	cfg.ID = r.PathValue("id")
+	if err := validateConnInput(&cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	// 更新必须是「已存在」的连接：之前与 create 共用 Save（upsert），
+	// 给一个不存在的 id 发 PUT 会凭空建出一条连接。
+	if _, err := h.conns.Get(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	cfg.ID = id
 	if err := h.conns.Save(&cfg); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -205,6 +267,24 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, err error) {
+	// 存储层的 sql.ErrNoRows 原文（sql: no rows in result set）对用户没有任何意义，
+	// 还会把内部实现细节透出去；统一转成明确的 404。
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error": "记录不存在",
+			"code":  "NOT_FOUND",
+		})
+		return
+	}
+	// 语句/请求超时统一按网关超时回，附带可读原因：驱动原文是
+	// "context deadline exceeded"，用户看不出是自己配的时间上限到了。
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeJSON(w, http.StatusGatewayTimeout, map[string]string{
+			"error": "执行超时：语句超过服务端配置的时间上限（见 config.toml 的 statement_timeout_seconds）",
+			"code":  "TIMEOUT",
+		})
+		return
+	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 

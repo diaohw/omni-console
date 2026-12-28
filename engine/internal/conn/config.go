@@ -109,12 +109,17 @@ type ConnConfig struct {
 	RememberPassword bool `json:"rememberPassword,omitempty"` // 记住密码
 	ReadOnly         bool `json:"readOnly,omitempty"`         // 只读连接
 	// Schema 运行时默认模式（不持久化）：PostgreSQL 执行前 SET search_path
-	Schema    string          `json:"schema,omitempty"`
-	SSL       *SSLConfig      `json:"ssl,omitempty"`      // SSL 配置
-	HTTP      *HTTPConfig     `json:"http,omitempty"`     // HTTP 隧道
-	Advanced  *AdvancedConfig `json:"advanced,omitempty"` // 高级连接参数
-	CreatedAt time.Time       `json:"createdAt"`
-	UpdatedAt time.Time       `json:"updatedAt"`
+	Schema string `json:"schema,omitempty"`
+	// ForceWritable 运行时标记（不持久化）：只读连接在带有效解锁令牌的请求里置位。
+	// 执行层据此显式把会话改回可写 —— 只读会话是会话级状态，连接归还池后仍带只读标记，
+	// 不清掉会让解锁后的写入被数据库以只读事务拒绝。
+	ForceWritable bool `json:"-"`
+
+	SSL      *SSLConfig      `json:"ssl,omitempty"`      // SSL 配置
+	HTTP     *HTTPConfig     `json:"http,omitempty"`     // HTTP 隧道
+	Advanced *AdvancedConfig `json:"advanced,omitempty"` // 高级连接参数
+	CreatedAt time.Time      `json:"createdAt"`
+	UpdatedAt time.Time      `json:"updatedAt"`
 
 	// SecretsSet 仅用于响应：告诉前端哪些敏感字段已保存（绝不回传内容）。
 	SecretsSet *SecretPresence `json:"secretsSet,omitempty"`

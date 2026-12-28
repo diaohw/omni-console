@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"omni-console/engine/internal/api"
 	"omni-console/engine/internal/auth"
 )
 
@@ -65,16 +66,6 @@ func validateClusterMasterKey(raw string) error {
 	return nil
 }
 
-// bearerToken 从 Authorization: Bearer 头提取 token；下载直链/WebSocket 等带不了请求头的场景
-// 回退到 ?token=。角色永远来自服务端会话对应的用户记录，不读取任何客户端声明的角色。
-func bearerToken(r *http.Request) string {
-	h := r.Header.Get("Authorization")
-	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
-		return strings.TrimSpace(h[7:])
-	}
-	return r.URL.Query().Get("token")
-}
-
 // isPublicPath 是集群鉴权放行的公开端点（不含 OPTIONS，预检由外层 CORS 处理）。
 func isPublicPath(path string) bool {
 	switch path {
@@ -114,9 +105,11 @@ func withAuth(a *auth.Service, next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		token := bearerToken(r)
+		token := api.BearerToken(r)
 		if token != "" {
 			if user, ok := a.CurrentUser(token); ok {
+				// 操作人身份只来自服务端会话，写入请求上下文供审计使用
+				r = api.WithActor(r, user.Username)
 				if isSelfServiceRequest(r) || user.Role == "admin" {
 					next.ServeHTTP(w, r)
 					return
@@ -211,4 +204,29 @@ func writeErrorJSON(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+// withSecurityHeaders 在最外层统一补齐浏览器安全响应头，并净化入站身份头。
+//
+// 头策略刻意保守：只加「不影响页面渲染」的指令。完整 default-src 会连带限制
+// 打包产物的内联脚本与样式，风险大于收益，故 CSP 先只收窄嵌入与对象来源。
+//   - nosniff：禁止浏览器猜类型（避免上传的 JSON/文本被当成脚本执行）
+//   - X-Frame-Options + frame-ancestors：禁止被第三方页面嵌套（点击劫持）。
+//     取值是 SAMEORIGIN / 'self' 而不是 DENY / 'none'：Monaco 的 worker 扩展宿主
+//     用同源 iframe 承载，全禁会把编辑器自身的 worker 一起拦掉（控制台持续报 CSP 错、
+//     语法校验与补全降级）。第三方页面依然嵌不进来，防护目标不变。
+//   - Referrer-Policy：跨站不携带当前控制台地址（里面可能带 token 参数）
+//
+// 同时删除客户端自带的 X-Omni-User：操作人只能由鉴权中间件从服务端会话注入，
+// 任何请求都不该携带这个头。
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("X-Omni-User")
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", "frame-ancestors 'self'; object-src 'none'; base-uri 'self'")
+		next.ServeHTTP(w, r)
+	})
 }

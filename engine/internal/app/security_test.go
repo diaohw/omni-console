@@ -178,7 +178,7 @@ func TestWithAuthRBACMatrix(t *testing.T) {
 	assertJSONError(t, rr, http.StatusForbidden, "")
 
 	// 角色每次请求都从存储读取：升级立即生效，降级立即失去管理权限。
-	if err := svc.SetRole("alice", "admin"); err != nil {
+	if err := svc.SetRole("alice", "admin", "admin"); err != nil {
 		t.Fatalf("promote: %v", err)
 	}
 	req = httptest.NewRequest(http.MethodGet, "/api/connections", nil)
@@ -188,14 +188,26 @@ func TestWithAuthRBACMatrix(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("promoted user status = %d body=%s", rr.Code, rr.Body.String())
 	}
-	if err := svc.SetRole("admin", "user"); err != nil {
+	// 再降级这个被提升的账号：同一 token 立即失去管理权限（初始账户不允许被降级）
+	if err := svc.SetRole("alice", "user", "admin"); err != nil {
 		t.Fatalf("demote: %v", err)
 	}
+	req = httptest.NewRequest(http.MethodGet, "/api/connections", nil)
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	assertJSONError(t, rr, http.StatusForbidden, "")
+	// 初始账户仍可访问，且不能被降级
 	req = httptest.NewRequest(http.MethodGet, "/api/connections", nil)
 	req.Header.Set("Authorization", "Bearer "+adminToken)
 	rr = httptest.NewRecorder()
 	handler.ServeHTTP(rr, req)
-	assertJSONError(t, rr, http.StatusForbidden, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("owner should keep admin rights, status = %d body=%s", rr.Code, rr.Body.String())
+	}
+	if err := svc.SetRole("admin", "user", "admin"); err == nil {
+		t.Fatal("owner must not be demoted")
+	}
 }
 
 func TestClusterCORSAndPreflight(t *testing.T) {
